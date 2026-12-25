@@ -120,6 +120,43 @@ snowglobe develop 562 563 1920 light RAYS out
 
 `ffmpeg` is used only at the end to mux the raw YUV4MPEG2 stream and WAV audio into an MP4 container.
 
+---
+
+## Companion Pure-Rattle Christmas Films in This Repository
+
+This repository collects our Christmas 2026 pure-Rattle shorts together:
+
+| Folder | Film | Format | Codebase |
+|---|---|---|---|
+| `.` (root) | **Silent Night in Rattle (v1)** — Recursive snow-globe 3D path-traced short | `25.0 s`, `1920x1080` 30fps | 10 crates (~10,800 lines `.rt` + 17 proved kernels) |
+| [`claudecy-calligraphy-v1/`](claudecy-calligraphy-v1/README.md) | **Claudecy Calligraphy Christmas (v1)** — 2.5D golden calligraphy & procedural *Deck the Halls* | `38.0 s`, `1920x1080` 30fps | 8 crates (5,665 lines `.rt`) |
+| [`claudecy-cinematic-v2/`](claudecy-cinematic-v2/README.md) | **Claudecy 3D Christmas Cinematic (v2)** — 3D path-traced valley (13,839 firs, 74 houses), wireframe breakdown wipe, seamless loop | `46.0 s`, native `16:9` & `9:16` 30fps | 12 crates (12,006 lines `.rt`) |
+
+<div align="center">
+  <img src="docs/claudecy-v2-highlight.webp" alt="Golden calligraphy breaking through a wireframe winter world into a 3D snow valley" width="720">
+  <br><sub>Claudecy 3D Christmas Cinematic (v2): wireframe portal and 3D calligraphy opening</sub>
+</div>
+
+<br>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/claudecy-v1-still.webp" alt="Claudecy Calligraphy Christmas v1 still">
+      <br><sub>Claudecy Calligraphy Christmas (v1, 38s)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/claudecy-v2-still.webp" alt="Claudecy 3D Christmas Cinematic v2 finale still">
+      <br><sub>Claudecy 3D Christmas Cinematic (v2, 46s)</sub>
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+  <img src="docs/claudecy-v2-finale.webp" alt="Claudecy waving in front of the golden calligraphy and snowy village in pure Rattle" width="720">
+  <br><sub>Claudecy 3D Christmas Cinematic (v2): animated finale and seamless loop closure</sub>
+</div>
+
 ## License
 
 [MIT](LICENSE)

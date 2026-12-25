@@ -1,0 +1,68 @@
+//! What the world is made of before the light comes: lines of this film's own source, hung in the air as drawn strokes.
+
+use maths::{v3, V3};
+
+/// A line of light between two places, as wide on the screen as `wide` says wherever it is.
+#[derive(Clone, Copy)]
+pub struct Wire {
+    pub a: V3,
+    pub b: V3,
+    pub glow: V3,
+    pub wide: f32,
+}
+
+/// Pieces that stand in the sources just as they stand here (`tools/words.py` checks it): how the wave turns lines into a
+/// world, and how the trees grow and gold shines.
+pub const LEFT: [&str; 13] = [
+    "pub const PASSED: f64 = 1.0;",
+    "pub fn beat_at(b: f64) -> f64 {",
+    "    b * BEAT",
+    "}",
+    "if let Some(w) = &self.wave {",
+    "    let v = w.at - o;",
+    "    if v.length2() < w.r * w.r {",
+    "        return (BEAUTY, V3::ZERO, 0.0);",
+    "    }",
+    "    let b = v.dot(d);",
+    "    let inside = b > 0.0 && c < w.r;",
+    "if inside { BEAUTY } else { WIRE }",
+    "}",
+];
+pub const RIGHT: [&str; 13] = [
+    "fn grow(f: &Fir) -> (Mesh, Vec<V3>) {",
+    "    for tier in 0..f.tiers {",
+    "        tips.push(spine(1.0));",
+    "    }",
+    "}",
+    "let mut r = (-d).mirror(n);",
+    "let cos = sat(-d.dot(n));",
+    "let ring = self.now.sweep(m.p);",
+    "c += AURUM * (0.045 + 0.08 * ring);",
+    "for b in &self.now.beams {",
+    "    let v = b.at - m.p;",
+    "    let d2 = v.length2();",
+    "}",
+];
+
+/// Lays lines of text on a board: from its upper left corner, to the right and up.
+pub fn board(lines: &[&str], at: V3, right: V3, up: V3, size: f32, shown: f32, out: &mut Vec<Wire>) {
+    for (k, line) in lines.iter().enumerate() {
+        let (strokes, _) = letters::set(line, size, 0.26);
+        let y = -(k as f32) * size * 1.95;
+        let words = line.trim_start();
+        let colour = if words.starts_with("//") {
+            v3(0.22, 0.75, 0.55)
+        } else if words.starts_with("pub") || words.starts_with("fn") || words.starts_with("for") || words.starts_with("if") {
+            v3(1.0, 0.62, 0.20)
+        } else {
+            v3(0.45, 0.85, 1.0)
+        };
+        for s in strokes {
+            // They light up from the left.
+            if (k as f32) + s[0] / (size * 34.0) > shown {
+                continue;
+            }
+            out.push(Wire { a: at + right * s[0] + up * (y + s[1]), b: at + right * s[2] + up * (y + s[3]), glow: colour * 1.5, wide: 1.0 });
+        }
+    }
+}

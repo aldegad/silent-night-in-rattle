@@ -1,0 +1,218 @@
+//! Rooms. What a room gives back of a single clap is a few echoes from the nearest walls, and then noise that dies away,
+//! the high tones sooner than the low ones. Here that noise is made octave by octave, and every sample of a sound sets
+//! it off. That is a convolution, which Fourier's transform turns into a product.
+
+use crate::filter::{Biquad, Hiss};
+use crate::{db, Track, SPEED};
+use maths::Dice;
+
+/// A room, told by its octaves from 125 hertz up.
+pub struct Place {
+    /// The seconds in which each octave falls by 60 decibels, and how strong it is, in decibels.
+    pub ring: [f64; 8],
+    pub tone: [f64; 8],
+    /// The seconds before the first echo, and those in which the noise comes up.
+    pub before: f64,
+    pub swell: f64,
+    /// How many single echoes come first, and how strong they are.
+    pub walls: usize,
+    pub near: f64,
+    pub seed: u64,
+}
+
+pub type Pair = [f64; 2];
+
+#[inline(always)]
+fn times(a: Pair, b: Pair) -> Pair {
+    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+/// The turns that Fourier's transform needs: those for a step of `h` stand from `h` on.
+fn turns(n: usize) -> Vec<Pair> {
+    let mut w = vec![[1.0, 0.0]; n];
+    let mut h = 1;
+    while h < n {
+        for j in 0..h {
+            let (s, c) = (-3.141_592_653_589_793 * j as f64 / h as f64).sin_cos();
+            w[h + j] = [c, s];
+        }
+        h *= 2;
+    }
+    w
+}
+
+/// To tones. They come out in a shuffled order, which does not matter for a product.
+fn apart(a: &mut [Pair], w: &[Pair]) {
+    let mut h = a.len() / 2;
+    while h > 0 {
+        let turn = &w[h..2 * h];
+        for block in a.chunks_exact_mut(2 * h) {
+            let (low, high) = block.split_at_mut(h);
+            for ((x, y), t) in low.iter_mut().zip(high.iter_mut()).zip(turn) {
+                let (p, q) = (*x, *y);
+                *x = [p[0] + q[0], p[1] + q[1]];
+                *y = times([p[0] - q[0], p[1] - q[1]], *t);
+            }
+        }
+        h /= 2;
+    }
+}
+
+/// And back from that order.
+fn together(a: &mut [Pair], w: &[Pair]) {
+    let mut h = 1;
+    while h < a.len() {
+        let turn = &w[h..2 * h];
+        for block in a.chunks_exact_mut(2 * h) {
+            let (low, high) = block.split_at_mut(h);
+            for ((x, y), t) in low.iter_mut().zip(high.iter_mut()).zip(turn) {
+                let (p, q) = (*x, times(*y, [t[0], -t[1]]));
+                *x = [p[0] + q[0], p[1] + q[1]];
+                *y = [p[0] - q[0], p[1] - q[1]];
+            }
+        }
+        h *= 2;
+    }
+}
+
+/// The room's answer to a clap, for each ear. In the middle of our hearing it is as strong as the clap.
+fn answer(p: &Place) -> Vec<Pair> {
+    let speed = SPEED as f64;
+    let most = p.ring.iter().fold(0.0f64, |a, b| a.max(*b));
+    let n = ((p.before + most * 1.15) * speed) as usize;
+    let first = (p.before * speed) as usize;
+    let mut out = vec![[0.0f64; 2]; n];
+    // What the three middle octaves give back, their overlap counted in.
+    let force = (2..5).map(|k| db(2.0 * p.tone[k]) * p.ring[k]).sum::<f64>() / 3.0 * speed / 13.8 * 1.42 / 3.0;
+    let whole = 1.0 / force.sqrt();
+    for ear in 0..2 {
+        for k in 0..8 {
+            let f = 125.0 * (1u32 << k) as f64;
+            let mut hiss = Hiss::new(p.seed * 100 + (k * 2 + ear) as u64);
+            let mut band = Biquad::band(f, 1.3);
+            let fall = (-6.907_755_278_982_137 / (p.ring[k] * speed)).exp();
+            let mut g = db(p.tone[k]) * whole;
+            for o in out[first..].iter_mut() {
+                o[ear] += band.next(hiss.next()) * g;
+                g *= fall;
+            }
+        }
+    }
+    let up = p.swell * speed;
+    for (i, o) in out[first..].iter_mut().enumerate() {
+        let e = 1.0 - (-(i as f64) / up).exp();
+        *o = [o[0] * e, o[1] * e];
+    }
+    // The nearest walls, each a little duller than the clap was.
+    let mut dice = Dice::new(p.seed);
+    for i in 0..p.walls {
+        let x = (i as f64 + dice.unit() as f64) / p.walls as f64;
+        let at = first + (x * p.swell * 2.6 * speed) as usize;
+        let g = p.near * (1.0 - 0.6 * x) / (p.walls as f64).sqrt() * if dice.unit() < 0.5 { 1.0 } else { -1.0 };
+        let side = 0.5 + 0.42 * dice.off(1.0) as f64;
+        for (j, w) in [0.18, 0.32, 0.26, 0.14, 0.07, 0.03].iter().enumerate() {
+            if at + j < n {
+                out[at + j][0] += 1.6 * w * g * (1.0 - side);
+                out[at + j][1] += 1.6 * w * g * side;
+            }
+        }
+    }
+    out
+}
+
+/// A thing of wood that sounds along with what is fixed to it.
+pub struct Wood {
+    /// Its lowest and its highest mode, and how many there are between.
+    pub low: f64,
+    pub high: f64,
+    pub modes: usize,
+    /// How long a mode goes on, counted in its own swings.
+    pub q: f64,
+    /// Where it answers best.
+    pub hill: f64,
+    pub seed: u64,
+}
+
+/// How the wood answers a knock. No two pieces have their modes at the same places.
+pub fn answer_of_wood(w: &Wood) -> Vec<Pair> {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(w.seed * 7 + 5);
+    let n = ((w.q / w.low * 1.6).min(0.35) * speed) as usize;
+    let mut out = vec![[0.0f64; 2]; n];
+    // Some of it goes straight through.
+    out[0][0] = 0.30;
+    for i in 0..w.modes {
+        let x = (i as f64 + 0.8 * dice.unit() as f64) / w.modes as f64;
+        // They lie closer together the higher they are.
+        let f = w.low * (w.high / w.low).powf(x.powf(0.80));
+        let u = (f / w.hill).ln();
+        let shape = 0.35 + (-u * u / 0.9).exp() * 0.9 + if i < 3 { 0.9 } else { 0.0 };
+        let a = shape * db(dice.off(7.0) as f64) * if dice.unit() < 0.5 { 1.0 } else { -1.0 };
+        let q = w.q * dice.between(0.6, 1.5) as f64;
+        let fall = (-3.141_592_653_589_793 * f / (q * speed)).exp();
+        let (ds, dc) = (6.283_185_307_179_586 * f / speed).sin_cos();
+        let (mut c, mut s) = (1.0f64, 0.0f64);
+        // Its height is set so that at its own pitch it gives back as much as it gets.
+        let k = a * 2.0 * (1.0 - fall);
+        for o in out.iter_mut() {
+            o[0] += s * k;
+            (c, s) = ((c * dc - s * ds) * fall, (s * dc + c * ds) * fall);
+        }
+    }
+    let end = 200.min(n);
+    for i in 0..end {
+        out[n - 1 - i][0] *= i as f64 / end as f64;
+    }
+    out
+}
+
+/// How strongly one tone comes out, if `straight` of it goes past the wood.
+pub fn strength(clap: &[Pair], straight: f64, f: f64) -> f64 {
+    let (ds, dc) = (6.283_185_307_179_586 * f / SPEED as f64).sin_cos();
+    let (mut c, mut s) = (1.0f64, 0.0f64);
+    let (mut x, mut y) = (straight, 0.0f64);
+    for v in clap {
+        x += v[0] * c;
+        y -= v[0] * s;
+        (c, s) = (c * dc - s * ds, s * dc + c * ds);
+    }
+    (x * x + y * y).sqrt()
+}
+
+/// What the room gives back of a sound, without the sound itself. Each side of the sound comes back from both sides.
+pub fn echo(x: &Track, p: &Place) -> Track {
+    convolve(x, &answer(p))
+}
+
+/// Every sample of `x` sets off the whole of `clap`. It is done in stretches, a few times as long as the clap.
+pub fn convolve(x: &Track, clap: &[Pair]) -> Track {
+    let mut n = 1024;
+    while n < clap.len() * 3 {
+        n *= 2;
+    }
+    let step = n - clap.len();
+    let w = turns(n);
+    let mut b = clap.to_vec();
+    b.resize(n, [0.0; 2]);
+    apart(&mut b, &w);
+    let mut out = vec![[0.0f32; 2]; x.len()];
+    let k = 1.0 / n as f64;
+    for (i, part) in x.chunks(step).enumerate() {
+        if part.iter().all(|s| s[0] == 0.0 && s[1] == 0.0) {
+            continue;
+        }
+        // Left and right go as one number of two parts, and so do the two ears of the answer.
+        let mut a: Vec<Pair> = part.iter().map(|s| [s[0] as f64, s[1] as f64]).collect();
+        a.resize(n, [0.0; 2]);
+        apart(&mut a, &w);
+        for (x, y) in a.iter_mut().zip(&b) {
+            *x = times(*x, *y);
+        }
+        together(&mut a, &w);
+        for (o, s) in out[i * step..].iter_mut().zip(&a) {
+            o[0] += (s[0] * k) as f32;
+            o[1] += (s[1] * k) as f32;
+        }
+    }
+    out
+}

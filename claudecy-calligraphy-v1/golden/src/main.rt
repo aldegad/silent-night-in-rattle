@@ -1,0 +1,129 @@
+//! MERRY CHRISTMAS, WRITTEN BY HAND: a light writes it in gold over a snowed-in village, stroke by stroke, and at the end
+//! of the last stroke is Claudecy's fingertip. One program makes the pictures and the sound.
+#![dialect(Rust)]
+
+mod gold;
+mod lens;
+mod shot;
+mod spots;
+mod warmth;
+
+use maths::V3;
+use post::tone::Grade;
+use shot::World;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+const GRADE: Grade = Grade { exposure: 1.0, vignette: 0.46, grain: 0.012 };
+
+fn word(at: usize) -> String {
+    std::env::args().nth(at).unwrap_or_default()
+}
+
+fn number(at: usize, otherwise: usize) -> usize {
+    word(at).parse::<usize>().unwrap_or(otherwise)
+}
+
+fn world(threads: usize) -> World {
+    let ink = pen::Ink::new();
+    let file = fs::read(std::env::var("FIGURE").unwrap_or("ref/winter_pointing.cut2.png".to_string())).expect("her painting");
+    let painting = picture::read(&file).expect("a PNG");
+    let lands = night::lands(threads);
+    World {
+        embers: warmth::Embers::new(&ink),
+        lamps: night::lamps::lamps(&lands),
+        stars: night::sky::stars(),
+        moon: shot::moon(threads),
+        figure: night::figure::figure(&painting, threads),
+        ink,
+        lands,
+    }
+}
+
+/// From light to screen colours.
+fn finish(light: &[V3], w: usize, h: usize, threads: usize, frame: u32) -> Vec<V3> {
+    let picture = post::bloom::bloom(light, w, h, threads, 0.95, 0.60);
+    post::tone::develop(&picture, w, h, threads, &GRADE, frame)
+}
+
+fn main() {
+    let begin = Instant::now();
+    match word(1).as_str() {
+        // still FRAME WIDTH LOOKS THREADS OUT.png [FRAME OUT.png]..
+        "still" => {
+            let (w, looks, threads) = (number(3, 960), number(4, 4), number(5, 32));
+            let h = w * 9 / 16;
+            let world = world(threads);
+            println!("the world is made in {:.2} s", begin.elapsed().as_secs_f64());
+            let mut i = 2;
+            let mut names = 6;
+            loop {
+                let Ok(frame) = word(i).parse::<f32>() else {
+                    break;
+                };
+                let start = Instant::now();
+                let light = shot::expose(&world, frame, w, h, looks, threads);
+                let lit = start.elapsed().as_secs_f64();
+                let picture = finish(&light, w, h, threads, frame as u32);
+                fs::write(word(names), post::png::png(&post::tone::bytes(&picture, w, frame as u32), w, h)).expect("a file");
+                println!("frame {frame}: light {lit:.2} s, in all {:.2} s", start.elapsed().as_secs_f64());
+                i = names + 1;
+                names = i + 1;
+            }
+        }
+        // film FROM TO WIDTH LOOKS WORKERS THREADS FOLDER : pictures as raw video, one file for each
+        "film" => {
+            let (from, to, w, looks, workers, threads) = (number(2, 0), number(3, story::FRAMES), number(4, 1920), number(5, 8), number(6, 4), number(7, 8));
+            let folder = word(8);
+            let h = w * 9 / 16;
+            let world = world(workers * threads);
+            println!("the world is made in {:.2} s", begin.elapsed().as_secs_f64());
+            let next = AtomicUsize::new(from);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let frame = next.fetch_add(1, Ordering::Relaxed);
+                        if frame >= to {
+                            break;
+                        }
+                        let light = shot::expose(&world, frame as f32, w, h, looks, threads);
+                        let picture = finish(&light, w, h, threads, frame as u32);
+                        let file = format!("{folder}/{frame:05}.yuv");
+                        fs::write(format!("{file}.part"), post::video::frame(&picture, w, h, frame as u32)).expect("a file");
+                        fs::rename(format!("{file}.part"), file).expect("a name");
+                    });
+                }
+            });
+            let took = begin.elapsed().as_secs_f64();
+            println!("{} pictures in {took:.1} s, {:.3} s each", to - from, took / (to - from) as f64);
+        }
+        // pace : how fast the camera moves over the page, in pixels for each picture
+        "pace" => {
+            let ink = pen::Ink::new();
+            for frame in 0..story::FRAMES {
+                println!("{frame} {:.1}", shot::pace(&ink, frame as f32 / story::RATE as f32));
+            }
+        }
+        // strokes : when each stroke begins, where the first press of the pen falls on the beat, and when it ends
+        "strokes" => {
+            let ink = pen::Ink::new();
+            for (i, s) in ink.strokes.iter().enumerate() {
+                println!("stroke {i}: {:.2} s to {:.2} s, beat {:.2} to {:.2}, {} marks", s.start, s.end, lens::beat_of(s.start), lens::beat_of(s.end), s.to - s.from);
+            }
+        }
+        // sound OUT.wav [THREADS] [FOLDER FOR THE PARTS]
+        "sound" => {
+            let (track, parts) = music::film(number(3, 16));
+            for (name, part) in &parts {
+                println!("{name}: {:.1} LUFS, {:.1} dBTP", music::loudness(part), music::true_peak(part));
+                if !word(4).is_empty() {
+                    fs::write(format!("{}/{name}.wav", word(4)), music::wav(part)).expect("a file");
+                }
+            }
+            fs::write(word(2), music::wav(&track)).expect("a file");
+            println!("sound: {:.2} LUFS, {:.2} dBTP, made in {:.1} s", music::loudness(&track), music::true_peak(&track), begin.elapsed().as_secs_f64());
+        }
+        _ => println!("golden still|film|sound"),
+    }
+}

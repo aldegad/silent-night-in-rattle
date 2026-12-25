@@ -1,0 +1,361 @@
+//! Everything that is built once: what stands where, and when each light wakes.
+
+use crate::gold::{nib, Page};
+use crate::mesh::{Mesh, Thing, PAPER};
+use crate::road::Road;
+use crate::{fir, house, land, sky};
+use accel::{Place, World};
+use maths::{sat, v3, Dice, V3, TAU};
+use pen::Ink;
+
+/// How the stage is set for the shape of the picture.
+#[derive(Clone, Copy, Debug)]
+pub struct Stage {
+    pub tall: bool,
+    pub page: Page,
+    pub tree: V3,
+    /// How high the great tree is.
+    pub high: f32,
+}
+
+pub fn stage(tall: bool) -> Stage {
+    if tall {
+        Stage { tall, page: Page { mid: v3(0.0, 138.0, -8.0), per: 0.174, bend: 0.0036 }, tree: v3(0.0, 0.0, -62.0), high: 104.0 }
+    } else {
+        Stage { tall, page: Page { mid: v3(-36.0, 86.0, 0.0), per: 0.174, bend: 0.0036 }, tree: v3(112.0, 0.0, -36.0), high: 118.0 }
+    }
+}
+
+/// One thing that stands still in the world.
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub tree: u32,
+    pub place: Place,
+    /// When its lights wake.
+    pub on: f32,
+    pub seed: u32,
+}
+
+/// A small light that hangs somewhere.
+#[derive(Clone, Copy)]
+pub struct Bulb {
+    pub at: V3,
+    pub glow: V3,
+    pub on: f32,
+    pub phase: f32,
+    pub size: f32,
+}
+
+/// A light that shines on what is about it.
+#[derive(Clone, Copy)]
+pub struct Lamp {
+    pub at: V3,
+    pub glow: V3,
+    pub on: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Lantern {
+    pub at: V3,
+    pub up: f32,
+    pub on: f32,
+    pub phase: f32,
+    pub size: f32,
+}
+
+/// Which lamps are near a place on the ground.
+pub struct Grid {
+    pub cells: Vec<Vec<u16>>,
+}
+
+const CELL: f32 = 14.0;
+const SIDE: usize = 48;
+/// How far a lamp reaches.
+pub const REACH: f32 = 27.0;
+
+impl Grid {
+    fn new(lamps: &[Lamp]) -> Grid {
+        let mut cells = vec![Vec::new(); SIDE * SIDE];
+        let mid = SIDE as f32 * CELL * 0.5;
+        for (i, l) in lamps.iter().enumerate() {
+            for cz in 0..SIDE {
+                for cx in 0..SIDE {
+                    let (x0, z0) = (cx as f32 * CELL - mid, cz as f32 * CELL - mid);
+                    let dx = (x0 - l.at.x).max(l.at.x - x0 - CELL).max(0.0);
+                    let dz = (z0 - l.at.z).max(l.at.z - z0 - CELL).max(0.0);
+                    if dx * dx + dz * dz < REACH * REACH {
+                        cells[cz * SIDE + cx].push(i as u16);
+                    }
+                }
+            }
+        }
+        Grid { cells }
+    }
+
+    #[inline(always)]
+    pub fn near(&self, x: f32, z: f32) -> &[u16] {
+        let mid = SIDE as f32 * CELL * 0.5;
+        let (cx, cz) = ((x + mid) / CELL, (z + mid) / CELL);
+        if cx < 0.0 || cz < 0.0 || cx >= SIDE as f32 || cz >= SIDE as f32 {
+            return &[];
+        }
+        &self.cells[cz as usize * SIDE + cx as usize]
+    }
+}
+
+pub const LAND: u32 = 0;
+pub const FIRS: u32 = 1;
+pub const KINDS: usize = 4;
+pub const HOUSES: u32 = FIRS + KINDS as u32;
+pub const CHURCH: u32 = HOUSES + 4;
+
+pub struct Kit {
+    pub stage: Stage,
+    pub ink: Ink,
+    /// The way the line goes before it writes.
+    pub road: Road,
+    /// The line under the words.
+    pub swash: Vec<pen::Mark>,
+    /// Land, firs, houses and the church, by the numbers above.
+    pub still: Vec<Thing>,
+    /// The great tree, one high.
+    pub great: Thing,
+    pub lantern: Thing,
+    pub items: Vec<Item>,
+    pub bulbs: Vec<Bulb>,
+    /// Those of the great tree: places on it when it is one high, and how early they wake.
+    pub crown: Vec<Bulb>,
+    pub lamps: Vec<Lamp>,
+    pub grid: Grid,
+    pub lanterns: Vec<Lantern>,
+    pub stars: Vec<sky::Star>,
+}
+
+/// When light first comes to a place on the ground: as the road is drawn past it, with the ring of one of the pen's presses,
+/// or when the words are done.
+pub fn wakes(ink: &Ink, page: &Page, road: &Road, p: V3) -> f32 {
+    let far = |x: f32, z: f32| ((p.x - x) * (p.x - x) + (p.z - z) * (p.z - z)).sqrt();
+    let mut on = story::SHOWN as f32 + far(0.0, -60.0) / 190.0;
+    for (t, force) in story::PRESSES {
+        let n = nib(ink, page, t as f32).0;
+        let d = far(n.x * 1.35, -95.0);
+        if d < 58.0 + 62.0 * force {
+            on = on.min(t as f32 + 0.10 + d / 170.0);
+        }
+    }
+    for n in road.line.iter().step_by(4) {
+        let d = far(n.at.x, n.at.z);
+        if d < 74.0 && n.t > 1.5 && n.at.y < 16.0 {
+            on = on.min(n.t + 0.04 + d / 170.0);
+        }
+    }
+    on
+}
+
+/// The middle of a press's ring on the ground.
+pub fn under(ink: &Ink, page: &Page, t: f32) -> V3 {
+    let n = nib(ink, page, t).0;
+    v3(n.x * 1.35, 0.0, -95.0)
+}
+
+fn lantern() -> Mesh {
+    let mut m = Mesh::new();
+    let rings = [(0.62f32, 0.0f32), (0.80, 0.75), (0.82, 1.45), (0.62, 1.95), (0.18, 2.12)];
+    for w in rings.windows(2) {
+        for k in 0..10 {
+            let p = |k: usize, r: f32, y: f32| {
+                let a = k as f32 / 10.0 * TAU;
+                v3(a.sin() * r, y, a.cos() * r)
+            };
+            let q = [p(k, w[0].0, w[0].1), p(k + 1, w[0].0, w[0].1), p(k + 1, w[1].0, w[1].1), p(k, w[1].0, w[1].1)];
+            let n = |v: V3| v3(v.x, 0.12, v.z).unit();
+            m.tri([q[0], q[1], q[2]], [n(q[0]), n(q[1]), n(q[2])], PAPER, [w[0].1, w[0].1, w[1].1]);
+            m.tri([q[0], q[2], q[3]], [n(q[0]), n(q[2]), n(q[3])], PAPER, [w[0].1, w[1].1, w[1].1]);
+        }
+    }
+    m
+}
+
+impl Kit {
+    pub fn new(tall: bool) -> Kit {
+        let stage = stage(tall);
+        let page = stage.page;
+        let ink = Ink::new();
+        let road = Road::new(&page, &ink);
+        let mut dice = Dice::new(1225);
+        let kinds: Vec<(Mesh, Vec<V3>)> = [
+            fir::Fir { tall: 1.0, wide: 0.235, tiers: 17, boughs: 12, twigs: 6, seed: 3 },
+            fir::Fir { tall: 1.0, wide: 0.200, tiers: 19, boughs: 11, twigs: 6, seed: 14 },
+            fir::Fir { tall: 1.0, wide: 0.270, tiers: 15, boughs: 13, twigs: 6, seed: 15 },
+            fir::Fir { tall: 1.0, wide: 0.180, tiers: 20, boughs: 10, twigs: 5, seed: 92 },
+        ].iter().map(fir::grow).collect();
+        let tips: Vec<Vec<V3>> = kinds.iter().map(|k| k.1.clone()).collect();
+        let mut still = vec![land::mesh().done()];
+        still.extend(kinds.into_iter().map(|k| k.0.done()));
+        still.extend((0..4).map(|k| house::house(k).done()));
+        still.push(house::church().done());
+
+        let mut items = vec![Item { tree: LAND, place: Place::HERE, on: 0.0, seed: 0 }];
+        let (mut bulbs, mut lamps) = (Vec::new(), Vec::new());
+        let warm = v3(1.0, 0.50, 0.17);
+
+        // The church stands by itself on its rise, and the houses about it.
+        let mut taken: Vec<(f32, f32, f32)> = Vec::new();
+        let spot = v3(-66.0, 0.0, -186.0);
+        let spot = v3(spot.x, land::height(spot.x, spot.z) - 0.4, spot.z);
+        let turn = 0.32f32;
+        let on = wakes(&ink, &page, &road, spot);
+        items.push(Item { tree: CHURCH, place: Place::stand(spot, turn, 1.25, 1.25), on, seed: 77 });
+        taken.push((spot.x, spot.z, 19.0));
+        // Nothing stands where the great tree will.
+        taken.push((stage.tree.x, stage.tree.z, 33.0));
+        for (x, z) in [(0.0, 20.0), (9.0, 8.0), (-9.0, 8.0), (9.5, -6.0), (-9.5, -6.0)] {
+            let p = v3(x * turn.cos() + z * turn.sin(), 3.0, z * turn.cos() - x * turn.sin()) * 1.25;
+            lamps.push(Lamp { at: spot + p, glow: warm * 34.0, on });
+        }
+        let mut tries = 0;
+        while items.len() < 76 && tries < 60_000 {
+            tries += 1;
+            let (x, z) = (dice.off(235.0), dice.between(-285.0, 40.0));
+            if land::village(x, z) < 0.55 || dice.unit() > land::village(x, z) {
+                continue;
+            }
+            if taken.iter().any(|t| (t.0 - x) * (t.0 - x) + (t.1 - z) * (t.1 - z) < (t.2 + 9.5) * (t.2 + 9.5)) {
+                continue;
+            }
+            let kind = (dice.bits() % 4) as usize;
+            let lowest = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)].iter().map(|(a, b)| land::height(x + a, z + b)).fold(1e9f32, |a, b| if a < b { a } else { b });
+            let at = v3(x, lowest + 0.25, z);
+            // They look at the lake.
+            let turn = (-x).atan2(-z) + dice.off(0.45);
+            let big = dice.between(1.12, 1.42);
+            let on = wakes(&ink, &page, &road, at) + dice.between(0.0, 0.16);
+            taken.push((x, z, 9.5));
+            items.push(Item { tree: HOUSES + kind as u32, place: Place::stand(at, turn, big, big), on, seed: dice.bits() });
+            let (s, c) = (turn.sin(), turn.cos());
+            for (a, b, g) in [(0.0f32, 8.6f32, 30.0f32), (6.8, 0.0, 15.0), (-6.8, 0.0, 15.0)] {
+                let p = v3(c * a + s * b, 2.5, c * b - s * a) * big;
+                lamps.push(Lamp { at: at + p, glow: warm * g * dice.between(0.8, 1.2), on });
+            }
+            // Under some eaves hangs a string of lights.
+            if dice.unit() < 0.62 {
+                let hue = dice.unit();
+                for k in 0..22 {
+                    let u = k as f32 / 21.0 - 0.5;
+                    let p = v3(c * u * 8.6 + s * 6.7, 5.1 - 0.4 * (1.0 - 4.0 * u * u) + 1.6 * (1.0 - 2.0 * u.abs()), c * 6.7 - s * u * 8.6) * big;
+                    let g = if hue < 0.7 { v3(1.0, 0.62, 0.24) } else { [v3(1.0, 0.12, 0.08), v3(0.15, 1.0, 0.25), v3(0.25, 0.45, 1.0), v3(1.0, 0.65, 0.15)][k % 4] };
+                    bulbs.push(Bulb { at: at + p, glow: g * 9.0, on: on + k as f32 * 0.008, phase: dice.unit() * TAU, size: 0.10 });
+                }
+            }
+        }
+
+        // Lamps along the shore.
+        for k in 0..46 {
+            let a = PI_BACK * (k as f32 / 45.0 - 0.5);
+            let (dx, dz) = (a.sin(), -a.cos());
+            let r = land::shore(dx * 130.0, dz * 130.0) + 7.0;
+            let (x, z) = (dx * r, dz * r);
+            let at = v3(x, land::height(x, z) + 3.6, z);
+            let on = wakes(&ink, &page, &road, at);
+            lamps.push(Lamp { at, glow: warm * 20.0, on });
+            bulbs.push(Bulb { at, glow: v3(1.0, 0.60, 0.24) * 26.0, on, phase: dice.unit() * TAU, size: 0.26 });
+        }
+
+        // The woods, thick on the slopes and thin by the houses.
+        let mut row = -940.0f32;
+        while row < 760.0 {
+            let mut col = -940.0f32;
+            while col < 940.0 {
+                let r = (row * row + col * col).sqrt();
+                let gap = 7.4 + r * 0.0052;
+                let (x, z) = (col + dice.off(gap * 0.46), row + dice.off(gap * 0.46));
+                col += gap;
+                let mut chance = land::woods(x, z);
+                let v = land::village(x, z);
+                if v > 0.3 {
+                    chance = chance.max(0.10);
+                }
+                if chance <= 0.0 || dice.unit() > chance {
+                    continue;
+                }
+                if taken.iter().any(|t| (t.0 - x) * (t.0 - x) + (t.1 - z) * (t.1 - z) < (t.2 + 2.0) * (t.2 + 2.0)) {
+                    continue;
+                }
+                let at = v3(x, land::height(x, z) - 0.3, z);
+                if at.y > 285.0 {
+                    continue;
+                }
+                let tall = dice.between(12.0, 25.0) * if v > 0.3 { 0.62 } else { 1.0 };
+                let kind = (dice.bits() % KINDS as u32) as usize;
+                let on = wakes(&ink, &page, &road, at);
+                let place = Place::stand(at, dice.unit() * TAU, tall * dice.between(0.95, 1.3), tall);
+                let seed = dice.bits();
+                items.push(Item { tree: FIRS + kind as u32, place, on, seed });
+                // Those near the lake wear lights.
+                let near = r - land::shore(x, z);
+                if r < 330.0 && z < 60.0 && dice.unit() < if v > 0.3 { 0.85 } else { 0.42 * sat(1.3 - near / 170.0) } {
+                    let t = &tips[kind];
+                    let coloured = dice.unit() < 0.30;
+                    let n = 34;
+                    for k in 0..n {
+                        let tip = t[(dice.bits() as usize) % t.len()];
+                        let g = if coloured { [v3(1.0, 0.13, 0.08), v3(0.18, 1.0, 0.28), v3(0.28, 0.48, 1.0), v3(1.0, 0.68, 0.18)][k % 4] } else { v3(1.0, 0.66, 0.28) };
+                        bulbs.push(Bulb { at: place.point(tip * 1.02), glow: g * 7.0, on: on + tip.y * 0.25, phase: dice.unit() * TAU, size: 0.11 });
+                    }
+                    if near < 130.0 && dice.unit() < 0.5 {
+                        lamps.push(Lamp { at: at + v3(0.0, tall * 0.3, 0.0), glow: v3(1.0, 0.60, 0.25) * (tall * 0.9), on });
+                    }
+                }
+            }
+            row += 7.4 + row.abs() * 0.0052;
+        }
+
+        let (great, ends) = fir::grow(&fir::Fir { tall: 1.0, wide: 0.300, tiers: 44, boughs: 30, twigs: 11, seed: 25 });
+        let mut crown = Vec::new();
+        for tip in &ends {
+            // Lights along each bough, from its tip inwards.
+            let r = (tip.x * tip.x + tip.z * tip.z).sqrt();
+            let n = 1 + (r * 24.0) as usize;
+            for k in 0..n {
+                let u = 1.0 - k as f32 / (n as f32 + 0.6);
+                let p = v3(tip.x * u, tip.y + 0.30 * r * (1.0 - u) + 0.004, tip.z * u);
+                let pick = dice.unit();
+                let g = if pick < 0.80 { v3(1.0, 0.64, 0.24) } else if pick < 0.88 { v3(1.0, 0.14, 0.09) } else if pick < 0.94 { v3(0.30, 0.55, 1.0) } else { v3(1.0, 0.95, 0.85) };
+                crown.push(Bulb { at: p, glow: g * dice.between(9.0, 20.0), on: tip.y + dice.off(0.012), phase: dice.unit() * TAU, size: 0.20 });
+            }
+        }
+        // Garlands wind up around it.
+        for k in 0..2600 {
+            let u = k as f32 / 2600.0;
+            let y = 0.05 + 0.92 * u;
+            let a = u.powf(0.85) * TAU * 9.0;
+            let r = 0.305 * (1.0 - y).powf(0.86) * 1.03 + 0.010;
+            let p = v3(a.sin() * r, y - 0.36 * r, a.cos() * r);
+            crown.push(Bulb { at: p, glow: v3(1.0, 0.76, 0.40) * 22.0, on: y, phase: dice.unit() * TAU, size: 0.24 });
+        }
+
+        let mut lanterns = Vec::new();
+        for k in 0..430 {
+            let a = dice.unit() * TAU;
+            let r = 215.0 * dice.unit().sqrt();
+            let (x, z) = (a.sin() * r * 1.1, a.cos() * r * 0.75 - 60.0);
+            lanterns.push(Lantern {
+                at: v3(x, land::height(x, z) + 1.0, z),
+                up: dice.between(4.2, 8.4),
+                on: 7.0 + 12.5 * (k as f32 / 430.0) + dice.off(0.5),
+                phase: dice.unit() * TAU,
+                size: dice.between(0.85, 1.35),
+            });
+        }
+        let grid = Grid::new(&lamps);
+        Kit { stage, ink, road, swash: crate::gold::swash(tall), still, great: great.done(), lantern: lantern().done(), items, bulbs, crown, lamps, grid, lanterns, stars: sky::stars() }
+    }
+
+    /// The things that stand still, for rays.
+    pub fn world(&self) -> World<'_> {
+        let things: Vec<(u32, u32, Place)> = self.items.iter().enumerate().map(|(i, x)| (x.tree, i as u32, x.place)).collect();
+        World::new(self.still.iter().map(|t| &t.tree).collect(), &things)
+    }
+}
+
+const PI_BACK: f32 = 3.6;

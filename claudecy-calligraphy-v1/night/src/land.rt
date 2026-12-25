@@ -1,0 +1,144 @@
+//! The hills with what stands on them. Their places are those of the still that the film ends with.
+
+use crate::cabin::Cabin;
+use crate::fir::Fir;
+use crate::sheet::{cell, over, Cell, Sheet, nothing};
+use maths::{fbm, hex, lerp, noise3, sat, step, v3, Dice, V3};
+
+struct Hill {
+    base: f32,
+    swing: f32,
+    long: f32,
+    from: f32,
+    near: V3,
+    far: V3,
+    seed: f32,
+}
+
+impl Hill {
+    fn top(&self, x: f32) -> f32 {
+        self.base + self.swing * (x / self.long + self.from).sin() + 0.4 * self.swing * (x / (self.long * 0.37) + self.from * 2.0).sin()
+    }
+
+    fn at(&self, x: f32, y: f32, dim: f32) -> Cell {
+        let under = y - self.top(x) - 1.5 * noise3(v3(x * 0.03, self.seed, 0.0));
+        if under < 0.0 {
+            return nothing();
+        }
+        let t = sat(under / (1080.0 - self.base + self.swing));
+        // Wind has laid the snow in long soft waves.
+        let wave = fbm(v3(x * 0.006, y * 0.030, self.seed), 4);
+        let fine = fbm(v3(x * 0.05, y * 0.16, self.seed + 4.0), 3);
+        let c = self.near.lerp(self.far, t) * (1.0 + 0.22 * wave + 0.07 * fine + 0.10 * step(16.0, 0.0, under)) * (1.0 - dim);
+        cell(c, 1.0, 0.9 * wave + 0.4 * fine, -0.75 + 0.5 * wave, 1.0, 1.0)
+    }
+}
+
+pub struct Lands {
+    /// From the farthest to the nearest. The last one hangs in front of the writing.
+    pub sheets: Vec<Sheet>,
+    pub cabins: Vec<Cabin>,
+}
+
+const LEFT: f32 = -560.0;
+const RIGHT: f32 = 2480.0;
+
+pub fn lands(threads: usize) -> Lands {
+    let mut dice = Dice::new(1225);
+    let mut out = Vec::new();
+    // Mountains, far off.
+    let ridge = |x: f32, y: f32| -> Cell {
+        let up = 775.0 - 105.0 * maths::ridged(v3(x * 0.0021 + 3.0, 0.7, 0.0), 5) + 40.0;
+        let under = y - up;
+        if under < 0.0 {
+            return nothing();
+        }
+        let (a, b) = (maths::ridged(v3(x * 0.0085 + under * 0.004, y * 0.013, 3.0), 5), maths::ridged(v3(x * 0.0085 + under * 0.004 + 0.05, y * 0.013 - 0.05, 3.0), 5));
+        let slope = maths::clamp((a - b) * 5.0, -1.0, 1.0);
+        let snow = step(0.38, 0.66, a + 0.22 * step(60.0, 0.0, under));
+        let c = hex(0x2f2c6c).lerp(hex(0x8d88d0), 0.70 * snow) * (1.0 + 0.38 * slope);
+        // Mist lies at their feet.
+        let c = c.lerp(hex(0x7d5296), step(10.0, 120.0, under) * 0.80);
+        cell(c, 1.0, 0.5 * slope, -0.4, 0.0, 1.0)
+    };
+    out.push(Sheet::paint(LEFT, 610.0, RIGHT, 960.0, 1.0, 9_000.0, threads, ridge));
+
+    let hill = Hill { base: 850.0, swing: 26.0, long: 310.0, from: 0.6, near: hex(0x8f86cf), far: hex(0x5a549f), seed: 1.0 };
+    let mut firs: Vec<Fir> = Vec::new();
+    for i in 0..74 {
+        let x = LEFT + (i as f32 + dice.unit()) / 74.0 * (RIGHT - LEFT);
+        let y = hill.top(x) + 4.0 + dice.unit() * 16.0;
+        firs.push(Fir { x, y, h: dice.between(40.0, 92.0), dark: hex(0x34387a), snow: hex(0xa9a6e4), seed: dice.unit() * 40.0 });
+    }
+    firs.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+    let far = |x: f32, y: f32| -> Cell {
+        for f in firs.iter().rev() {
+            if (x - f.x).abs() < f.h * 0.3 {
+                if let Some(c) = f.at(x, y) {
+                    return c;
+                }
+            }
+        }
+        let dim = firs.iter().filter(|f| (x - f.x).abs() < f.h).map(|f| f.shadow(x, y)).fold(0.0f32, |a, b| a.max(b));
+        hill.at(x, y, dim)
+    };
+    out.push(Sheet::paint(LEFT, 730.0, RIGHT, 1110.0, 1.5, 2_600.0, threads, far));
+
+    let hill = Hill { base: 912.0, swing: 30.0, long: 420.0, from: 2.2, near: hex(0xc4bdf0), far: hex(0x7f79c4), seed: 2.0 };
+    let cabins = vec![
+        Cabin { x: 170.0, y: 925.0, size: 1.05, turn: 1.0, seed: 3 },
+        Cabin { x: 395.0, y: 952.0, size: 0.80, turn: -1.0, seed: 5 },
+        Cabin { x: 905.0, y: 935.0, size: 0.70, turn: 1.0, seed: 8 },
+    ];
+    let mut firs: Vec<Fir> = Vec::new();
+    for x in [-470.0, -390.0, -300.0, -215.0, -120.0, -40.0, 40.0, 95.0, 265.0, 318.0, 480.0, 560.0, 640.0, 730.0, 800.0, 1000.0, 1085.0, 1180.0, 1830.0, 1890.0, 1975.0, 2060.0, 2190.0, 2300.0f32] {
+        firs.push(Fir { x, y: hill.top(x) + 16.0, h: dice.between(100.0, 178.0), dark: hex(0x24356a), snow: hex(0xf0eeff), seed: dice.unit() * 40.0 });
+    }
+    firs.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+    let mid = |x: f32, y: f32| -> Cell {
+        for c in &cabins {
+            if let Some(c) = c.at(x, y) {
+                return if c.to_array()[3] < 1.0 { over(c, hill.at(x, y, 0.0)) } else { c };
+            }
+        }
+        for f in firs.iter().rev() {
+            if (x - f.x).abs() < f.h * 0.3 {
+                if let Some(c) = f.at(x, y) {
+                    return c;
+                }
+            }
+        }
+        let dim = firs.iter().map(|f| f.shadow(x, y)).chain(cabins.iter().map(|c| c.shadow(x, y))).fold(0.0f32, |a, b| a.max(b));
+        hill.at(x, y, dim)
+    };
+    out.push(Sheet::paint(LEFT, 690.0, RIGHT, 1130.0, 2.0, 1_300.0, threads, mid));
+
+    let hill = Hill { base: 1012.0, swing: 18.0, long: 520.0, from: 4.0, near: hex(0xefeaff), far: hex(0xb2a9e4), seed: 3.0 };
+    let tree = Fir { x: TREE.0, y: TREE.1, h: TREE.2, dark: hex(0x1d4d4a), snow: hex(0xfafaff), seed: 12.3 };
+    let near = |x: f32, y: f32| -> Cell {
+        if y < tree.y {
+            if let Some(c) = tree.at(x, y) {
+                // Its foot stands in the snow.
+                return c;
+            }
+        }
+        hill.at(x, y, tree.shadow(x, y))
+    };
+    out.push(Sheet::paint(LEFT, 660.0, RIGHT, 1150.0, 2.0, 700.0, threads, near));
+
+    // The bank in front.
+    let bank = |x: f32, y: f32| -> Cell {
+        let up = 1046.0 + 14.0 * (x / 210.0 + 1.0).sin() + 7.0 * (x / 71.0).sin() + 1.2 * noise3(v3(x * 0.06, 0.0, 8.0));
+        if y < up {
+            return nothing();
+        }
+        let wave = fbm(v3(x * 0.010, y * 0.05, 9.0), 4);
+        let c = hex(0xffffff).lerp(hex(0xcfc6f2), sat((y - up) / 46.0)) * lerp(1.0, 1.0 + 0.3 * wave, 0.6);
+        cell(c, 1.0, wave, -0.8, 1.0, 1.0)
+    };
+    out.push(Sheet::paint(LEFT, 1000.0, RIGHT, 1240.0, 1.5, -110.0, threads, bank));
+    Lands { sheets: out, cabins }
+}
+
+/// The foot of the big tree, and its height.
+pub const TREE: (f32, f32, f32) = (690.0, 1010.0, 290.0);

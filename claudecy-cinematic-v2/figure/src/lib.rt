@@ -1,0 +1,289 @@
+//! Claudecy: one painting, taken apart into her and the loose hair behind her, and moved by bending the paper: she breathes,
+//! sways, turns her head, points, blinks and winks, and the wind has her hair, her bow and her skirt.
+#![dialect(Rust)]
+
+mod cut;
+mod lids;
+mod sheet;
+
+use maths::{noise3, sat, step, v3, V3};
+use sheet::{Level, Sheet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The tip of her finger on the painting.
+pub const TIP: (f32, f32) = (171.0, 324.0);
+/// Where her eyes catch the light.
+pub const GLINTS: [(f32, f32); 2] = [(485.5, 240.0), (568.6, 234.0)];
+
+pub struct Her {
+    /// Red, green, blue and how solid; which way her outline faces; how near it is.
+    body: Sheet,
+    hair: Sheet,
+    eyes: [lids::Lid; 2],
+    /// How free her hair is to move, for each place on the painting.
+    free: Vec<f32>,
+    wide: usize,
+}
+
+/// Where she stands in the picture and how she holds herself.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub t: f32,
+    /// Pixels to one of the painting's, and where its upper left corner lies.
+    pub scale: f32,
+    pub x: f32,
+    pub y: f32,
+    /// How far she leans, how she turns and tilts her head, and how far her arm has turned, in radians.
+    pub lean: f32,
+    pub hop: f32,
+    pub tilt: f32,
+    pub yaw: f32,
+    pub nod: f32,
+    pub arm: f32,
+    /// How far each eye is closed; the second one can also smile shut.
+    pub blink: f32,
+    pub wink: f32,
+    pub smile: f32,
+    /// Where she looks: to the right and down, in the painting's pixels.
+    pub gaze: (f32, f32),
+    pub wind: f32,
+}
+
+/// The light about her.
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+    /// What the painting's own colours are multiplied by.
+    pub all: V3,
+    /// Light from behind on each side: left and right.
+    pub left: V3,
+    pub right: V3,
+    /// The star at her fingertip.
+    pub star: f32,
+    pub eyes: f32,
+    /// How far it lies out of focus, in the painting's pixels.
+    pub blur: f32,
+}
+
+/// Zero at the borders of a stretch, and one within it.
+#[inline(always)]
+fn within(a: f32, b: f32, soft: f32, x: f32) -> f32 {
+    step(a - soft, a, x) * step(b + soft, b, x)
+}
+
+/// Turns about a place.
+#[inline(always)]
+fn turn(p: (f32, f32), c: (f32, f32), a: f32) -> (f32, f32) {
+    let (s, k) = (a.sin(), a.cos());
+    let (x, y) = (p.0 - c.0, p.1 - c.1);
+    (c.0 + x * k - y * s, c.1 + x * s + y * k)
+}
+
+impl Her {
+    pub fn new(png: &[u8], threads: usize) -> Her {
+        let p = picture::read(png).unwrap();
+        let (body, hair, free) = cut::layers(&p);
+        let (w, h) = (p.w, p.h);
+        Her { body: Sheet::of(Level { w, h, at: body }, 0.0, 0.0, 1.0, threads), hair: Sheet::of(Level { w, h, at: hair }, 0.0, 0.0, 1.0, threads), eyes: lids::eyes(&p), free, wide: w }
+    }
+
+    /// Where on the painting the thing lies that is seen at a place, for her body. All moves are small, so each is undone
+    /// where it shows.
+    fn body_at(p: (f32, f32), s: &Pose) -> (f32, f32) {
+        let mut p = whole(p, s);
+        let t = s.t;
+        // Her arm turns about the elbow.
+        let w = step(655.0, 560.0, p.1) * step(372.0, 318.0, p.0 - 0.10 * (640.0 - p.1).max(0.0) * 0.0);
+        if w > 0.0 {
+            let q = turn(p, (326.0, 645.0), -s.arm * w);
+            p = q;
+        }
+        p = head(p, s, 1.0);
+        // The bobble of her hat swings after it.
+        let d = ((p.0 - 711.0) * (p.0 - 711.0) + (p.1 - 214.0) * (p.1 - 214.0)).sqrt();
+        let w = step(66.0, 36.0, d);
+        if w > 0.0 {
+            p = turn(p, (704.0, 172.0), -w * (0.16 * (t * 3.14 - 0.9).sin() + 0.05 * (t * 5.3).sin()) * (0.5 + 0.5 * s.wind));
+        }
+        // Her skirt has waves that run along its hem.
+        let w = step(790.0, 985.0, p.1);
+        if w > 0.0 {
+            let a = p.0 * 0.024 - t * 3.6;
+            p.0 -= w * s.wind * (7.5 * a.sin() + 3.0 * (a * 2.1 + 1.0).sin());
+            p.1 -= w * s.wind * (5.5 * (a + 1.3).sin() + 3.0);
+        }
+        // The tails of her bow.
+        for (x, k) in [(464.0f32, 0.0f32), (510.0, 1.1)] {
+            let w = step(520.0, 612.0, p.1) * step(640.0, 615.0, p.1) * step(26.0, 12.0, (p.0 - x).abs());
+            if w > 0.0 {
+                p.0 -= w * s.wind * (8.0 * (t * 3.4 + k - p.1 * 0.012).sin() - 3.0);
+            }
+        }
+        // The long locks in front.
+        for (x0, x1, y0, y1, k) in [(392.0f32, 462.0f32, 400.0f32, 566.0f32, 0.0f32), (586.0, 646.0, 430.0, 590.0, 2.0)] {
+            let w = within(x0, x1, 18.0, p.0) * step(y0, y1, p.1) * step(y1 + 44.0, y1 + 8.0, p.1);
+            if w > 0.0 {
+                p.0 -= w * s.wind * (5.5 * (t * 2.7 + k - p.1 * 0.014).sin() - 2.0);
+            }
+        }
+        // She smiles a little more or less.
+        let (mx, my) = ((p.0 - 530.5) / 25.0, (p.1 - 303.0) / 17.0);
+        let w = step(1.25, 0.7, (mx * mx + my * my).sqrt());
+        if w > 0.0 {
+            let k = 1.0 + s.smile * w;
+            p.1 = 298.0 + (p.1 - 298.0) / k;
+        }
+        p
+    }
+
+    fn hair_at(&self, p: (f32, f32), s: &Pose) -> (f32, f32) {
+        let mut p = whole(p, s);
+        p = head(p, s, 0.55);
+        let t = s.t;
+        // The farther down, the freer. Gusts travel down the strands.
+        let low = if p.0 < 450.0 { sat((p.1 - 590.0) / 230.0) } else { sat((p.1 - 235.0) / 600.0) };
+        let side = if p.0 < 450.0 { -1.0 } else { 1.0 };
+        let gust = 0.65 + 0.55 * noise3(v3(t * 0.55, side, 0.0));
+        let k = p.1 * 0.0125 - t * 3.0;
+        let fine = noise3(v3(p.0 * 0.022, p.1 * 0.010 - t * 0.9, 3.0 + side));
+        let free = self.free[(p.1.max(0.0) as usize).min(self.free.len() / self.wide - 1) * self.wide + (p.0.max(0.0) as usize).min(self.wide - 1)];
+        let a = low * low.sqrt() * s.wind * gust * (0.10 + 0.90 * free);
+        p.0 -= a * (17.0 * k.sin() + 15.0 * fine + 15.0);
+        p.1 += a * (8.0 * (k + 0.8).cos() + 7.0 * fine + 5.0);
+        p
+    }
+
+    /// Her picture: colours already weighed by how solid she is.
+    pub fn draw(&self, s: &Pose, l: &Light, w: usize, h: usize, threads: usize) -> Vec<[f32; 4]> {
+        let out = Mutex::new(vec![[0.0f32; 4]; w * h]);
+        let next = AtomicUsize::new(0);
+        let wide = (1.0 / s.scale).max(l.blur).max(0.3);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let y = next.fetch_add(1, Ordering::Relaxed);
+                    if y >= h {
+                        break;
+                    }
+                    let mut row = vec![[0.0f32; 4]; w];
+                    for (x, o) in row.iter_mut().enumerate() {
+                        let p = ((x as f32 + 0.5 - s.x) / s.scale, (y as f32 + 0.5 - s.y) / s.scale);
+                        if p.0 < 40.0 || p.0 > 1000.0 || p.1 < -60.0 {
+                            continue;
+                        }
+                        *o = self.one(p, s, l, wide);
+                    }
+                    out.lock().unwrap()[y * w..(y + 1) * w].copy_from_slice(&row);
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
+    fn one(&self, p: (f32, f32), s: &Pose, l: &Light, wide: f32) -> [f32; 4] {
+        let q = Self::body_at(p, s);
+        let e = self.eyes[if q.0 < 520.0 { 0 } else { 1 }].glance(q, s.gaze);
+        let mut c = if wide > 1.35 { self.body.look(e.0, e.1, wide).to_array() } else { self.body.sharp(e.0, e.1, wide) };
+        let v = lids::lay(&self.eyes, q, s, v3(c[0], c[1], c[2]));
+        (c[0], c[1], c[2]) = (v.x, v.y, v.z);
+        let mut out = [0.0f32; 4];
+        let mut a = c[3];
+        if a > 0.0 {
+            let v = shade(&c, q, l);
+            out = [v.x, v.y, v.z, a];
+        }
+        if a < 0.998 {
+            let q = self.hair_at(p, s);
+            let c = if wide > 1.35 { self.hair.look(q.0, q.1, wide).to_array() } else { self.hair.sharp(q.0, q.1, wide) };
+            if c[3] > 0.0 {
+                let v = shade(&c, q, &Light { left: l.left * 0.42, right: l.right * 0.55, ..*l });
+                let k = 1.0 - a;
+                out[0] += v.x * k;
+                out[1] += v.y * k;
+                out[2] += v.z * k;
+                a += c[3] * k;
+            }
+        }
+        out[3] = a;
+        if l.eyes > 0.0 {
+            // Stars in her eyes.
+            for (k, g) in GLINTS.iter().enumerate() {
+                let open = 1.0 - if k == 0 { s.blink } else { s.blink.max(s.wink) };
+                let (dx, dy) = (q.0 - g.0 - s.gaze.0, q.1 - g.1 - s.gaze.1);
+                let d2 = dx * dx + dy * dy;
+                if d2 < 900.0 && open > 0.3 {
+                    let rays = 0.55 / (1.0 + d2 * 0.16) + 0.75 * ((-dx.abs() * 2.2).exp() * (-dy.abs() * 0.26).exp() + (-dy.abs() * 2.2).exp() * (-dx.abs() * 0.26).exp());
+                    let v = l.eyes * open * rays * out[3];
+                    out[0] += 1.10 * v;
+                    out[1] += 1.00 * v;
+                    out[2] += 0.90 * v;
+                }
+            }
+        }
+        out
+    }
+
+    /// Where a place on the painting shows in the picture.
+    pub fn shows(&self, at: (f32, f32), s: &Pose) -> (f32, f32) {
+        let mut p = at;
+        for _ in 0..12 {
+            let q = Self::body_at(p, s);
+            p = (p.0 + (at.0 - q.0) * 0.9, p.1 + (at.1 - q.1) * 0.9);
+        }
+        (p.0 * s.scale + s.x, p.1 * s.scale + s.y)
+    }
+}
+
+/// What moves all of her: she leans from the hips, hops, and breathes.
+#[inline(always)]
+fn whole(p: (f32, f32), s: &Pose) -> (f32, f32) {
+    let mut p = turn(p, (505.0, 1080.0), -s.lean);
+    // Her body bends as she leans, so it isn't a board.
+    let u = sat((1000.0 - p.1) / 1000.0);
+    p.0 -= s.lean * 95.0 * u * (1.0 - u) * 2.0;
+    // On landing she gives a little.
+    let k = 1.0 + 0.012 * s.hop;
+    p.1 = 1000.0 + (p.1 - 1000.0) / k;
+    let breath = 0.5 + 0.5 * (s.t * 1.85).sin();
+    p.1 += 3.2 * breath * step(720.0, 480.0, p.1);
+    p
+}
+
+/// Her head: it tilts about the neck, and what is nearer to us shifts farther when it turns.
+#[inline(always)]
+fn head(p: (f32, f32), s: &Pose, share: f32) -> (f32, f32) {
+    let w = step(415.0, 325.0, p.1 + 0.10 * (p.0 - 530.0).abs());
+    let mut q = p;
+    if w > 0.0 {
+        q = turn(q, (532.0, 372.0), -s.tilt * w * share);
+        let (dx, dy) = ((q.0 - 527.0) / 92.0, (q.1 - 262.0) / 92.0);
+        let near = (-(dx * dx + dy * dy)).exp();
+        q.0 -= s.yaw * w * (13.0 * near + 3.0);
+        q.1 -= s.nod * w * (10.0 * near + 2.0);
+    }
+    q
+}
+
+/// The painting's colours in the light about her.
+#[inline(always)]
+fn shade(c: &[f32; 8], q: (f32, f32), l: &Light) -> V3 {
+    let base = v3(c[0], c[1], c[2]);
+    // A little darker towards the ground.
+    let fall = 1.0 - 0.30 * step(520.0, 1010.0, q.1);
+    let mut v = base * l.all * fall;
+    let a = c[3].max(1e-3);
+    // Thin strands have hardly a rim: `c[7]` is how thick she is there.
+    let (nx, ny, near, rim) = (c[4] / a, c[5] / a, c[6] / a, c[7] / a);
+    // Light from behind creeps round her outline.
+    let hair = base * 1.5 + v3(0.10, 0.08, 0.07) * c[3];
+    let lit = near * near * a;
+    let right = sat(0.5 + 0.62 * nx - 0.25 * ny);
+    let left = sat(0.5 - 0.62 * nx - 0.25 * ny);
+    v += (hair * 0.7 + V3::all(0.14 * rim)) * (l.right * (right * right) + l.left * (left * left)) * (lit * rim);
+    if l.star > 0.0 {
+        let (dx, dy) = (q.0 - TIP.0, q.1 - TIP.1);
+        let d2 = dx * dx + dy * dy;
+        v += base * v3(1.0, 0.74, 0.40) * (l.star * 9_000.0 / (d2 + 5_500.0));
+    }
+    v
+}

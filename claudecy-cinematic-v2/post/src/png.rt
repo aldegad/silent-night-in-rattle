@@ -1,0 +1,63 @@
+//! Writes a PNG with nothing but the format's own sums. The bytes are stored as they are.
+
+fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    for (i, e) in t.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *e = c;
+    }
+    t
+}
+
+fn chunk(out: &mut Vec<u8>, table: &[u32; 256], kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let from = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let mut c = u32::MAX;
+    for b in &out[from..] {
+        c = table[((c ^ *b as u32) & 255) as usize] ^ (c >> 8);
+    }
+    out.extend_from_slice(&(!c).to_be_bytes());
+}
+
+/// A file of 8-bit red, green and blue.
+pub fn png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let table = crc_table();
+    let mut raw = Vec::with_capacity(rgb.len() + h);
+    for row in rgb.chunks(w * 3) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut z = vec![0x78u8, 0x01];
+    let blocks = raw.chunks(65_535).count();
+    for (i, b) in raw.chunks(65_535).enumerate() {
+        z.push(if i + 1 == blocks { 1 } else { 0 });
+        z.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for part in raw.chunks(5_552) {
+        for x in part {
+            a += *x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut head = Vec::new();
+    head.extend_from_slice(&(w as u32).to_be_bytes());
+    head.extend_from_slice(&(h as u32).to_be_bytes());
+    head.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, &table, b"IHDR", &head);
+    chunk(&mut out, &table, b"sRGB", &[0]);
+    chunk(&mut out, &table, b"IDAT", &z);
+    chunk(&mut out, &table, b"IEND", &[]);
+    out
+}

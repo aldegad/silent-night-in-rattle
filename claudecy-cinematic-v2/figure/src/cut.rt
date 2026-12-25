@@ -1,0 +1,304 @@
+//! Takes the painting apart: the loose hair that hangs behind her, and everything else.
+
+use crate::sheet::{cell, nothing, Cell};
+use maths::{hex, light_of, noise3, v3, V3};
+use picture::Picture;
+
+/// Whether a place belongs to the hair behind her: by where it is, and by its colour, for hair there is paler than her
+/// jumper and redder than fur.
+fn loose(x: usize, y: usize, c: &[u8]) -> bool {
+    let (fx, fy) = (x as f32, y as f32);
+    let (r, g, b) = (c[0] as f32, c[1] as f32, c[2] as f32);
+    if r < 70.0 {
+        return false;
+    }
+    let pale = g / r;
+    let red = r > g * 1.28 && r > b * 1.18;
+    // Her skirt has red lines too: it begins at the waist and widens towards its hem.
+    let down = (fy - 688.0).max(0.0);
+    if fy > 688.0 && fx > 398.0 - 0.50 * down && fx < 616.0 + 0.42 * down {
+        return false;
+    }
+    // Lower left, behind her arm and her skirt.
+    if fx < 405.0 && fy > 596.0 && fy < 815.0 {
+        return red && pale > 0.235 && r > 92.0;
+    }
+    // Right of her sleeve, and all that hangs below it.
+    // The end of the lock in front of her arm isn't among it.
+    if fx > 604.0 && fy > if fx < 650.0 { 606.0 } else { 545.0 } && fy < 850.0 {
+        // Her hand is skin, and lighter.
+        let hand = fx < 662.0 && fy > 700.0 && fy < 800.0;
+        return red && !hand && pale > 0.235 && r > 92.0;
+    }
+    // The strands that fly outside her shoulder.
+    let edge = 688.0 + (fy - 250.0).max(0.0) * 0.255;
+    if fx > edge && fy > 252.0 && fy <= 545.0 {
+        return red && pale > 0.17;
+    }
+    false
+}
+
+/// How far each place is from the nearest one that isn't part of `solid`, up to a bound, by two passes.
+fn inside(solid: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut d: Vec<f32> = solid.iter().map(|a| if *a > 0.5 { 1e6 } else { 0.0 }).collect();
+    let (s, g) = (1.0f32, 1.414_2f32);
+    let get = |d: &Vec<f32>, x: i32, y: i32| if x < 0 || y < 0 || x >= w as i32 { 0.0 } else if y >= h as i32 { 1e6 } else { d[y as usize * w + x as usize] };
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = y as usize * w + x as usize;
+            let v = d[i].min(get(&d, x - 1, y) + s).min(get(&d, x, y - 1) + s).min(get(&d, x - 1, y - 1) + g).min(get(&d, x + 1, y - 1) + g);
+            d[i] = v;
+        }
+    }
+    for y in (0..h as i32).rev() {
+        for x in (0..w as i32).rev() {
+            let i = y as usize * w + x as usize;
+            let v = d[i].min(get(&d, x + 1, y) + s).min(get(&d, x, y + 1) + s).min(get(&d, x + 1, y + 1) + g).min(get(&d, x - 1, y + 1) + g);
+            d[i] = v;
+        }
+    }
+    d
+}
+
+/// A plate of numbers, softened.
+fn soft(from: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut a = from.to_vec();
+    for _ in 0..2 {
+        let mut b = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (lo, hi) = (x.saturating_sub(r), (x + r).min(w - 1));
+                b[y * w + x] = a[y * w + lo..=y * w + hi].iter().sum::<f32>() / (hi - lo + 1) as f32;
+            }
+        }
+        for x in 0..w {
+            for y in 0..h {
+                let (lo, hi) = (y.saturating_sub(r), (y + r).min(h - 1));
+                let mut s = 0.0;
+                for k in lo..=hi {
+                    s += b[k * w + x];
+                }
+                a[y * w + x] = s / (hi - lo + 1) as f32;
+            }
+        }
+    }
+    a
+}
+
+/// Her and her loose hair, as cells of a sheet: colour, how solid, which way the outline faces, how near it is.
+pub fn layers(p: &Picture) -> (Vec<Cell>, Vec<Cell>, Vec<f32>) {
+    let (w, h) = (p.w, p.h);
+    let (colour, solid) = clean(p);
+    let mut hair = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if solid[i] > 0.0 && loose(x, y, &p.rgba[i * 4..i * 4 + 4]) {
+                hair[i] = 1.0;
+            }
+        }
+    }
+    // Single dots of the wrong kind join what is about them.
+    for _ in 0..2 {
+        let near = soft(&hair, w, h, 1);
+        for i in 0..w * h {
+            if solid[i] > 0.0 {
+                if near[i] > 0.62 { hair[i] = 1.0 } else if near[i] < 0.30 { hair[i] = 0.0 }
+            }
+        }
+    }
+    let hair = soft(&hair, w, h, 1);
+    let mut own = vec![0.0f32; w * h];
+    let mut body = vec![0.0f32; w * h];
+    for i in 0..w * h {
+        own[i] = solid[i] * hair[i];
+        body[i] = solid[i] * (1.0 - hair[i]);
+    }
+    // Behind her the hair goes on for a while, in the colours that it has near her outline. What lies right at the outline
+    // has the colour of the drawn line, so it doesn't count.
+    let mut tint = colour.clone();
+    let not_hair: Vec<f32> = (0..w * h).map(|i| if own[i] > 0.9 || solid[i] < 0.5 { 1.0 } else { 0.0 }).collect();
+    let deep = inside(&not_hair, w, h);
+    let mut has: Vec<bool> = (0..w * h).map(|i| own[i] > 0.9 && deep[i] > 3.5).collect();
+    for _ in 0..22 {
+        let old = has.clone();
+        let before = tint.clone();
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                if old[i] || solid[i] < 0.5 {
+                    continue;
+                }
+                let (mut s, mut n) = (V3::ZERO, 0.0);
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                    let j = (y as i32 + dy) as usize * w + (x as i32 + dx) as usize;
+                    if old[j] {
+                        s += before[j];
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 {
+                    tint[i] = s * (1.0 / n) * 0.985;
+                    has[i] = true;
+                }
+            }
+        }
+    }
+    // The strands go on in it, softly.
+    let mut under: Vec<V3> = tint.clone();
+    for _ in 0..3 {
+        let old = under.clone();
+        for y in 3..h - 3 {
+            for x in 3..w - 3 {
+                let i = y * w + x;
+                if !has[i] || (own[i] > 0.9 && deep[i] > 3.5) {
+                    continue;
+                }
+                let (mut s, mut n) = (V3::ZERO, 0.0f32);
+                for (dx, dy) in [(0i32, 0i32), (-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, -2), (-2, 2), (2, 2), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let j = (y as i32 + dy) as usize * w + (x as i32 + dx) as usize;
+                    if has[j] {
+                        s += old[j];
+                        n += 1.0;
+                    }
+                }
+                under[i] = s * (1.0 / n.max(1.0));
+            }
+        }
+    }
+    for i in 0..w * h {
+        if has[i] && solid[i] >= 0.5 && !(own[i] > 0.9 && deep[i] > 3.5) {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let strand = 1.0 + 0.16 * noise3(v3(x * 0.30 + y * 0.05, y * 0.022, 0.0)) + 0.10 * noise3(v3(x * 0.71, y * 0.03, 4.0));
+            // Where the hair itself is seen it keeps its own colour.
+            let k = if own[i] > 0.9 { ((deep[i] - 1.5) / 2.0).max(0.0).min(1.0) } else { 0.0 };
+            tint[i] = (under[i] * strand).lerp(colour[i], k);
+            own[i] = 1.0;
+        }
+    }
+    // How free the hair is to move: not at all where she holds it.
+    let far = inside(&(0..w * h).map(|i| if body[i] > 0.5 { 0.0 } else { 1.0 }).collect::<Vec<f32>>(), w, h);
+    let free = soft(&far.iter().map(|d| (d / 62.0).min(1.0)).collect::<Vec<f32>>(), w, h, 5);
+    let whole: Vec<f32> = (0..w * h).map(|i| solid[i]).collect();
+    (cells(&colour, &body, &whole, w, h), cells(&tint, &own, &whole, w, h), free)
+}
+
+fn cells(colour: &[V3], solid: &[f32], outline: &[f32], w: usize, h: usize) -> Vec<Cell> {
+    let d = inside(outline, w, h);
+    let bounded: Vec<f32> = d.iter().map(|x| x.min(24.0)).collect();
+    // How thick she is about a place: the farthest that one gets from the outline near there.
+    let mut thick = bounded.clone();
+    for _ in 0..2 {
+        let old = thick.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let mut m = 0.0f32;
+                for (dx, dy) in [(0i32, 0i32), (-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, -2), (-2, 2), (2, 2)] {
+                    let (a, b) = ((x as i32 + dx).max(0).min(w as i32 - 1) as usize, (y as i32 + dy).max(0).min(h as i32 - 1) as usize);
+                    m = m.max(old[b * w + a]);
+                }
+                thick[y * w + x] = m;
+            }
+        }
+    }
+    let thick = soft(&thick, w, h, 1);
+    let smooth = soft(&bounded, w, h, 2);
+    let mut out = vec![nothing(); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if solid[i] <= 0.0 {
+                continue;
+            }
+            let at = |x: usize, y: usize| smooth[y.min(h - 1) * w + x.min(w - 1)];
+            let (gx, gy) = (at(x + 2, y) - at(x.saturating_sub(2), y), at(x, y + 2) - at(x, y.saturating_sub(2)));
+            let l = (gx * gx + gy * gy).sqrt().max(0.4);
+            let near = (-(d[i] - 0.5).max(0.0) / 8.5).exp();
+            out[i] = cell(colour[i], solid[i], -gx / l, -gy / l, near, 0.16 + 0.84 * ((thick[i] - 2.5) / 7.0).max(0.0).min(1.0));
+        }
+    }
+    out
+}
+
+/// The painting as light, without the paper that shone through at its edges.
+fn clean(p: &Picture) -> (Vec<V3>, Vec<f32>) {
+    let (w, h) = (p.w, p.h);
+    let paper = hex(0xfef4ec);
+    let mut solid = vec![0.0f32; w * h];
+    let mut colour = vec![V3::ZERO; w * h];
+    for i in 0..w * h {
+        let c = &p.rgba[i * 4..i * 4 + 4];
+        solid[i] = c[3] as f32 / 255.0;
+        let f = |x: u8| light_of(x as f32 / 255.0);
+        colour[i] = v3(f(c[0]), f(c[1]), f(c[2]));
+    }
+    // How near the clear part is, up to four pixels.
+    let mut depth = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if solid[y * w + x] <= 0.0 {
+                continue;
+            }
+            let mut least = 9.0f32;
+            for j in -4i32..=4 {
+                for i in -4i32..=4 {
+                    let (a, b) = (x as i32 + i, y as i32 + j);
+                    if a < 0 || b < 0 || a >= w as i32 || b >= h as i32 {
+                        continue;
+                    }
+                    if solid[b as usize * w + a as usize] < 0.35 {
+                        least = least.min(((i * i + j * j) as f32).sqrt());
+                    }
+                }
+            }
+            depth[y * w + x] = least;
+        }
+    }
+    let mut out = colour.clone();
+    let mut thick = solid.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if solid[i] <= 0.0 || depth[i] >= 3.0 {
+                continue;
+            }
+            let c = colour[i];
+            // At an edge the colour comes from the nearest places that lie well inside.
+            let (mut sum, mut most) = (V3::ZERO, 0.0f32);
+            for j in -5i32..=5 {
+                for k in -5i32..=5 {
+                    let (p, q) = (x as i32 + k, y as i32 + j);
+                    if p < 0 || q < 0 || p >= w as i32 || q >= h as i32 {
+                        continue;
+                    }
+                    let n = q as usize * w + p as usize;
+                    if depth[n] < 2.0 {
+                        continue;
+                    }
+                    let g = (-((j * j + k * k) as f32) / 5.0).exp() * if depth[n] >= 3.0 { 1.0 } else { 0.35 };
+                    sum += colour[n] * g;
+                    most += g;
+                }
+            }
+            let inside = if most > 1e-4 { sum * (1.0 / most) } else {
+                // A single hair: take the paper out of it.
+                let l = (c.luma() / paper.luma()).min(1.0);
+                v3(0.42, 0.035, 0.040) * (0.55 + 0.6 * l)
+            };
+            // The paper is the lightest thing there: what is lighter than the inside is paper.
+            let light = ((c.luma() - inside.luma()) / (paper.luma() - inside.luma()).max(0.05)).max(0.0).min(1.0);
+            let k = if inside.luma() > 0.55 { 0.35 } else { 1.0 };
+            thick[i] = solid[i] * (1.0 - light * k * if depth[i] < 1.8 { 1.0 } else { 0.35 });
+            let keep = ((depth[i] - 1.2) / 1.8).max(0.0).min(1.0);
+            out[i] = inside.lerp(c.min(inside * 1.5 + V3::all(0.02)), keep);
+        }
+    }
+    // The cut's stairs are smoothed.
+    let even = soft(&thick, w, h, 1);
+    for i in 0..w * h {
+        if thick[i] > 0.0 && even[i] < 0.999 {
+            thick[i] = thick[i].min(0.35 * thick[i] + 0.65 * even[i] * 1.12);
+        }
+    }
+    (out, thick)
+}

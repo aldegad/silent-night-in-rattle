@@ -1,0 +1,158 @@
+//! Sorts boxes into boxes: cuts where the two halves have the least surface for what is in them, until there are eight.
+
+use crate::{Node, Span, LEAF};
+use maths::V3;
+use std::simd::prelude::*;
+
+pub type Kids = [u32; 8];
+
+const BINS: usize = 12;
+
+struct Maker<'a> {
+    spans: &'a [Span],
+    mids: Vec<V3>,
+    order: Vec<u32>,
+    nodes: Vec<Node>,
+    leaves: Vec<(u32, u32)>,
+    most: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Part {
+    from: usize,
+    to: usize,
+    span: Span,
+}
+
+impl Maker<'_> {
+    fn whole(&self, from: usize, to: usize) -> Span {
+        let mut s = Span::EMPTY;
+        for i in &self.order[from..to] {
+            s.add(&self.spans[*i as usize]);
+        }
+        s
+    }
+
+    /// Cuts a part in two.
+    fn cut(&mut self, p: &Part) -> (Part, Part) {
+        let mut c = Span::EMPTY;
+        for i in &self.order[p.from..p.to] {
+            c.point(self.mids[*i as usize]);
+        }
+        let size = c.hi - c.lo;
+        let mut boxes = [[Span::EMPTY; BINS]; 3];
+        let mut count = [[0u32; BINS]; 3];
+        let scale = |s: f32| if s > 1e-9 { BINS as f32 * 0.9999 / s } else { 0.0 };
+        let k = [scale(size.x), scale(size.y), scale(size.z)];
+        for i in &self.order[p.from..p.to] {
+            let m = self.mids[*i as usize] - c.lo;
+            let s = &self.spans[*i as usize];
+            for (axis, at) in [m.x * k[0], m.y * k[1], m.z * k[2]].into_iter().enumerate() {
+                let b = (at as usize).min(BINS - 1);
+                boxes[axis][b].add(s);
+                count[axis][b] += 1;
+            }
+        }
+        let (mut best, mut axis, mut bin) = (f32::MAX, 3, 0);
+        for a in 0..3 {
+            if k[a] == 0.0 {
+                continue;
+            }
+            let mut right = [0.0f32; BINS];
+            let (mut s, mut n) = (Span::EMPTY, 0);
+            for b in (1..BINS).rev() {
+                s.add(&boxes[a][b]);
+                n += count[a][b];
+                right[b] = s.area() * n as f32;
+            }
+            let (mut s, mut n) = (Span::EMPTY, 0);
+            for b in 1..BINS {
+                s.add(&boxes[a][b - 1]);
+                n += count[a][b - 1];
+                let cost = s.area() * n as f32 + right[b];
+                if n > 0 && (n as usize) < p.to - p.from && cost < best {
+                    (best, axis, bin) = (cost, a, b);
+                }
+            }
+        }
+        let mid = if axis == 3 {
+            (p.from + p.to) / 2
+        } else {
+            let (lo, f) = (c.lo.part(axis), k[axis]);
+            let mut i = p.from;
+            let mut j = p.to;
+            while i < j {
+                let m = self.mids[self.order[i] as usize].part(axis) - lo;
+                if ((m * f) as usize).min(BINS - 1) < bin {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    self.order.swap(i, j);
+                }
+            }
+            if i == p.from || i == p.to { (p.from + p.to) / 2 } else { i }
+        };
+        (Part { from: p.from, to: mid, span: self.whole(p.from, mid) }, Part { from: mid, to: p.to, span: self.whole(mid, p.to) })
+    }
+
+    fn node(&mut self, whole: Part) -> u32 {
+        let here = self.nodes.len();
+        let zero = f32x8::splat(0.0);
+        self.nodes.push(Node { lo: [zero; 3], hi: [zero; 3], kid: [0; 8] });
+        let mut parts = [whole; 8];
+        let mut n = 1;
+        while n < 8 {
+            let (mut pick, mut size) = (8, -1.0f32);
+            for (i, p) in parts[..n].iter().enumerate() {
+                let s = p.span.area();
+                if p.to - p.from > self.most && s > size {
+                    (pick, size) = (i, s);
+                }
+            }
+            if pick == 8 {
+                break;
+            }
+            let (a, b) = self.cut(&parts[pick]);
+            parts[pick] = a;
+            parts[n] = b;
+            n += 1;
+        }
+        // A box that holds nothing lies where no ray gets to.
+        let mut lo = [[1e30f32; 8]; 3];
+        let mut hi = [[1e30f32; 8]; 3];
+        let mut kid = [0u32; 8];
+        for i in 0..n {
+            let p = parts[i];
+            for a in 0..3 {
+                lo[a][i] = p.span.lo.part(a);
+                hi[a][i] = p.span.hi.part(a);
+            }
+            kid[i] = if p.to - p.from <= self.most {
+                self.leaves.push((p.from as u32, p.to as u32));
+                LEAF | (self.leaves.len() - 1) as u32
+            } else {
+                self.node(p)
+            };
+        }
+        let f = |x: [[f32; 8]; 3]| [f32x8::from_array(x[0]), f32x8::from_array(x[1]), f32x8::from_array(x[2])];
+        self.nodes[here] = Node { lo: f(lo), hi: f(hi), kid };
+        here as u32
+    }
+}
+
+/// The nodes, the ranges of `order` that the leaves hold, and the order itself.
+pub(crate) fn gather(spans: &[Span], most: usize) -> (Vec<Node>, Vec<(u32, u32)>, Vec<u32>) {
+    let mut m = Maker {
+        spans,
+        mids: spans.iter().map(|s| s.mid()).collect(),
+        order: (0..spans.len() as u32).collect(),
+        nodes: Vec::with_capacity(spans.len() / (most * 3) + 1),
+        leaves: Vec::with_capacity(spans.len() * 2 / (most + 1) + 1),
+        most,
+    };
+    if !spans.is_empty() {
+        let span = m.whole(0, spans.len());
+        m.node(Part { from: 0, to: spans.len(), span });
+    }
+    (m.nodes, m.leaves, m.order)
+}

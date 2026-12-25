@@ -1,0 +1,264 @@
+//! The line before it writes. It runs out of the drawn world over the ice, where it becomes a bridge, along the shore as the
+//! village's road, and up into the sky, where it becomes the first letter: one stroke, all of the same gold.
+
+use crate::gold::{lift, Page};
+use crate::land;
+use crate::mesh::{Mesh, GOLD};
+use maths::{lerp, sat, step, v3, V3, TAU};
+
+/// A place on the line: how it lies there, half its width and thickness, when the light was there, and how far along it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    pub at: V3,
+    pub side: V3,
+    pub up: V3,
+    pub wide: f32,
+    pub deep: f32,
+    pub t: f32,
+    pub s: f32,
+}
+
+pub struct Road {
+    pub line: Vec<Node>,
+    /// The arches that carry it over the ice.
+    pub ribs: Vec<Vec<Node>>,
+    /// The lamps on its rails: where, when each comes on, and how far along.
+    pub lamps: Vec<(V3, f32, f32)>,
+    pub long: f32,
+}
+
+const EVEN: f32 = 0.9;
+
+/// Through all of these places on a smooth curve.
+fn through(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    for i in 0..p.len() - 1 {
+        let g = |j: i32| p[(i as i32 + j).max(0).min(p.len() as i32 - 1) as usize];
+        let (a, b, c, d) = (g(-1), g(0), g(1), g(2));
+        for k in 0..60 {
+            let u = k as f32 / 60.0;
+            let f = |a: f32, b: f32, c: f32, d: f32| 0.5 * (2.0 * b + (c - a) * u + (2.0 * a - 5.0 * b + 4.0 * c - d) * u * u + (3.0 * b - a - 3.0 * c + d) * u * u * u);
+            out.push((f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1)));
+        }
+    }
+    out.push(p[p.len() - 1]);
+    out
+}
+
+/// The same way in even steps.
+fn even(p: &[V3]) -> Vec<V3> {
+    let mut out = vec![p[0]];
+    let mut left = EVEN;
+    for w in p.windows(2) {
+        let (mut a, b) = (w[0], w[1]);
+        loop {
+            let d = (b - a).length();
+            if d < left {
+                left -= d;
+                break;
+            }
+            a = a.lerp(b, left / d);
+            out.push(a);
+            left = EVEN;
+        }
+    }
+    out
+}
+
+impl Road {
+    pub fn new(page: &Page, ink: &pen::Ink) -> Road {
+        let by = |turn: f32, off: f32| -> (f32, f32) {
+            let a = turn.to_radians();
+            let r = land::shore(a.sin() * 130.0, a.cos() * 130.0) + off;
+            (a.sin() * r, a.cos() * r)
+        };
+        let mut way = vec![(30.0, 158.0), (25.0, 128.0), (19.0, 98.0), (12.0, 66.0), (4.0, 30.0), (-11.0, -8.0), (-31.0, -46.0), (-54.0, -77.0), (-76.0, -95.0), (-94.0, -93.0)];
+        for turn in [231.0, 237.0, 243.0, 249.0, 255.0, 261.0, 267.0, 271.0] {
+            way.push(by(turn, 3.4));
+        }
+        let flat: Vec<V3> = through(&way).iter().map(|(x, z)| v3(*x, 0.0, *z)).collect();
+        let flat = even(&flat);
+        let nearest = |x: f32, z: f32| -> usize {
+            let d = |p: &V3| (p.x - x) * (p.x - x) + (p.z - z) * (p.z - z);
+            (0..flat.len()).fold(0, |b, i| if d(&flat[i]) < d(&flat[b]) { i } else { b })
+        };
+        let (from, first, lands) = (nearest(12.0, 60.0), nearest(3.0, 25.0), nearest(-82.0, -96.0));
+        // Over the ice it rises in one long bow, and on land it lies on the snow.
+        let mut at: Vec<V3> = flat.iter().enumerate().map(|(i, p)| {
+            let q = flat[(i + 1).min(flat.len() - 1)] - flat[i.max(1) - 1];
+            let side = v3(-q.z, 0.0, q.x).unit();
+            let ground = [-2.6f32, 0.0, 2.6].iter().map(|k| land::height(p.x + side.x * k, p.z + side.z * k)).fold(0.0f32, f32::max);
+            let u = sat((i as f32 - from as f32) / (lands - from) as f32);
+            let bow = 11.5 * (u * 3.141_592).sin().max(0.0).powf(0.85);
+            v3(p.x, (ground + 0.30).max(bow + 0.30), p.z)
+        }).collect();
+        let rises = at.len() - 1;
+        // Up into the sky, and into the first letter the way the pen will go on.
+        let m = &ink.marks[0];
+        let goal = page.at(m.x, m.y, lift(m.s) + 1.2);
+        let on = (page.right(m.x) * m.tx - V3::UP * m.ty).unit();
+        let start = at[rises];
+        let (a, b) = ((at[rises] - at[rises - 4]).unit() * 150.0 + V3::UP * 30.0, on * 170.0);
+        let climb: Vec<V3> = (0..=240).map(|k| {
+            let u = k as f32 / 240.0;
+            let (u2, u3) = (u * u, u * u * u);
+            start * (2.0 * u3 - 3.0 * u2 + 1.0) + a * (u3 - 2.0 * u2 + u) + goal * (3.0 * u2 - 2.0 * u3) + b * (u3 - u2)
+        }).collect();
+        at.extend(even(&climb).into_iter().skip(1));
+        at.push(goal);
+
+        let mut s = vec![0.0f32; at.len()];
+        for i in 1..at.len() {
+            s[i] = s[i - 1] + (at[i] - at[i - 1]).length();
+        }
+        let long = s[at.len() - 1];
+        let anchors = [(0.0, -s[first] / 62.0), (s[first], 0.0), (s[lands], story::SPARK as f32), (s[rises], story::RISE as f32), (long, story::beat_at(story::STROKES[0].start) as f32)];
+        let line: Vec<Node> = (0..at.len()).map(|i| {
+            let along = (at[(i + 1).min(at.len() - 1)] - at[i.max(1) - 1]).unit();
+            let side = along.cross(V3::UP).unit();
+            let up = side.cross(along);
+            let u = sat((s[i] - s[rises]) / (long - s[rises]));
+            let hand = 1.0 + 0.10 * (s[i] * 0.045).sin();
+            Node { at: at[i], side, up, wide: lerp(2.7 * hand, 0.55, u.powf(0.7)), deep: lerp(0.34, 0.30, u), t: pen::timed(&anchors, s[i]), s: s[i] }
+        }).collect();
+
+        // Arches: each grows from its crown down to the ice.
+        let mut ribs = Vec::new();
+        let (p, q) = (from as f32 + 12.0, lands as f32 - 5.0);
+        let count = ((q - p) * EVEN / 25.0).round();
+        for k in 0..count as usize {
+            let (a, b) = (lerp(p, q, k as f32 / count), lerp(p, q, (k + 1) as f32 / count));
+            let of = |x: f32| -> Node {
+                let i = (x as usize).min(line.len() - 2);
+                let (m, n) = (line[i], line[i + 1]);
+                let u = x - i as f32;
+                Node { at: m.at.lerp(n.at, u), t: lerp(m.t, n.t, u), s: lerp(m.s, n.s, u), ..m }
+            };
+            let crown = of(0.5 * (a + b)).t;
+            const N: usize = 56;
+            let spot: Vec<V3> = (0..=N).map(|j| {
+                let u = j as f32 / N as f32;
+                let o = of(lerp(a, b, u)).at;
+                v3(o.x, ((o.y - 0.55) * (u * 3.141_592).sin().max(0.0).powf(0.55)).max(0.02), o.z)
+            }).collect();
+            ribs.push((0..=N).map(|j| {
+                let u = j as f32 / N as f32;
+                let o = of(lerp(a, b, u));
+                let along = (spot[(j + 1).min(N)] - spot[j.max(1) - 1]).unit();
+                let up = o.side.cross(along);
+                let foot = (2.0 * u - 1.0).abs();
+                Node { at: spot[j], side: o.side, up, wide: 1.75, deep: lerp(0.62, 0.34, foot), t: crown + 0.06 + 0.17 * foot, s: o.s }
+            }).collect());
+        }
+        let mut lamps = Vec::new();
+        let mut next = s[first] - 95.0;
+        for n in &line {
+            if n.s >= next && n.s < s[rises] {
+                next = n.s + 5.4;
+                for k in [-1.0f32, 1.0] {
+                    lamps.push((n.at + n.side * ((n.wide + 0.5) * k) + V3::UP * 1.35, n.t + 0.03, n.s));
+                }
+            }
+        }
+        Road { line, ribs, lamps, long }
+    }
+
+    /// Where the light is that draws it.
+    pub fn head(&self, t: f32) -> V3 {
+        let n = &self.line;
+        let (mut lo, mut hi) = (0, n.len() - 1);
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if n[mid].t <= t { lo = mid } else { hi = mid }
+        }
+        let (a, b) = (&n[lo], &n[hi]);
+        let u = sat((t - a.t) / (b.t - a.t).max(1e-6));
+        a.at.lerp(b.at, u) + a.up * 0.9
+    }
+
+    /// Up to where the star has drawn it in again, before it falls.
+    pub fn cut(&self, t: f32) -> f32 {
+        let u = sat((t - story::GATHER as f32) / (story::FALL - 0.05 - story::GATHER) as f32);
+        self.long * u * u * 1.001
+    }
+
+    /// All of it that lies there at a time.
+    pub fn build(&self, now: f32, m: &mut Mesh) {
+        let cut = self.cut(now);
+        if cut >= self.long {
+            return;
+        }
+        self.band(&self.line, now, cut, true, m);
+        for r in &self.ribs {
+            // An arch grows both ways, so it is laid as two halves.
+            let mid = r.len() / 2;
+            let left: Vec<Node> = r[..=mid].iter().rev().copied().collect();
+            self.band(&left, now, cut, false, m);
+            self.band(&r[mid..], now, cut, false, m);
+        }
+    }
+
+    fn band(&self, nodes: &[Node], now: f32, cut: f32, waves: bool, m: &mut Mesh) {
+        const ROUND: usize = 12;
+        let ring = |n: &Node, k: usize| -> (V3, V3) {
+            let age = now - n.t;
+            let loose = { let u = (age / 0.12).max(0.0); if u > 9.0 || !waves { 0.0 } else { u * (1.0 - u).exp() } };
+            let grow = (0.30 + 0.70 * step(0.0, 0.15, age)) * (1.0 + 0.16 * (-((age - 0.24) / 0.09) * ((age - 0.24) / 0.09)).exp());
+            let at = n.at + n.up * (0.8 * loose * (1.0 + (n.s * 0.30 - now * 19.0).sin())) + n.side * (0.7 * loose * (n.s * 0.21 - now * 15.0).sin());
+            let (a, b) = (n.wide * grow, n.deep);
+            let w = (k as f32 + 0.5) / ROUND as f32 * TAU;
+            let (s, c) = (w.sin(), w.cos());
+            (at + n.side * (a * c) + n.up * (b * s), (n.side * (c / a) + n.up * (s / b)).unit())
+        };
+        let mut last: Option<(Vec<(V3, V3)>, f32)> = None;
+        let mut close = |r: &[(V3, V3)], mid: V3, way: V3, age: f32| {
+            for k in 0..ROUND {
+                let (a, b) = (r[k], r[(k + 1) % ROUND]);
+                m.tri([a.0, b.0, mid + way * 0.5], [(a.1 + way * 0.4).unit(), (b.1 + way * 0.4).unit(), way], GOLD, [age; 3]);
+            }
+        };
+        let mut sides: Vec<([V3; 3], [V3; 3], [f32; 3])> = Vec::new();
+        let mut end: Option<(Vec<(V3, V3)>, V3, V3, f32)> = None;
+        for i in 0..nodes.len() {
+            let mut n = nodes[i];
+            if n.s < cut {
+                continue;
+            }
+            let done = n.t > now;
+            if done {
+                // The light stands between two places.
+                if i == 0 || last.is_none() {
+                    break;
+                }
+                let a = &nodes[i - 1];
+                let u = sat((now - a.t) / (n.t - a.t).max(1e-6));
+                n = Node { at: a.at.lerp(n.at, u), t: now, wide: lerp(a.wide, n.wide, u), s: lerp(a.s, n.s, u), ..n };
+            }
+            // So wide a piece of metal cools sooner to the eye.
+            let age = (now - n.t) * 2.8;
+            let r: Vec<(V3, V3)> = (0..ROUND).map(|k| ring(&n, k)).collect();
+            let along = n.up.cross(n.side);
+            if let Some((l, old)) = &last {
+                for k in 0..ROUND {
+                    let p = (k + 1) % ROUND;
+                    let (a, b, c, d) = (l[k], l[p], r[p], r[k]);
+                    sides.push(([a.0, b.0, c.0], [a.1, b.1, c.1], [*old, *old, age]));
+                    sides.push(([a.0, c.0, d.0], [a.1, c.1, d.1], [*old, age, age]));
+                }
+            } else {
+                close(&r, n.at, -along, age);
+            }
+            end = Some((r.clone(), n.at, along, age));
+            last = Some((r, age));
+            if done {
+                break;
+            }
+        }
+        if let Some((r, mid, way, age)) = end {
+            close(&r, mid, way, age);
+        }
+        for (p, n, a) in sides {
+            m.tri(p, n, GOLD, a);
+        }
+    }
+}

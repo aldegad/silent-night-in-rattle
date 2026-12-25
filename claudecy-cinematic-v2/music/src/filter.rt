@@ -1,0 +1,155 @@
+//! Filters, and the slow wandering that keeps noise and strings alive.
+
+use crate::SPEED;
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// Two poles and two zeros (Bristow-Johnson's forms).
+#[derive(Clone, Copy)]
+pub struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 2],
+}
+
+impl Biquad {
+    fn from(b: [f64; 3], a: [f64; 3]) -> Biquad {
+        Biquad { b: [b[0] / a[0], b[1] / a[0], b[2] / a[0]], a: [a[1] / a[0], a[2] / a[0]], z: [0.0; 2] }
+    }
+
+    /// From coefficients as they stand in a standard, with the first of `a` one.
+    pub fn given(b: [f64; 3], a1: f64, a2: f64) -> Biquad {
+        Biquad { b, a: [a1, a2], z: [0.0; 2] }
+    }
+
+    fn angle(f: f64, q: f64) -> (f64, f64) {
+        let w = TAU * f.min(SPEED as f64 * 0.49) / SPEED as f64;
+        (w.cos(), w.sin() / (2.0 * q))
+    }
+
+    pub fn low(f: f64, q: f64) -> Biquad {
+        let (c, k) = Biquad::angle(f, q);
+        Biquad::from([(1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5], [1.0 + k, -2.0 * c, 1.0 - k])
+    }
+
+    pub fn high(f: f64, q: f64) -> Biquad {
+        let (c, k) = Biquad::angle(f, q);
+        Biquad::from([(1.0 + c) * 0.5, -1.0 - c, (1.0 + c) * 0.5], [1.0 + k, -2.0 * c, 1.0 - k])
+    }
+
+    /// Lets a band through, with a gain of one in its middle.
+    pub fn band(f: f64, q: f64) -> Biquad {
+        let (c, k) = Biquad::angle(f, q);
+        Biquad::from([k, 0.0, -k], [1.0 + k, -2.0 * c, 1.0 - k])
+    }
+
+    /// Lifts or lowers a band by `gain` decibels.
+    pub fn bell(f: f64, q: f64, gain: f64) -> Biquad {
+        let (c, k) = Biquad::angle(f, q);
+        let a = crate::db(gain * 0.5);
+        Biquad::from([1.0 + k * a, -2.0 * c, 1.0 - k * a], [1.0 + k / a, -2.0 * c, 1.0 - k / a])
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// One filter after another.
+#[inline(always)]
+pub fn through(row: &mut [Biquad], x: f64) -> f64 {
+    let mut x = x;
+    for f in row.iter_mut() {
+        x = f.next(x);
+    }
+    x
+}
+
+/// A filter whose place may move at every sample (Simper's form of the state-variable filter).
+#[derive(Clone, Copy)]
+pub struct Sweep {
+    a: f64,
+    b: f64,
+}
+
+impl Sweep {
+    pub fn new() -> Sweep {
+        Sweep { a: 0.0, b: 0.0 }
+    }
+
+    /// Gives what is below `f`, and what is about it.
+    #[inline(always)]
+    pub fn next(&mut self, x: f64, f: f64, q: f64) -> (f64, f64) {
+        // The tangent, by a fraction that is good to a third of the sampling rate.
+        let w = 3.141_592_653_589_793 * f.min(SPEED as f64 * 0.45) / SPEED as f64;
+        let w2 = w * w;
+        let g = w * (945.0 - 105.0 * w2 + w2 * w2) / (945.0 - 420.0 * w2 + 15.0 * w2 * w2);
+        let k = 1.0 / q;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let v3 = x - self.b;
+        let v1 = a1 * (self.a + g * v3);
+        let v2 = self.b + g * v1;
+        self.a = 2.0 * v1 - self.a;
+        self.b = 2.0 * v2 - self.b;
+        (v2, v1 * k)
+    }
+}
+
+/// White noise from -1 to 1.
+pub struct Hiss {
+    dice: Dice,
+}
+
+impl Hiss {
+    pub fn new(seed: u64) -> Hiss {
+        Hiss { dice: Dice::new(seed) }
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self) -> f64 {
+        self.dice.bits() as i32 as f64 * (1.0 / 2_147_483_648.0)
+    }
+}
+
+/// A value that wanders between -1 and 1, about `rate` times a second, along a smooth curve through random points.
+pub struct Drift {
+    dice: Dice,
+    p: [f64; 4],
+    t: f64,
+    step: f64,
+}
+
+impl Drift {
+    pub fn new(seed: u64, rate: f64) -> Drift {
+        let mut dice = Dice::new(seed);
+        let mut p = [0.0; 4];
+        for x in p.iter_mut() {
+            *x = dice.off(1.0) as f64;
+        }
+        Drift { t: dice.unit() as f64, dice, p, step: rate / SPEED as f64 }
+    }
+
+    /// Goes on by `n` samples.
+    #[inline(always)]
+    pub fn next(&mut self, n: usize) -> f64 {
+        self.t += self.step * n as f64;
+        while self.t >= 1.0 {
+            self.t -= 1.0;
+            self.p = [self.p[1], self.p[2], self.p[3], self.dice.off(1.0) as f64];
+        }
+        let (t, p) = (self.t, &self.p);
+        let (t2, t3) = (t * t, t * t * t);
+        // A cubic spline, whose slope and bend have no steps.
+        ((p[0] + 4.0 * p[1] + p[2])
+            + 3.0 * (p[2] - p[0]) * t
+            + 3.0 * (p[0] - 2.0 * p[1] + p[2]) * t2
+            + (-p[0] + 3.0 * p[1] - 3.0 * p[2] + p[3]) * t3)
+            * (1.0 / 6.0)
+            * 1.6
+    }
+}

@@ -1,0 +1,258 @@
+//! Bowed strings. Every player has one bow and one string at a time: on a new note the finger moves and the
+//! bow turns, and nobody does it at quite the same moment. The bow catches and lets go of the string once in each swing,
+//! which gives all the harmonics at once and a breath of rosin with them. Then the wood answers, and it answers each
+//! pitch differently, so that a hand that shakes makes every harmonic shimmer in its own way.
+
+use crate::filter::{Drift, Hiss};
+use crate::ring::pitch;
+use crate::space::{answer_of_wood, convolve, strength, Pair, Wood};
+use crate::{rise, silence, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+const STEP: usize = 32;
+const MOST: usize = 44;
+
+/// A note of one voice, from when to when, and how much it stands out.
+#[derive(Clone, Copy)]
+pub struct Held {
+    pub from: f64,
+    pub to: f64,
+    pub key: f64,
+    pub level: f64,
+}
+
+/// What one player does with a note: when the finger is there, where it lands, how long it takes to slide there, and how
+/// strongly the bow is to draw.
+#[derive(Clone, Copy)]
+struct Turn {
+    at: f64,
+    key: f64,
+    slide: f64,
+    lean: f64,
+}
+
+/// How they go from note to note. With `FIRM` each note has a bow of its own, which one hears; `TENDER` is a section that
+/// sings under its breath: two notes to a bow, nobody quite together, and hands that begin to shake late and slowly.
+#[derive(Clone, Copy)]
+pub struct Touch {
+    /// How far apart in time and in pitch they are, against the usual.
+    pub late: f64,
+    pub apart: f64,
+    /// How long the finger takes from one note to the next, against the usual.
+    pub glide: f64,
+    /// Whether short notes go two to a bow.
+    pub slurs: bool,
+    /// How much one hears of the bow as it catches the string, and for how long it lets go of it.
+    pub bite: f64,
+    pub gap: f64,
+    /// By how many swings to the second the hand is slower, how much of the shaking there is at once, and how long the rest waits.
+    pub slow: f64,
+    pub still: f64,
+    pub wait: f64,
+}
+
+pub const FIRM: Touch = Touch { late: 1.0, apart: 1.0, glide: 1.0, slurs: false, bite: 1.0, gap: 0.030, slow: 0.0, still: 0.50, wait: 0.4 };
+pub const TENDER: Touch = Touch { late: 1.9, apart: 1.7, glide: 1.8, slurs: true, bite: 0.18, gap: 0.048, slow: 0.7, still: 0.10, wait: 1.0 };
+
+/// Players who share a stand.
+pub struct Desk {
+    pub players: usize,
+    /// Where they sit, from -1 to 1.
+    pub pan: f64,
+    /// How far the hand shakes, in hundredths of a semitone.
+    pub shake: f64,
+    /// The pitch above which the tone falls off when they play softly, and when they play out.
+    pub dark: f64,
+    pub bright: f64,
+    /// The lowest pitch that the body answers.
+    pub body: f64,
+    /// How much of the bow's own noise there is.
+    pub rosin: f64,
+    /// Whether the finger only touches the string, which leaves almost nothing but the main tone.
+    pub light: bool,
+    pub touch: Touch,
+    pub seed: u64,
+}
+
+/// One player's string, before the wood. `force` is how hard the bow is to press, from moment to moment.
+fn player(line: &[Held], desk: &Desk, wood: &[Pair], seed: u64, force: &dyn Fn(f64) -> f64, out: &mut Track) {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(seed);
+    let first = line[0].from + dice.between(-0.05, 0.06) as f64;
+    let last = line[line.len() - 1].to + dice.between(-0.05, 0.10) as f64;
+    let mut turns: Vec<Turn> = Vec::new();
+    // Where the bow turns. On a new note it does so, but for short ones, which go with the one before; and on a long note
+    // at the bar, or thereabouts.
+    let mut bows: Vec<(f64, f64)> = Vec::new();
+    let touch = desk.touch;
+    let mut tied = false;
+    for (i, n) in line.iter().enumerate() {
+        let at = if i == 0 { first } else { n.from + dice.between(-0.020, 0.030) as f64 * touch.late };
+        // Over a leap one hears the hand travel, unless it is so wide that another string is nearer.
+        let leap = if i == 0 { 0.0 } else { (n.key - line[i - 1].key).abs() };
+        let slide = if leap > 8.0 { 0.012 } else { dice.between(0.014, 0.046) as f64 * if n.to - n.from < 0.2 { 0.8 } else { 1.0 + 0.30 * leap } * touch.glide };
+        // A good player leans on the notes that the wood does not give.
+        let lean = strength(wood, 0.0, pitch(n.key)).max(0.15).powf(-0.6) * n.level;
+        turns.push(Turn { at, key: n.key + dice.off(0.045) as f64, slide, lean });
+        tied = touch.slurs && i > 0 && !tied && leap > 0.5 && n.to - n.from < 0.3;
+        if tied {
+            // It goes on in the same bow.
+        } else if n.to - n.from > 0.4 {
+            bows.push((at, dice.between(0.50, 0.78) as f64));
+        } else if n.to - n.from > 0.1 {
+            // Quick notes go one to a bow as well, but the bow hardly stops.
+            bows.push((at, dice.between(0.16, 0.46) as f64));
+        }
+        let mut t = n.from + story::BAR as f64;
+        while t < n.to - 0.6 {
+            bows.push((t + dice.off(0.16) as f64, dice.between(0.40, 0.65) as f64));
+            t += story::BAR as f64;
+        }
+    }
+    // No two of them hear the pitch alike, and that is what makes a section of them out of one string.
+    let own = dice.off(0.060) as f64 * touch.apart;
+    let rate = dice.between(5.0, 6.1) as f64 - touch.slow;
+    let deep = desk.shake * dice.between(0.7, 1.25) as f64;
+    let begins = dice.between(0.10, 0.26) as f64;
+    let loud = dice.between(0.8, 1.15) as f64;
+    let catch = dice.between(0.55, 1.10) as f64;
+    let mut wander = Drift::new(dice.bits() as u64, 0.6);
+    let mut unsteady = Drift::new(dice.bits() as u64, 13.0);
+    let mut swell = Drift::new(dice.bits() as u64, 1.4);
+    let mut haste = Drift::new(dice.bits() as u64, 0.5);
+    let mut hiss = Hiss::new(dice.bits() as u64);
+    let mut before = 0.0f64;
+    let (mut zs, mut zc) = (0.0f64, 1.0f64);
+    let mut turn = 0.0f64;
+    let mut shake = dice.unit() as f64;
+    // By how many swings the string is behind, see `score::bend`.
+    let mut owed = 0.0f64;
+    let (mut soft, mut hard) = ([0.0f64; MOST], [0.0f64; MOST]);
+    let mut count = 0;
+    let mut tuned = 0.0f64;
+    let mut now = 0;
+    let (mut g0, mut b0) = (0.0f64, 0.0f64);
+    let ends = (((last + 0.9) * speed) as usize).min(out.len());
+    let mut i = (first.max(0.0) * speed) as usize;
+    while i < ends {
+        let t = i as f64 / speed;
+        while now + 1 < turns.len() && t >= turns[now + 1].at {
+            now += 1;
+        }
+        let Turn { at: since, key, slide, lean } = turns[now];
+        let until = if now + 1 < turns.len() { turns[now + 1].at } else { last };
+        let was = if now > 0 { turns[now - 1] } else { Turn { at: since, key: key - 0.25, slide, lean } };
+        let key = was.key + (key - was.key) * rise(0.0, slide, t - since);
+        let lean = was.lean + (lean - was.lean) * rise(0.0, 0.12, t - since);
+        // The hand begins to shake once the finger is down.
+        shake += (rate + 0.35 * haste.next(STEP)) * STEP as f64 / speed;
+        // It goes on through quick notes, and is widest on the long ones.
+        let warm = touch.still + (1.0 - touch.still) * rise(begins * touch.wait, begins * touch.wait + 0.30, t - since);
+        let off = deep * warm * (0.55 + 0.60 * force(t)) * (shake * TAU).sin() + 6.0 * wander.next(STEP) + 3.4 * unsteady.next(STEP);
+        let f = pitch(key + own + off * 0.01);
+        let bend = crate::score::bend(t);
+        if bend > 0.0 {
+            owed += (pitch(key + own + off * 0.01 + bend) - f) * STEP as f64 / speed;
+        } else if owed > 0.0 {
+            let (s, c) = (owed.fract() * TAU).sin_cos();
+            (zc, zs) = (zc * c - zs * s, zs * c + zc * s);
+            turn = (turn + owed).fract();
+            (owed, tuned) = (0.0, 0.0);
+        }
+        if (f / tuned.max(1.0) - 1.0).abs() > 0.004 {
+            tuned = f;
+            count = ((9_500.0 / f) as usize).max(4).min(MOST);
+            for n in 0..count {
+                let g = f * (n + 1) as f64;
+                let k = 1.0 / (n + 1) as f64;
+                // The mute takes the glare away, and leaves the silk.
+                let fall = |at: f64| (1.0 + (g / at) * (g / at)).powf(-0.75);
+                // In a room the main tone of a section stands above the rest.
+                let touched = if desk.light { [1.0, 0.10][(n > 0) as usize] } else { [1.75, 1.20, 0.78][n.min(2)] };
+                soft[n] = k * touched * fall(desk.dark);
+                hard[n] = k * touched * fall(desk.bright);
+            }
+        }
+        let press = force(t);
+        // A long note swells to its middle and gives way to the next.
+        let along = ((t - since) / (until - since).max(0.1)).max(0.0).min(1.0);
+        let arch = 0.36 * ((until - since) / 1.2).min(1.0);
+        let breath = 1.0 + arch * ((along * TAU * 0.5).sin() - 0.62);
+        let mut e = press * lean * breath * loud * (1.0 + 0.10 * swell.next(STEP)) * rise(0.0, if first < 0.2 { 0.035 } else { 0.13 }, t - first) * (1.0 - rise(last, last + 0.55, t));
+        // Where the bow turns it stands still for an instant, then catches the string again, brighter than it goes on.
+        let mut bite = 0.0;
+        for b in &bows {
+            let u = t - b.0;
+            if u.abs() < 0.5 {
+                e *= 1.0 - b.1 * (-(u / touch.gap) * (u / touch.gap)).exp();
+                if u > 0.0 {
+                    bite = (1.0 - (-u / 0.016).exp()) * (-u / 0.075).exp() * touch.bite;
+                }
+            }
+        }
+        e *= 1.0 + 0.45 * bite * catch;
+        let bright = (press.min(1.3) * 0.85 * (0.86 + 0.22 * (along * TAU * 0.5).sin()) + 0.55 * bite * catch).min(1.35);
+        let grit = desk.rosin * (1.0 + 3.2 * bite * catch);
+        let (ds, dc) = (TAU * f / speed).sin_cos();
+        let to = (i + STEP).min(ends);
+        for k in i..to {
+            let x = (k - i) as f64 / STEP as f64;
+            let (e, b) = (g0 + (e - g0) * x, b0 + (bright - b0) * x);
+            (zc, zs) = (zc * dc - zs * ds, zs * dc + zc * ds);
+            turn += f / speed;
+            if turn >= 1.0 {
+                turn -= 1.0;
+            }
+            // Each harmonic from the two before it.
+            let twice = 2.0 * zc;
+            let (mut was, mut is) = (0.0f64, zs);
+            let (mut p, mut q) = (0.0f64, 0.0f64);
+            for n in 0..count {
+                p += soft[n] * is;
+                q += hard[n] * is;
+                (was, is) = (is, twice * is - was);
+            }
+            // Rosin gives way when the string slips, at the start of each swing.
+            let slip = (-turn * 14.0).exp();
+            let raw = hiss.next();
+            let fine = raw - before;
+            before = raw;
+            let grain = (raw * (0.25 + 2.2 * slip) + 0.55 * fine) * grit;
+            out[k][0] += ((p + (q - p) * b + grain) * e) as f32;
+        }
+        g0 = e;
+        b0 = bright;
+        let r = 1.0 / (zc * zc + zs * zs).sqrt();
+        zc *= r;
+        zs *= r;
+        i = to;
+    }
+}
+
+/// The players of a desk, through the wood of their instruments, from where they sit.
+pub fn play(line: &[Held], desk: &Desk, force: &dyn Fn(f64) -> f64) -> Track {
+    let mut raw = silence();
+    let wood = answer_of_wood(&Wood { low: desk.body, high: 10_000.0, modes: 110, q: 14.0, hill: 2_300.0, seed: desk.seed });
+    // After a rest they begin anew.
+    let mut from = 0;
+    for i in 1..line.len() + 1 {
+        if i == line.len() || line[i].from > line[i - 1].to + 0.02 {
+            for k in 0..desk.players {
+                player(&line[from..i], desk, &wood, desk.seed * 31 + k as u64 + 7_000 * from as u64, force, &mut raw);
+            }
+            from = i;
+        }
+    }
+    let sound = convolve(&raw, &wood);
+    // Two microphones, a little apart: the nearer one is louder and hears it sooner.
+    let a = (desk.pan + 1.0) * TAU * 0.125;
+    let (l, r) = (a.cos() as f32, a.sin() as f32);
+    let late = (desk.pan.abs() * 40.0) as usize;
+    let (dl, dr) = if desk.pan > 0.0 { (late, 0) } else { (0, late) };
+    let mut out = silence();
+    for i in late..out.len() {
+        out[i] = [sound[i - dl][0] * l, sound[i - dr][0] * r];
+    }
+    out
+}

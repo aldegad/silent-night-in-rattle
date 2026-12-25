@@ -1,0 +1,92 @@
+//! Triangles with what they are made of, while a thing is being built.
+
+use accel::Tree;
+use maths::{v3, V3};
+
+/// What a triangle is made of.
+pub const GROUND: u8 = 0;
+pub const NEEDLE: u8 = 1;
+pub const BARK: u8 = 2;
+pub const SNOW: u8 = 3;
+pub const WOOD: u8 = 4;
+pub const PLASTER: u8 = 5;
+pub const PANE: u8 = 6;
+pub const GOLD: u8 = 7;
+pub const STONE: u8 = 8;
+pub const PAPER: u8 = 9;
+pub const STAR: u8 = 10;
+
+#[derive(Clone)]
+pub struct Mesh {
+    pub tris: Vec<[V3; 3]>,
+    /// The way the surface faces at each corner.
+    pub ways: Vec<[V3; 3]>,
+    pub of: Vec<u8>,
+    /// A number that some materials need at each corner: how far out a bough, which window, when the gold was laid.
+    pub more: Vec<[f32; 3]>,
+}
+
+impl Mesh {
+    pub fn new() -> Mesh {
+        Mesh { tris: Vec::new(), ways: Vec::new(), of: Vec::new(), more: Vec::new() }
+    }
+
+    pub fn tri(&mut self, p: [V3; 3], n: [V3; 3], of: u8, more: [f32; 3]) {
+        self.tris.push(p);
+        self.ways.push(n);
+        self.of.push(of);
+        self.more.push(more);
+    }
+
+    /// A flat one.
+    pub fn flat(&mut self, a: V3, b: V3, c: V3, of: u8, more: f32) {
+        let n = (b - a).cross(c - a).unit();
+        self.tri([a, b, c], [n; 3], of, [more; 3]);
+    }
+
+    /// Four corners, one after another round the edge.
+    pub fn quad(&mut self, p: [V3; 4], of: u8, more: f32) {
+        self.flat(p[0], p[1], p[2], of, more);
+        self.flat(p[0], p[2], p[3], of, more);
+    }
+
+    /// A box with the middle of its foot at `at`, turned about its own axis.
+    pub fn block(&mut self, at: V3, size: V3, turn: f32, of: u8, more: f32) {
+        let (s, c) = (turn.sin(), turn.cos());
+        let p = |x: f32, y: f32, z: f32| -> V3 {
+            let (x, y, z) = (x * size.x * 0.5, y * size.y, z * size.z * 0.5);
+            at + v3(c * x + s * z, y, c * z - s * x)
+        };
+        let q = [p(-1.0, 0.0, -1.0), p(1.0, 0.0, -1.0), p(1.0, 0.0, 1.0), p(-1.0, 0.0, 1.0), p(-1.0, 1.0, -1.0), p(1.0, 1.0, -1.0), p(1.0, 1.0, 1.0), p(-1.0, 1.0, 1.0)];
+        for f in [[0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0], [4, 7, 6, 5], [0, 1, 2, 3]] {
+            self.quad([q[f[0]], q[f[1]], q[f[2]], q[f[3]]], of, more);
+        }
+    }
+
+    /// A round bar from one place to another.
+    pub fn bar(&mut self, a: V3, b: V3, ra: f32, rb: f32, sides: usize, of: u8) {
+        let w = (b - a).unit();
+        let u = if w.y.abs() < 0.9 { w.cross(V3::UP).unit() } else { w.cross(v3(1.0, 0.0, 0.0)).unit() };
+        let v = w.cross(u);
+        let ring = |k: usize| -> V3 {
+            let g = k as f32 / sides as f32 * maths::TAU;
+            u * g.cos() + v * g.sin()
+        };
+        for k in 0..sides {
+            let (n, m) = (ring(k), ring(k + 1));
+            let (p, q, r, s) = (a + n * ra, a + m * ra, b + m * rb, b + n * rb);
+            self.tri([p, q, r], [n, m, m], of, [0.0; 3]);
+            self.tri([p, r, s], [n, m, n], of, [0.0; 3]);
+        }
+    }
+
+    pub fn done(self) -> Thing {
+        Thing { tree: Tree::new(&self.tris), mesh: self }
+    }
+}
+
+/// A finished thing: its triangles, sorted.
+pub struct Thing {
+    pub tree: Tree,
+    pub mesh: Mesh,
+}

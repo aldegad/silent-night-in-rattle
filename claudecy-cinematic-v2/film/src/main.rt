@@ -1,0 +1,110 @@
+//! film: makes the pictures.
+//!   film still TIME WIDTH HEIGHT LOOKS THREADS OUT.png
+//!   film run FROM TO STEP WIDTH HEIGHT LOOKS WORKERS THREADS FOLDER   (pictures by number, 30 a second, as raw video;
+//!       what is there already is left alone; FROM after TO goes backwards)
+//!   film sheet FROM TO STEP WIDTH HEIGHT LOOKS THREADS FOLDER
+#![dialect(Rust)]
+
+mod eye;
+mod her;
+mod lens;
+mod paint;
+mod roll;
+mod trace;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let num = |i: usize| -> f64 { args[i].parse().unwrap() };
+    let begin = Instant::now();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("still") => {
+            let (w, h) = (num(3) as usize, num(4) as usize);
+            let set = roll::Set::new(h > w);
+            let pic = set.frame(num(2) as f32, w, h, num(5) as usize, num(6) as usize);
+            std::fs::write(&args[7], post::png::png(&post::tone::bytes(&pic, w, 0), w, h)).unwrap();
+            println!("{:.2} s, {} rays, {:.2} looks a pixel", begin.elapsed().as_secs_f64(), trace::RAYS.load(Ordering::Relaxed), trace::LOOKS.load(Ordering::Relaxed) as f64 / (w * h) as f64);
+        }
+        Some("sheet") => {
+            let (w, h) = (num(5) as usize, num(6) as usize);
+            let set = roll::Set::new(h > w);
+            println!("set {:.2} s", begin.elapsed().as_secs_f64());
+            let mut t = num(2);
+            let mut k = 0;
+            while t <= num(3) + 1e-6 {
+                let pic = set.frame(t as f32, w, h, num(7) as usize, num(8) as usize);
+                std::fs::write(format!("{}/{:04}.png", args[9], k), post::png::png(&post::tone::bytes(&pic, w, 0), w, h)).unwrap();
+                t += num(4);
+                k += 1;
+            }
+            println!("{k} pictures, {:.2} s, {} rays", begin.elapsed().as_secs_f64(), trace::RAYS.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        Some("run") => {
+            let (from, to, step) = (num(2) as i64, num(3) as i64, num(4) as i64);
+            let (w, h, looks, workers, threads) = (num(5) as usize, num(6) as usize, num(7) as usize, num(8) as usize, num(9) as usize);
+            let folder = args[10].clone();
+            let set = roll::Set::new(h > w);
+            let list: Vec<i64> = if from <= to { (from..to).step_by(step as usize).collect() } else { (to..from).rev().step_by(step as usize).collect() };
+            let next = AtomicUsize::new(0);
+            let made = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= list.len() {
+                            break;
+                        }
+                        let n = list[i];
+                        let name = format!("{folder}/{n:05}.yuv");
+                        // A picture is whole when it has its full length.
+                        if std::fs::read(&name).map(|d| d.len() == w * h * 3 / 2).unwrap_or(false) {
+                            continue;
+                        }
+                        let pic = set.frame((n as f64 / 30.0) as f32, w, h, looks, threads);
+                        std::fs::write(&name, post::video::frame(&pic, w, h, n as u32)).unwrap();
+                        let k = made.fetch_add(1, Ordering::Relaxed) + 1;
+                        if k % 20 == 0 {
+                            println!("{k} pictures, {:.1} s", begin.elapsed().as_secs_f64());
+                        }
+                    });
+                }
+            });
+            println!("done: {} pictures, {:.1} s, {} rays, {} looks", made.load(Ordering::Relaxed), begin.elapsed().as_secs_f64(), trace::RAYS.load(Ordering::Relaxed), trace::LOOKS.load(Ordering::Relaxed));
+        }
+        // The pictures in which the moon may show, and where.
+        Some("moon") => {
+            let (w, h) = (num(2) as usize, num(3) as usize);
+            let kit = roll::Set::new(h > w).kit;
+            for n in 0..1380 {
+                let e = eye::eye(&kit, n as f32 / 30.0);
+                let (x, y, z) = e.place(e.at + world::sky::MOON * 1000.0, w, h);
+                let r = e.pixels(w, h) * 40.0 / z.max(1.0);
+                if z > 0.0 && x > -r && y > -r && x < w as f32 + r && y < h as f32 + r {
+                    println!("{n} {x:.0} {y:.0} {r:.0}");
+                }
+            }
+        }
+        // Where everything stands, to lay roads by.
+        Some("plan") => {
+            for i in &roll::Set::new(false).kit.items {
+                println!("{} {:.2} {:.2} {:.2} {:.2}", i.tree, i.place.at.x, i.place.at.y, i.place.at.z, i.place.y.length());
+            }
+            for k in 0..180 {
+                let a = (k as f32 * 2.0).to_radians();
+                println!("shore {} {:.2}", k * 2, world::land::shore(a.sin() * 130.0, a.cos() * 130.0));
+            }
+            for tall in [false, true] {
+                let set = roll::Set::new(tall);
+                for k in -4..=42 {
+                    let t = k as f32 * 0.1;
+                    let p = set.kit.road.head(t);
+                    println!("head {} {:.1} {:.1} {:.1} {:.1}", tall as u32, t, p.x, p.y, p.z);
+                }
+                println!("long {:.0} ribs {} lamps {}", set.kit.road.long, set.kit.road.ribs.len(), set.kit.road.lamps.len());
+            }
+        }
+        _ => println!("still | run | sheet | moon | plan"),
+    }
+}

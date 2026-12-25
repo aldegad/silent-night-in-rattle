@@ -1,0 +1,739 @@
+//! What each ray sees: the surface it meets, the light that falls there, and the air between.
+
+use crate::eye::Eye;
+use accel::{Place, World};
+use maths::{fbm, hash_u32, hash3, lerp, noise3, sat, step, unit_of, v3, V3, TAU};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use world::kit::{Kit, LAND, REACH};
+use world::mesh::{Thing, BARK, GOLD, GROUND, NEEDLE, PANE, PAPER, PLASTER, SNOW, STAR, STONE, WOOD};
+use world::sky::{Dome, MOON, MOONLIGHT};
+use world::{glow, land, sky, Now};
+
+/// The ways to show the world: as it looks, or taken apart.
+pub const BEAUTY: u8 = 0;
+pub const WIRE: u8 = 1;
+pub const DEPTH: u8 = 2;
+pub const FACING: u8 = 3;
+pub const CLAY: u8 = 4;
+
+/// Rays that were sent, for the report.
+pub static RAYS: AtomicU64 = AtomicU64::new(0);
+/// And how many looks were taken, one for each sample of a pixel.
+pub static LOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// The golden wave of the first second: where it began, how large it is, and how strong.
+#[derive(Clone, Copy, Debug)]
+pub struct Wave {
+    pub at: V3,
+    pub r: f32,
+    pub glow: f32,
+}
+
+/// A star that has drawn in so much light that it is dark, and bends the way of the light that passes it. This is the thin
+/// lens of the textbooks: all of the bending happens at once, and only to what the eye itself sees.
+#[derive(Clone, Copy, Debug)]
+pub struct Sink {
+    pub at: V3,
+    /// The ring on which what is right behind it is seen, in metres where it stands.
+    pub ring: f32,
+    pub force: f32,
+    pub t: f32,
+}
+
+/// How much of that ring is dark inside.
+const HOLE: f32 = 0.47;
+
+impl Sink {
+    /// Which way a ray really came, whether anything comes that way at all, and what glows about the dark.
+    fn turn(&self, o: V3, d: V3) -> (V3, bool, V3) {
+        let v = self.at - o;
+        let far = v.length();
+        let c = v * (1.0 / far);
+        let k = d.dot(c);
+        if k < 0.4 {
+            return (d, false, V3::ZERO);
+        }
+        let aside = d * (1.0 / k) - c;
+        let a = aside.length().max(1e-7);
+        let e = self.ring / far;
+        let x = a / e;
+        let bent = (c + aside * (1.0 - 1.0 / (x * x).max(1e-4))).unit();
+        let mut glow = V3::ZERO;
+        if x < 4.0 {
+            let right = c.cross(V3::UP).unit();
+            let up = right.cross(c);
+            let turn = aside.dot(up).atan2(aside.dot(right));
+            // Light runs around it in arms, and the side that comes towards us is brighter.
+            let arm = turn + 2.6 / x.max(0.3) + self.t * 17.0;
+            let grain = 0.5 + 0.5 * noise3(v3(arm.cos() * 2.6, arm.sin() * 2.6, x * 4.0 - self.t * 9.0));
+            let near = 1.0 + 0.55 * (turn - 2.5).cos();
+            let q = (x - HOLE - 0.05) / 0.030;
+            let line = (-q * q).exp();
+            let q = (x - 1.0) / 0.055;
+            let second = (-q * q).exp();
+            let disc = if x > HOLE { (-(x - HOLE) / 0.36).exp() * grain * grain } else { 0.0 };
+            glow = (v3(1.0, 0.90, 0.74) * (13.0 * line) + v3(1.0, 0.62, 0.24) * (6.5 * disc) + v3(1.0, 0.78, 0.48) * (0.9 * second * grain)) * (near * self.force);
+        }
+        (bent, x < HOLE, glow)
+    }
+}
+
+/// The lines that pass over the picture when it is taken apart: when each starts, and what it leaves behind.
+pub const FRONTS: [(f32, u8); 5] = [(24.0, WIRE), (24.5, DEPTH), (24.833, FACING), (25.166, CLAY), (25.5, BEAUTY)];
+pub const CROSS: f32 = 0.5;
+
+pub struct Shot<'a> {
+    pub kit: &'a Kit,
+    pub still: &'a World<'a>,
+    pub moving: World<'a>,
+    pub ribbon: &'a Thing,
+    pub now: Now,
+    pub dome: Dome,
+    pub north: V3,
+    pub eyes: Vec<Eye>,
+    pub w: usize,
+    pub h: usize,
+    /// How often each pixel is looked at, and how often at most where it doesn't come to rest.
+    pub looks: usize,
+    pub most: usize,
+    /// Pixels that something before the lens hides altogether.
+    pub hidden: Vec<bool>,
+    pub wave: Option<Wave>,
+    pub sink: Option<Sink>,
+    /// How much of the world's own light is left.
+    pub hush: f32,
+}
+
+pub struct Picture {
+    pub light: Vec<V3>,
+    /// How far away, how much of it is mirroring ice, how far the ice's picture is, and how much of it is the real world.
+    pub far: Vec<f32>,
+    pub ice: Vec<f32>,
+    pub under: Vec<f32>,
+    pub real: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    light: V3,
+    t: f32,
+    ice: f32,
+    under: f32,
+}
+
+struct Met {
+    p: V3,
+    t: f32,
+    n: V3,
+    /// The triangle's own facing, towards the ray.
+    flat: V3,
+    of: u8,
+    more: [f32; 3],
+    at: V3,
+    seed: u32,
+    on: f32,
+    /// How far the nearest edge of the triangle is, in metres, and how large the triangle is.
+    edge: f32,
+    size: f32,
+    tri: u32,
+    u: f32,
+    v: f32,
+}
+
+struct Rnd(u32);
+
+impl Rnd {
+    #[inline(always)]
+    fn next(&mut self) -> f32 {
+        self.0 = hash_u32(self.0.wrapping_add(0x9e37_79b9));
+        unit_of(self.0)
+    }
+}
+
+#[inline(always)]
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+const FAR: f32 = 9000.0;
+
+/// What gold sends back of white light.
+pub const AURUM: V3 = v3(1.0, 0.700, 0.250);
+
+/// How hot the metal still glows, by how long ago the pen laid it.
+fn heat(age: f32) -> V3 {
+    let (a, b, c) = ((-age / 0.07).exp(), (-age / 0.24).exp(), (-age / 1.2).exp());
+    v3(3.0 * a + 1.25 * b + 0.42 * c, 2.0 * a + 0.46 * b + 0.085 * c, 0.85 * a + 0.075 * b + 0.006 * c)
+}
+
+/// Large soft lights that only the gold mirrors, as a photographer sets them up around a ring.
+fn studio(r: V3) -> V3 {
+    let up = r.y;
+    let ground = v3(0.030, 0.012, 0.012).lerp(v3(0.52, 0.29, 0.13), step(-0.80, -0.05, up));
+    let above = v3(0.060, 0.060, 0.12).lerp(v3(0.34, 0.33, 0.40), step(0.10, 0.85, up));
+    let mut c = ground.lerp(above, step(-0.06, 0.16, up));
+    let key = r.dot(v3(-0.42, 0.58, 0.70)).max(0.0);
+    let k8 = { let a = key * key; let b = a * a; b * b };
+    c += v3(1.0, 0.94, 0.84) * (1.7 * k8 + 6.5 * k8 * k8 * k8 * k8);
+    let side = r.dot(v3(0.80, -0.10, 0.59)).max(0.0);
+    let s8 = { let a = side * side; let b = a * a; b * b };
+    c += v3(1.0, 0.70, 0.40) * (1.1 * s8 * s8);
+    c
+}
+
+impl Shot<'_> {
+    fn meet(&self, o: V3, d: V3, near: f32, far: f32) -> Option<Met> {
+        let a = self.still.closest(o, d, near, far);
+        let b = self.moving.closest(o, d, near, a.t);
+        let (hit, world, moving) = if b.any() { (b, &self.moving, true) } else { (a, self.still, false) };
+        if !hit.any() {
+            return None;
+        }
+        let (tree, id) = world.item(hit.item);
+        let thing: &Thing = if moving { [self.ribbon, &self.kit.great, &self.kit.lantern][tree as usize] } else { &self.kit.still[tree as usize] };
+        let (mesh, i) = (&thing.mesh, hit.tri as usize);
+        let (u, v) = (hit.u, hit.v);
+        let ways = &mesh.ways[i];
+        let own = ways[0] * (1.0 - u - v) + ways[1] * u + ways[2] * v;
+        let tri = &mesh.tris[i];
+        let (ea, eb) = (tri[1] - tri[0], tri[2] - tri[0]);
+        let cross = ea.cross(eb);
+        let area = cross.length();
+        let scale = if tree == LAND && !moving { 1.0 } else if moving { if tree == 0 { 1.0 } else if tree == 1 { self.kit.stage.high * self.now.tree } else { 1.0 } } else { self.kit.items[id as usize].place.y.length() };
+        let (l0, l1, l2) = ((eb - ea).length(), eb.length(), ea.length());
+        let edge = ((1.0 - u - v) / l0.max(1e-6)).min(u / l1.max(1e-6)).min(v / l2.max(1e-6)) * area * scale;
+        let size = area / l0.max(l1).max(l2).max(1e-6) * scale;
+        let (n, mut flat) = if (tree == LAND && !moving) || (tree == 0 && moving) { (own.unit(), cross.unit()) } else { (world.normal(hit.item, own).unit(), world.normal(hit.item, cross).unit()) };
+        if flat.dot(d) > 0.0 {
+            flat = -flat;
+        }
+        let p = o + d * hit.t;
+        let (seed, on) = if moving { (hash_u32(id + 7), 0.0) } else { let x = &self.kit.items[id as usize]; (x.seed, x.on) };
+        Some(Met { p, t: hit.t, n, flat, of: mesh.of[i], more: mesh.more[i].iter().zip([1.0 - u - v, u, v]).fold([0.0, mesh.more[i][0], mesh.more[i][2]], |s, (a, b)| [s[0] + a * b, s[1], s[2]]), at: world.own(hit.item, p), seed, on, edge, size, tri: hit.tri, u, v })
+    }
+
+    #[inline(always)]
+    fn blocked(&self, o: V3, d: V3, near: f32, far: f32) -> bool {
+        self.moving.blocked(o, d, near, far) || self.still.blocked(o, d, near, far)
+    }
+
+    /// The light that falls on a place. `soft` is how far light creeps around, as it does in snow.
+    fn falls(&self, p: V3, n: V3, soft: f32, deep: u32, rnd: &mut Rnd) -> V3 {
+        let now = &self.now;
+        let up = 0.5 + 0.5 * n.y;
+        let mut l = (v3(0.062, 0.100, 0.225) + self.north * 0.9) * up + v3(0.034, 0.036, 0.058) * (1.0 - up);
+        if deep == 0 {
+            // How open the place is to the sky, by one look around.
+            let (a, b) = (rnd.next() * TAU, rnd.next());
+            let r = b.sqrt();
+            let t = if n.x.abs() < 0.8 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) };
+            let u = n.cross(t).unit();
+            let w = u.cross(n);
+            let way = u * (a.cos() * r) + w * (a.sin() * r) + n * (1.0 - b).sqrt();
+            if self.blocked(p, way, 0.02, 7.0) {
+                l = l * 0.22;
+            }
+        }
+        let m = (n.dot(MOON) + soft) / (1.0 + soft);
+        if m > 0.0 {
+            let way = v3(MOON.x + (rnd.next() - 0.5) * 0.022, MOON.y + (rnd.next() - 0.5) * 0.022, MOON.z);
+            if deep > 0 || !self.blocked(p, way, 0.03, 1400.0) {
+                l += MOONLIGHT * (0.40 * m);
+            }
+        }
+        for b in &now.beams {
+            let v = b.at - p;
+            let d2 = v.length2();
+            let i = b.glow * (1.0 / (d2 + b.soft));
+            if i.most() < 0.004 {
+                continue;
+            }
+            let d = d2.sqrt();
+            let c = (n.dot(v) / d.max(1e-3) + soft) / (1.0 + soft);
+            if c <= 0.0 {
+                continue;
+            }
+            if b.casts && deep == 0 && self.blocked(p, v * (1.0 / d), 0.04, d - 2.2) {
+                continue;
+            }
+            l += i * c;
+        }
+        for i in self.kit.grid.near(p.x, p.z) {
+            let lamp = &self.kit.lamps[*i as usize];
+            let v = lamp.at - p;
+            let d2 = v.length2();
+            if d2 > REACH * REACH {
+                continue;
+            }
+            let on = now.burns(lamp.on);
+            if on <= 0.0 {
+                continue;
+            }
+            let edge = 1.0 - d2 / (REACH * REACH);
+            let c = (n.dot(v) * (1.0 / d2.max(0.01).sqrt()) + 0.25) / 1.25;
+            if c > 0.0 {
+                l += lamp.glow * (on * c * edge * edge / (d2 + 5.0));
+            }
+        }
+        let ring = now.sweep(p);
+        if ring > 0.0 {
+            l += v3(1.0, 0.62, 0.24) * (ring * (0.35 + 0.65 * n.y.max(0.0)));
+        }
+        l
+    }
+
+    /// The air between: it takes light away, gives its own, and glows about strong lights.
+    fn through(&self, o: V3, d: V3, t: f32, c: V3, sky: bool) -> V3 {
+        let mut c = c;
+        if !sky {
+            const HIGH: f32 = 34.0;
+            let (y0, y1) = (o.y.max(0.0), (o.y + d.y * t).max(0.0));
+            let dy = y1 - y0;
+            let mean = if dy.abs() < 0.5 { (-y0 / HIGH).exp() } else { HIGH * ((-y0 / HIGH).exp() - (-y1 / HIGH).exp()) / dy };
+            let f = (-t * (0.00100 * mean + 0.00013)).exp();
+            let flat = v3(d.x, d.y.max(0.02), d.z).unit();
+            c = c * f + (sky::air(flat) * 0.80 + self.north * 0.16 + v3(0.008, 0.010, 0.026)) * (1.0 - f);
+        }
+        let far = t.min(1600.0);
+        for b in &self.now.beams {
+            let v = b.at - o;
+            let k = v.dot(d);
+            let h = (v.length2() - k * k + b.soft * 0.5).max(1.0).sqrt();
+            let i = (((far - k) / h).atan() + (k / h).atan()) / h;
+            c += b.glow * (0.00024 * i.max(0.0));
+        }
+        c
+    }
+
+    fn see(&self, o: V3, d: V3, deep: u32, cone: f32, rnd: &mut Rnd) -> Seen {
+        let near = if deep == 0 { 0.4 } else { 0.05 };
+        RAY.with(|r| r.set(r.get() + 1));
+        let Some(m) = self.meet(o, d, near, FAR) else {
+            // The moon keeps its brightness while the star darkens the rest.
+            let c = sky::look(d, &self.dome, 1.0 + self.now.t * 0.006, Some((self.eyes[0].ahead, 1.15 / self.hush)).filter(|_| deep == 0));
+            return Seen { light: self.through(o, d, FAR, c, true), t: 1e7, ice: 0.0, under: 1e7 };
+        };
+        let foot = cone * m.t;
+        let mut out = Seen { light: V3::ZERO, t: m.t, ice: 0.0, under: 1e7 };
+        let c = self.surface(&m, d, deep, foot, rnd, &mut out);
+        out.light = self.through(o, d, m.t, c, false);
+        out
+    }
+
+    fn surface(&self, m: &Met, d: V3, deep: u32, foot: f32, rnd: &mut Rnd, out: &mut Seen) -> V3 {
+        let now = &self.now;
+        let mut n = m.n;
+        if n.dot(d) > 0.0 && m.of != GROUND {
+            n = -n;
+        }
+        let off = |n: V3| m.p + m.flat * (0.012 + m.t * 2e-5) + n * 0.004;
+        match m.of {
+            GROUND => {
+                let r = (m.p.x * m.p.x + m.p.z * m.p.z).sqrt();
+                if r < 170.0 && m.p.y < 0.012 && r < land::shore(m.p.x, m.p.z) {
+                    return self.ice(m, d, deep, rnd, out);
+                }
+                let fine = step(1.6, 0.25, foot);
+                if fine > 0.0 {
+                    // Wind has combed the snow.
+                    let q = v3(m.p.x * 0.50, 0.0, m.p.z * 0.85);
+                    let e = 0.22;
+                    let h = |q: V3| 0.10 * fbm(q, 4);
+                    let h0 = h(q);
+                    n = (n + v3(h0 - h(q + v3(e, 0.0, 0.0)), 0.0, h0 - h(q + v3(0.0, 0.0, e))) * (2.6 * fine)).unit();
+                }
+                let l = self.falls(off(n), n, 0.16, deep, rnd);
+                let white = land::cover(m.p, n);
+                let snow = v3(0.86, 0.90, 0.97);
+                let dark = if r > 520.0 { v3(0.045, 0.062, 0.070) } else { v3(0.10, 0.095, 0.10) };
+                let mut c = dark.lerp(snow, white) * l;
+                if foot < 0.05 && deep == 0 {
+                    // Single crystals send the light straight back.
+                    let q = m.p * 16.0;
+                    let id = hash3(q.x.floor() as i32 as u32, q.z.floor() as i32 as u32, 9);
+                    if id & 255 < 5 {
+                        let k = unit_of(hash_u32(id)) * TAU;
+                        c += l * (5.0 * step(0.86, 1.0, (k + d.x * 40.0 + d.z * 33.0 + now.t * 1.2).sin()));
+                    }
+                }
+                c
+            }
+            NEEDLE => {
+                let far = sat(m.more[0]);
+                let grain = noise3(m.p * 1.9);
+                let snow = step(0.34, 0.70, m.n.y.abs() * step(-0.2, 0.3, m.more[2]) + 0.30 * grain + 0.10 * far);
+                let l = self.falls(off(n), n, 0.35, deep, rnd);
+                let green = v3(0.030, 0.070, 0.042).lerp(v3(0.060, 0.115, 0.060), far);
+                let c = green.lerp(v3(0.80, 0.85, 0.94), snow * 0.88);
+                c * l * (0.30 + 0.70 * far)
+            }
+            GOLD => self.gold(m, n, d, deep, rnd),
+            PANE => {
+                let id = hash_u32(m.seed ^ (m.more[0] * 16.0) as u32);
+                let on = if id & 15 < 2 { now.vision * 0.4 } else { now.burns(m.on + unit_of(id) * 0.35) };
+                let glass = self.dome.look(d.mirror(-n) * -1.0) * 0.4 + v3(0.012, 0.018, 0.040);
+                let lamp = v3(1.0, 0.50, 0.165).lerp(v3(1.0, 0.66, 0.34), unit_of(hash_u32(id)));
+                let round = 0.70 + 0.30 * noise3(m.p * 1.3);
+                glass + lamp * (on * round * (2.1 + 2.2 * unit_of(id >> 3)))
+            }
+            PAPER => {
+                let low = sat(1.0 - m.more[0] / 2.1);
+                let (_, on) = glow::float(self.kit, (m.seed & 0) as usize, now.t);
+                let _ = on;
+                v3(1.0, 0.42, 0.10) * (0.75 + 3.4 * low * low) + v3(0.10, 0.05, 0.02)
+            }
+            STAR => v3(1.0, 0.74, 0.34) * (0.3 + 3.2 * now.burns(m.on)),
+            of => {
+                let grain = noise3(v3(m.at.x * 1.1, m.at.y * 9.0, m.at.z * 1.1));
+                let c = match of {
+                    BARK => v3(0.070, 0.050, 0.038),
+                    SNOW => v3(0.86, 0.90, 0.97),
+                    WOOD => v3(0.42, 0.205, 0.095) * (0.42 + m.more[0] * 0.9 + 0.20 * grain),
+                    PLASTER => v3(0.66, 0.57, 0.46) * (0.92 + 0.10 * noise3(m.p * 0.7)),
+                    STONE => v3(0.27, 0.26, 0.27) * (0.85 + 0.35 * noise3(m.p * 2.3)),
+                    _ => V3::all(0.5),
+                };
+                c * self.falls(off(n), n, if of == SNOW { 0.2 } else { 0.0 }, deep, rnd)
+            }
+        }
+    }
+
+    fn ice(&self, m: &Met, d: V3, deep: u32, rnd: &mut Rnd, out: &mut Seen) -> V3 {
+        let p = m.p;
+        // Snow has blown over parts of it.
+        let drift = fbm(v3(p.x * 0.030, 2.0, p.z * 0.052), 5) + 0.10 * noise3(v3(p.x * 0.9, 0.0, p.z * 0.9));
+        let r = (p.x * p.x + p.z * p.z).sqrt();
+        let shore = step(-16.0, -1.0, r - land::shore(p.x, p.z));
+        let snow = sat(step(0.07, 0.24, drift) * 0.86 + shore);
+        // Cracks run through it, pale in the dark.
+        let crack = |s: f32, k: f32| {
+            let q = v3(p.x * s + 0.8 * noise3(p * (s * 1.7) + v3(k, 0.0, 0.0)), k, p.z * s + 0.8 * noise3(p * (s * 1.9) + v3(0.0, k, 4.0)));
+            (noise3(q) * 24.0).abs()
+        };
+        let lines = (-crack(0.050, 1.0)).exp() * 0.8 + (-crack(0.13, 5.0) * 1.2).exp() * 0.45;
+        let up = V3::UP;
+        let l = self.falls(p + up * 0.02, up, 0.1, deep, rnd);
+        let body = v3(0.020, 0.055, 0.085) + v3(0.30, 0.42, 0.52) * (0.30 * lines);
+        let base = body.lerp(v3(0.80, 0.86, 0.94), snow) * l;
+        let cos = (-d.y).max(0.0);
+        let f = 0.05 + 0.95 * (1.0 - cos).powf(4.2);
+        let k = f * (1.0 - snow * 0.93);
+        out.ice = k;
+        if deep > 0 || k < 0.02 {
+            return base * (1.0 - k) + self.dome.look(v3(d.x, -d.y, d.z)) * k;
+        }
+        // The mirror is a little rough.
+        let a = 0.010 + 0.025 * snow;
+        let tilt = v3((rnd.next() + rnd.next() - 1.0) * a + 0.006 * noise3(p * 0.6), 1.0, (rnd.next() + rnd.next() - 1.0) * a * 1.6 + 0.006 * noise3(p * 0.6 + v3(5.0, 0.0, 0.0))).unit();
+        let mut way = (-d).mirror(tilt);
+        way.y = way.y.abs().max(0.002);
+        let s = self.see(p + up * 0.02, way, 1, 0.004, rnd);
+        out.under = m.t + s.t;
+        base * (1.0 - k) + s.light * k
+    }
+
+    fn gold(&self, m: &Met, n: V3, d: V3, deep: u32, rnd: &mut Rnd) -> V3 {
+        // Fine waves, as in metal that has just set.
+        let w = |s: f32, k: f32| noise3(m.p * s + v3(k, 0.0, 0.0));
+        let n = (n + v3(w(0.55, 0.0), w(0.55, 9.0), w(0.55, 4.0)) * 0.085 + v3(w(2.1, 1.0), w(2.1, 6.0), w(2.1, 3.0)) * 0.040).unit();
+        let mut r = (-d).mirror(n);
+        if r.dot(m.flat) < 0.0 {
+            r = (r - m.flat * (2.0 * r.dot(m.flat))).unit();
+        }
+        let world = if deep == 0 { self.see(m.p + m.flat * 0.05, r, 1, 0.01, rnd).light.min(V3::all(7.0)) } else { sky::air(r) + self.dome.look(r) };
+        // Where it lies on the ground it mirrors the world, and little of those lights.
+        let set = studio(r) * lerp(0.16, 1.0, step(14.0, 42.0, m.p.y));
+        let mut c = (world * 0.80 + set) * AURUM;
+        let cos = sat(-d.dot(n));
+        // Towards its edge it sends back all of the light.
+        c = c.lerp(world + set * 0.8, 0.55 * (1.0 - cos).powf(4.0));
+        for b in &self.now.beams {
+            let v = b.at - m.p;
+            let d2 = v.length2();
+            let l = v * (1.0 / d2.sqrt().max(1e-3));
+            let h = (l - d).unit();
+            let s = n.dot(h).max(0.0);
+            let i = b.glow * (1.0 / (d2 + b.soft * 2.0));
+            let s2 = s * s;
+            let s8 = { let a = s2 * s2; a * a };
+            let s32 = { let a = s8 * s8; a * a };
+            c += i * AURUM * (0.030 * n.dot(l).max(0.0) + 0.70 * s32 * s32 + 0.055 * s8);
+        }
+        let ring = self.now.sweep(m.p);
+        c += AURUM * (0.045 + 0.08 * ring);
+        c + heat(m.more[0].max(0.0)) * (0.45 + 0.55 * cos)
+    }
+
+    /// The same place, shown another way.
+    fn bare(&self, o: V3, d: V3, how: u8, cone: f32, rnd: &mut Rnd) -> Seen {
+        RAY.with(|r| r.set(r.get() + 1));
+        let met = self.meet(o, d, 0.4, FAR);
+        let none = Seen { light: V3::ZERO, t: 1e7, ice: 0.0, under: 1e7 };
+        let Some(m) = met else {
+            let light = match how {
+                WIRE => {
+                    // The sky's own net.
+                    let up = d.y.asin() * (48.0 / TAU);
+                    let round = d.x.atan2(d.z) * (48.0 / TAU);
+                    let per = TAU / 48.0 / cone.max(1e-5);
+                    let near = |x: f32, k: f32| ((x - x.round()).abs() * per * k - 0.35).max(0.0);
+                    let line = (1.0 - near(up, 1.0)).max(1.0 - near(round, (1.0 - d.y * d.y).max(0.0).sqrt())).max(0.0);
+                    v3(0.010, 0.020, 0.062).lerp(v3(0.016, 0.050, 0.110), sat(1.0 - d.y * 1.6)) + v3(0.055, 0.30, 0.52) * (0.50 * line)
+                }
+                DEPTH => v3(0.006, 0.004, 0.020),
+                FACING => d * -0.10 + v3(0.12, 0.12, 0.22),
+                _ => v3(0.022, 0.028, 0.055) + self.dome.look(d) * 0.55,
+            };
+            return Seen { light, ..none };
+        };
+        let foot = cone * m.t;
+        let light = match how {
+            WIRE => {
+                let (line, colour) = if m.of == GROUND {
+                    // A net on the ground that gets wider with the distance, so that it never closes.
+                    let mut s = 2.0f32;
+                    while s < foot * 15.0 && s < 512.0 {
+                        s *= 2.0;
+                    }
+                    let q = |x: f32, k: f32| ((x / s - (x / s).round()).abs() * s * k / foot - 0.45).max(0.0);
+                    let steep = 1.0 / (d.dot(m.n).abs() + 0.15).min(1.0);
+                    let l = (1.0 - q(m.p.x, 1.0)).max(1.0 - q(m.p.z, 1.0 / steep.min(3.0))).max((1.0 - q(m.p.x + m.p.z, 0.7)) * 0.8).max(0.0);
+                    let c = if m.p.y < 0.02 { v3(0.10, 0.50, 1.05) } else { v3(0.08, 0.80, 0.98).lerp(v3(0.62, 0.36, 1.15), sat(m.p.y / 260.0)) };
+                    (l, c)
+                } else if m.of == GOLD {
+                    // Rings about the ribbon and lines along it, few enough to be told apart.
+                    let odd = m.tri & 1 == 1;
+                    let ring = (m.tri / 24) as f32 + if odd { m.u + m.v } else { m.v };
+                    let round = (m.tri / 2 % 12) as f32 + if odd { m.u } else { m.u + m.v };
+                    let mut s = 2.0f32;
+                    while s * 0.38 < foot * 6.0 {
+                        s *= 2.0;
+                    }
+                    let near = |x: f32, s: f32, k: f32| ((x / s - (x / s).round()).abs() * s * k / foot - 0.35).max(0.0);
+                    let l = (1.0 - near(ring, s, 0.38)).max(1.0 - near(round, 2.0, 0.85)).max(0.0);
+                    let rim = 1.0 - d.dot(m.n).abs();
+                    (l + 0.30 + rim * rim, v3(1.50, 0.80, 0.20))
+                } else {
+                    let l = (1.0 - (m.edge / foot - 0.40).max(0.0)).max(0.0);
+                    let small = sat(m.size / foot * 0.16);
+                    let c = match m.of {
+                        NEEDLE | BARK => v3(0.10, 0.95, 0.55) * 0.75,
+                        PANE | STAR | PAPER => v3(1.5, 0.75, 0.25),
+                        _ => v3(1.10, 0.50, 0.30),
+                    };
+                    (l * (0.25 + 0.75 * small) + 0.10 * (1.0 - small), c)
+                };
+                let fade = 0.25 + 0.75 * (-m.t / 620.0).exp();
+                v3(0.010, 0.020, 0.052) + colour * (1.05 * line * fade) + colour * (0.035 * sat(1.0 + d.dot(m.n)))
+            }
+            DEPTH => {
+                let near = (-(m.t - 30.0).max(0.0) / 165.0).exp();
+                v3(0.030, 0.008, 0.105).lerp(v3(0.62, 0.10, 0.42), step(0.0, 0.38, near)).lerp(v3(1.0, 0.62, 0.22), step(0.30, 0.72, near)).lerp(v3(1.0, 0.97, 0.80), step(0.65, 1.0, near))
+            }
+            FACING => {
+                let n = if m.n.dot(d) > 0.0 && m.of != GROUND { -m.n } else { m.n };
+                let c = v3(0.5 + 0.5 * n.x, 0.5 + 0.5 * n.y, 0.5 + 0.5 * n.z);
+                v3(c.x * c.x, c.y * c.y, c.z * c.z) * 0.95
+            }
+            _ => {
+                let n = if m.n.dot(d) > 0.0 && m.of != GROUND { -m.n } else { m.n };
+                let l = self.falls(m.p + m.flat * 0.02, n, 0.0, 0, rnd);
+                let own = match m.of {
+                    PANE => v3(1.0, 0.52, 0.18) * (1.6 * self.now.burns(m.on)),
+                    PAPER => v3(1.0, 0.45, 0.12) * 1.5,
+                    _ => V3::ZERO,
+                };
+                self.through(o, d, m.t, l * 0.86 + own, false)
+            }
+        };
+        Seen { light, t: m.t, ..none }
+    }
+
+    /// How a ray shows the world, and the light of the lines that change it.
+    fn how(&self, x: f32, y: f32, o: V3, d: V3) -> (u8, V3, f32) {
+        if let Some(w) = &self.wave {
+            let v = w.at - o;
+            if v.length2() < w.r * w.r {
+                return (BEAUTY, V3::ZERO, 0.0);
+            }
+            let b = v.dot(d);
+            let c = (v.length2() - b * b).max(0.0).sqrt();
+            let inside = b > 0.0 && c < w.r;
+            // The wave's skin: thin and bright where it is seen from the side, torn by its own speed.
+            let p = (d * b - v).unit();
+            let q = v3(p.x * 6.0, p.y * 6.0, p.z * 6.0 + self.now.t * 6.0);
+            let rough = 1.0 + 0.016 * noise3(q * 0.6) + 0.006 * noise3(q * 2.1);
+            let e = if b > 0.0 { (c * rough - w.r) / w.r } else { 9.0 };
+            let line = (-(e * 95.0) * (e * 95.0)).exp() + 0.45 * (-((e - 0.030) * 120.0) * ((e - 0.030) * 120.0)).exp() + 0.25 * (-((e + 0.045) * 90.0) * ((e + 0.045) * 90.0)).exp();
+            let trail = if e < 0.0 { (e * 9.0).exp() } else { (-e * 24.0).exp() };
+            let rays = 0.55 + 0.9 * noise3(v3(p.x * 19.0, p.y * 19.0, p.z * 19.0)).max(0.0);
+            let glow = v3(1.0, 0.72, 0.32) * (5.5 * line * w.glow) + v3(1.0, 0.50, 0.15) * (0.85 * trail * rays * w.glow);
+            // Things before the wave hide its edge.
+            return (if inside { BEAUTY } else { WIRE }, glow, b);
+        }
+        let t = self.now.t;
+        if t < FRONTS[0].0 || t > FRONTS[4].0 + CROSS + 0.1 {
+            return (BEAUTY, V3::ZERO, 0.0);
+        }
+        const SLANT: f32 = 0.20;
+        let s = (x / self.w as f32 + SLANT * y / self.h as f32) / (1.0 + SLANT);
+        let mut how = BEAUTY;
+        let mut glow = V3::ZERO;
+        let per = self.w as f32 * (1.0 + SLANT) / (self.w.min(self.h) as f32 / 1080.0);
+        for (start, mode) in FRONTS {
+            let f = (t - start) / CROSS * 1.04 - 0.02;
+            if s < f {
+                how = mode;
+            }
+            let e = (s - f) * per;
+            if e.abs() < 240.0 {
+                let hot = if mode == BEAUTY { v3(1.0, 0.74, 0.34) } else { v3(0.62, 0.86, 1.0) };
+                glow += hot * (4.5 * (-(e / 2.6) * (e / 2.6)).exp() + 0.26 * (-e.abs() / 34.0).exp());
+            }
+        }
+        (how, glow, 0.0)
+    }
+
+    /// The whole picture.
+    pub fn take(&self, threads: usize) -> Picture {
+        const TILE: usize = 24;
+        let (w, h) = (self.w, self.h);
+        let (nx, ny) = (w.div_ceil(TILE), h.div_ceil(TILE));
+        let next = AtomicUsize::new(0);
+        let out = Mutex::new(Picture { light: vec![V3::ZERO; w * h], far: vec![0.0; w * h], ice: vec![0.0; w * h], under: vec![0.0; w * h], real: vec![0.0; w * h] });
+        let cone = 1.0 / self.eyes[0].pixels(w, h);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= nx * ny {
+                            break;
+                        }
+                        let (x0, y0) = (i % nx * TILE, i / nx * TILE);
+                        let (x1, y1) = ((x0 + TILE).min(w), (y0 + TILE).min(h));
+                        let mut part = Vec::with_capacity(TILE * TILE);
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                part.push(if !self.hidden.is_empty() && self.hidden[y * w + x] { (V3::ZERO, 1e6, 0.0, 1e6, 1.0) } else { self.pixel(x, y, cone) });
+                            }
+                        }
+                        let mut out = out.lock().unwrap();
+                        let mut k = 0;
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let (c, far, ice, under, real) = part[k];
+                                k += 1;
+                                let j = y * w + x;
+                                out.light[j] = c;
+                                out.far[j] = far;
+                                out.ice[j] = ice;
+                                out.under[j] = under;
+                                out.real[j] = real;
+                            }
+                        }
+                    }
+                    RAY.with(|r| RAYS.fetch_add(r.replace(0), Ordering::Relaxed));
+                    LOOK.with(|r| LOOKS.fetch_add(r.replace(0), Ordering::Relaxed));
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
+    fn pixel(&self, x: usize, y: usize, cone: f32) -> (V3, f32, f32, f32, f32) {
+        let seed = hash3(x as u32, y as u32, (self.now.t * 30.0 + 0.5) as u32);
+        let base = [unit_of(hash_u32(seed ^ 1)), unit_of(hash_u32(seed ^ 2)), unit_of(hash_u32(seed ^ 3)), unit_of(hash_u32(seed ^ 4)), unit_of(hash_u32(seed ^ 5))];
+        let mut rnd = Rnd(seed);
+        let mut n = 0;
+        let (mut c, mut far, mut ice, mut under, mut real) = (V3::ZERO, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        // How much the looks differ, as the eye will see it: bright things are pressed together.
+        let (mut sum, mut squares) = (0.0f32, 0.0f32);
+        for k in 0..self.most.max(self.looks) {
+            if k >= self.looks {
+                let m = sum / k as f32;
+                let spread = (squares / k as f32 - m * m).max(0.0);
+                if spread < ENOUGH * ENOUGH * k as f32 {
+                    break;
+                }
+            }
+            n += 1;
+            let f = |i: usize, a: f32| fract(base[i] + k as f32 * a);
+            let (a, b) = (f(0, 0.859_67), f(1, 0.739_04));
+            let when = f(2, 0.635_32) * self.eyes.len() as f32;
+            let e = &self.eyes[(when as usize).min(self.eyes.len() - 1)];
+            // Each look falls a little beyond its pixel, which keeps lines smooth.
+            let px = x as f32 + 0.5 + (a - 0.5) * 1.35;
+            let py = y as f32 + 0.5 + (b - 0.5) * 1.35;
+            let way = e.way(px, py, self.w, self.h);
+            let (mut o, mut d) = (e.at, way);
+            if e.open > 0.0 {
+                let (r, g) = (f(3, 0.546_17).sqrt() * e.open, f(4, 0.469_53) * TAU);
+                let shift = e.right * (r * g.cos()) + e.up * (r * g.sin());
+                o += shift;
+                d = way * e.focus - shift;
+            }
+            let mut d = d.unit();
+            let (how, mut line, at) = self.how(px, py, o, d);
+            let mut dark = false;
+            if let Some(sink) = &self.sink {
+                let (way, gone, glow) = sink.turn(o, d);
+                (d, dark) = (way, gone);
+                line += glow;
+            }
+            let s = if dark {
+                Seen { light: V3::ZERO, t: self.sink.map_or(1e7, |s| (s.at - o).length()), ice: 0.0, under: 1e7 }
+            } else if how == BEAUTY { self.see(o, d, 0, cone, &mut rnd) } else { self.bare(o, d, how, cone, &mut rnd) };
+            if s.t < at * 0.985 {
+                line = line * 0.05;
+            }
+            let l = s.light * self.hush;
+            let m = l.most();
+            let l = if m > 24.0 { l * (24.0 / m) } else { l };
+            c += l + line;
+            let v = (l + line).luma() * 2.2;
+            let v = (v / (1.0 + v)).sqrt();
+            sum += v;
+            squares += v * v;
+            far += 1.0 / s.t;
+            under += 1.0 / s.under;
+            ice += s.ice;
+            real += if how == BEAUTY || how == CLAY { 1.0 } else { 0.0 };
+        }
+        LOOK.with(|r| r.set(r.get() + n as u64));
+        let k = 1.0 / n as f32;
+        (c * k, 1.0 / (far * k), ice * k, 1.0 / (under * k), real * k)
+    }
+}
+
+/// How far off a pixel's mean may be, as the eye sees it, before it is looked at again.
+const ENOUGH: f32 = 0.021;
+
+thread_local! {
+    static LOOK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RAY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The world's moving things at a time: the writing, the great tree and the lanterns.
+pub fn moving<'a>(kit: &'a Kit, now: &Now, ribbon: &'a Thing, eye: V3) -> World<'a> {
+    let mut things = Vec::new();
+    if !ribbon.mesh.tris.is_empty() {
+        things.push((0, 0, Place::HERE));
+    }
+    if now.tree > 0.02 {
+        let s = kit.stage.high * now.tree;
+        things.push((1, 1, Place::stand(kit.stage.tree - V3::UP * 0.4, now.tree * 1.2, s, s)));
+    }
+    for i in 0..kit.lanterns.len() {
+        let (at, on) = glow::float(kit, i, now.t);
+        if on > 0.0 {
+            let l = &kit.lanterns[i];
+            let size = l.size * glow::apart(at, eye);
+            if size > 0.02 {
+                things.push((2, i as u32 + 2, Place::stand(at, l.phase, size, size)));
+            }
+        }
+    }
+    World::new(vec![&ribbon.tree, &kit.great.tree, &kit.lantern.tree], &things)
+}

@@ -1,0 +1,33 @@
+//! Writes a WAV of 24 bits.
+
+use crate::SPEED;
+use maths::Dice;
+
+pub fn wav(sound: &[[f32; 2]]) -> Vec<u8> {
+    let size = sound.len() * 6;
+    let mut out = Vec::with_capacity(44 + size);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + size as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(SPEED as u32).to_le_bytes());
+    out.extend_from_slice(&(SPEED as u32 * 6).to_le_bytes());
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    // Two dice thrown together hide the steps of the last bit.
+    let mut dice = Dice::new(24);
+    for s in sound {
+        for x in s {
+            let d = dice.unit() as f64 + dice.unit() as f64 - 1.0;
+            let v = (*x as f64 * 8_388_607.0 + d * 0.5).max(-8_388_608.0).min(8_388_607.0);
+            let v = (v + 8_388_608.5) as i32 - 8_388_608;
+            let b = v.to_le_bytes();
+            out.extend_from_slice(&b[..3]);
+        }
+    }
+    out
+}

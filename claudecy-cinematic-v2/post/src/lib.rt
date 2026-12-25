@@ -1,0 +1,82 @@
+//! The darkroom: lets the bright parts glow, maps light to a screen's colours, and writes pictures and video.
+#![dialect(Rust)]
+
+pub mod bloom;
+pub mod png;
+pub mod tone;
+pub mod video;
+
+use maths::V3;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The byte for a brightness from 0 to 1, with a dither from 0 to 1 before the fraction is dropped.
+#[inline(always)]
+pub fn byte(v: f32, dither: f32) -> u8 {
+    (maths::sat(v) * 255.0 + dither) as u8
+}
+
+/// Fills a picture row by row, with the rows shared out among threads.
+pub fn by_rows(width: usize, height: usize, threads: usize, f: impl Fn(usize, &mut [V3]) + Sync) -> Vec<V3> {
+    let out = Mutex::new(vec![V3::ZERO; width * height]);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let first = next.fetch_add(8, Ordering::Relaxed);
+                if first >= height {
+                    break;
+                }
+                let last = (first + 8).min(height);
+                let mut rows = vec![V3::ZERO; (last - first) * width];
+                for y in first..last {
+                    let at = (y - first) * width;
+                    f(y, &mut rows[at..at + width]);
+                }
+                let mut out = out.lock().unwrap();
+                out[first * width..last * width].copy_from_slice(&rows);
+            });
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// Spreads a picture as a lens does that is sharp elsewhere, by `r` pixels: three even spreads, one after another.
+pub fn soft(from: &[V3], w: usize, h: usize, r: f32, threads: usize) -> Vec<V3> {
+    if r < 0.35 {
+        return from.to_vec();
+    }
+    // Three boxes of this half width have the disc's own spread.
+    let half = r * 0.5;
+    let whole = half as usize;
+    let part = half - whole as f32;
+    let per = 1.0 / (2.0 * half + 1.0);
+    let mut a = from.to_vec();
+    for _ in 0..3 {
+        // Along the rows, then the picture is turned over, and so once more.
+        for (w, h) in [(w, h), (h, w)] {
+            let b = by_rows(w, h, threads, |y, out| {
+                let row = &a[y * w..(y + 1) * w];
+                let at = |x: i32| row[x.max(0).min(w as i32 - 1) as usize];
+                let mut s = V3::ZERO;
+                for k in -(whole as i32)..=whole as i32 {
+                    s += at(k);
+                }
+                for (x, o) in out.iter_mut().enumerate() {
+                    let x = x as i32;
+                    let n = whole as i32;
+                    *o = (s + (at(x - n - 1) + at(x + n + 1)) * part) * per;
+                    s += at(x + n + 1) - at(x - n);
+                }
+            });
+            let mut c = vec![V3::ZERO; w * h];
+            for (y, row) in b.chunks(w).enumerate() {
+                for (x, v) in row.iter().enumerate() {
+                    c[x * h + y] = *v;
+                }
+            }
+            a = c;
+        }
+    }
+    a
+}

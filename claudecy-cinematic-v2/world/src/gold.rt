@@ -1,0 +1,208 @@
+//! The writing as a thing in space: a ribbon of gold that swells where the pen presses, bent about us like a wide screen,
+//! its strokes passing before and behind one another.
+
+use crate::mesh::{Mesh, GOLD};
+use maths::{lerp, step, v3, V3, TAU};
+use pen::{Ink, Mark};
+
+/// The page on which the pen writes, in the world.
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub mid: V3,
+    /// Metres to a pixel of the page.
+    pub per: f32,
+    /// How strongly it bends towards us at its sides.
+    pub bend: f32,
+}
+
+/// The middle of the writing on the page.
+pub const MID: (f32, f32) = (555.0, 400.0);
+
+impl Page {
+    /// A place on the page, `z` metres before it.
+    pub fn at(&self, x: f32, y: f32, z: f32) -> V3 {
+        let a = (x - MID.0) * self.per * self.bend;
+        let r = 1.0 / self.bend - z;
+        self.mid + v3(a.sin() * r, (MID.1 - y) * self.per, 1.0 / self.bend - a.cos() * r)
+    }
+
+    /// The way out of the page, towards us.
+    pub fn out(&self, x: f32) -> V3 {
+        let a = (x - MID.0) * self.per * self.bend;
+        v3(-a.sin(), 0.0, a.cos())
+    }
+
+    pub fn right(&self, x: f32) -> V3 {
+        let o = self.out(x);
+        v3(o.z, 0.0, -o.x)
+    }
+}
+
+/// How far before the page the ribbon runs, by how far along the writing it is.
+pub fn lift(s: f32) -> f32 {
+    2.3 * (s * 0.0105).sin() + 1.5 * (s * 0.023 + 1.0).sin()
+}
+
+/// Thin strokes are drawn a little wider than the pen drew them, for they have to be seen from afar.
+pub fn half(r: f32) -> f32 {
+    r * 1.16 + 1.5
+}
+
+/// Where the pen is in the world.
+pub fn nib(ink: &Ink, page: &Page, t: f32) -> (V3, bool, f32) {
+    let p = ink.pen(t);
+    let mut s = 0.0;
+    let (mut lo, mut hi) = (0, ink.marks.len() - 1);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if ink.marks[mid].t <= t { lo = mid } else { hi = mid }
+    }
+    if let (Some(a), Some(b)) = (ink.marks.get(lo), ink.marks.get(hi)) {
+        s = lerp(a.s, b.s, maths::sat((t - a.t) / (b.t - a.t).max(1e-5)));
+    }
+    let up = if p.down { 0.0 } else { 3.0 };
+    (page.at(p.x, p.y, lift(s) + 1.2 + up), p.down, half(p.r) * page.per)
+}
+
+const ROUND: usize = 12;
+/// Seconds until the band is most loose.
+const LOOSE: f32 = 0.13;
+
+/// The ribbon as it is at a time: only what the pen has written. Behind the pen it is a flat band of light that waves and
+/// turns as silk does; then it swells, falls into its place and sets. `warm` tells how long ago the metal at some place in
+/// the world, from left to right, was heated again.
+pub fn ribbon(marks: &[Mark], page: &Page, now: f32, warm: &dyn Fn(f32) -> f32, m: &mut Mesh) {
+    let all = marks;
+    let mut ring: Vec<(V3, V3)> = Vec::new();
+    let around: Vec<(f32, f32)> = (0..ROUND).map(|k| {
+        let a = (k as f32 + 0.5) / ROUND as f32 * TAU;
+        (a.cos(), a.sin())
+    }).collect();
+    let make = |k: &Mark, out: &mut Vec<(V3, V3)>| -> (V3, V3) {
+        let age = now - k.t;
+        // It isn't loose at the pen itself, most so a moment later, and then no more.
+        let loose = { let u = age / LOOSE; u * (1.0 - u).exp() };
+        let loose = if age > LOOSE * 9.0 { 0.0 } else { loose.max(0.0) };
+        let grow = (0.42 + 0.58 * step(0.0, 0.16, age)) * (1.0 + 0.20 * (-((age - 0.26) / 0.10) * ((age - 0.26) / 0.10)).exp());
+        let shake = 1.0 + 0.10 * (k.s * 0.21 - now * 13.0).sin() * (-age / 0.45).exp();
+        let r = half(k.r) * grow * shake;
+        let (nx, ny) = (-k.ty, k.tx);
+        let a = r * page.per;
+        let b = a * lerp(0.16, 0.60, step(0.06, 0.42, age)) + 0.22;
+        let z = lift(k.s) + 4.4 * loose * (k.s * 0.034 - now * 17.0).sin();
+        let aside = 3.6 * loose * (k.s * 0.030 - now * 13.0 + 1.3).sin();
+        let turn = 0.85 * loose * (k.s * 0.036 - now * 13.0).sin();
+        let (ts, tc) = (turn.sin(), turn.cos());
+        let (right, front) = (page.right(k.x), page.out(k.x));
+        // The page's y runs down.
+        let side = right * nx - V3::UP * ny;
+        let (kx, ky) = (k.x + nx * aside, k.y + ny * aside);
+        out.clear();
+        for (c, s) in &around {
+            let (u, v) = (a * c * tc - b * s * ts, a * c * ts + b * s * tc);
+            let p = page.at(kx + nx * u / page.per, ky + ny * u / page.per, z + v);
+            let (mu, mv) = (c / a, s / b);
+            out.push((p, (side * (mu * tc - mv * ts) + front * (mu * ts + mv * tc)).unit()));
+        }
+        (page.at(kx, ky, z), right * k.tx - V3::UP * k.ty)
+    };
+    // How hot it is: since the pen was there, or since it was heated again.
+    let since = |k: &Mark, mid: V3| -> f32 { (now - k.t).min(warm(mid.x)) };
+    let mut i = 0;
+    while i < all.len() {
+        let limb = all[i].limb;
+        let mut j = i;
+        while j < all.len() && all[j].limb == limb {
+            j += 1;
+        }
+        let marks = &all[i..j];
+        i = j;
+        if marks[0].t >= now {
+            continue;
+        }
+        let mut last: Vec<(V3, V3)> = Vec::new();
+        let mut old = 0.0;
+        let mut k = 0;
+        loop {
+            // Every second mark, and the last one; the pen may stand between two.
+            let mut here = marks[k];
+            let mut stop = k + 1 == marks.len();
+            if here.t > now && k > 0 {
+                let a = &marks[k - 1];
+                let u = maths::sat((now - a.t) / (here.t - a.t).max(1e-6));
+                here.x = lerp(a.x, here.x, u);
+                here.y = lerp(a.y, here.y, u);
+                here.r = lerp(a.r, here.r, u);
+                here.s = lerp(a.s, here.s, u);
+                here.t = now;
+                stop = true;
+            }
+            let (mid, along) = make(&here, &mut ring);
+            let age = since(&here, mid);
+            if last.is_empty() {
+                cap(m, &ring, mid - along * (half(here.r) * page.per * 0.55), -along, age, false);
+            } else {
+                for q in 0..ROUND {
+                    let p = (q + 1) % ROUND;
+                    let (a, b, c, d) = (last[q], last[p], ring[p], ring[q]);
+                    m.tri([a.0, b.0, c.0], [a.1, b.1, c.1], GOLD, [old, old, age]);
+                    m.tri([a.0, c.0, d.0], [a.1, c.1, d.1], GOLD, [old, age, age]);
+                }
+            }
+            if stop {
+                cap(m, &ring, mid + along * (half(here.r) * page.per * 0.55), along, age, true);
+                break;
+            }
+            std::mem::swap(&mut last, &mut ring);
+            old = age;
+            k = (k + 2).min(marks.len() - 1);
+        }
+    }
+}
+
+/// When the line under the words begins, after the light has flown there from her finger.
+pub const LANDS: f32 = story::DRAW as f32 + 0.5;
+
+/// The line that she draws under the words, with a curl at its left end: from right to left where she stands on the right,
+/// and the other way in the tall picture, where her finger is on the left.
+pub fn swash(tall: bool) -> Vec<Mark> {
+    const N: usize = 640;
+    let place = |u: f32| -> (f32, f32) {
+        let u = if tall { 1.0 - u } else { u };
+        if u < 0.80 {
+            let v = u / 0.80;
+            let x = 1052.0 - 905.0 * v;
+            (x, 716.0 - 0.090 * (x - 130.0) + 13.0 * (v * 5.6 + 0.3).sin() * (v * 3.141_592).sin())
+        } else {
+            // The curl.
+            let v = (u - 0.80) / 0.20;
+            let a = v * 4.9;
+            let r = 27.0 * (1.0 - 0.52 * v);
+            (147.0 - r * a.sin(), 714.5 + 27.0 - (27.0 - r) * 0.2 - r * a.cos())
+        }
+    };
+    let (from, to) = (LANDS, story::DRAWN as f32);
+    let mut out: Vec<Mark> = Vec::new();
+    let mut s = 0.0;
+    for i in 0..N {
+        let u = i as f32 / (N - 1) as f32;
+        let (x, y) = place(u);
+        let (a, b) = (place((u - 0.002).max(0.0)), place((u + 0.002).min(1.0)));
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+        if let Some(p) = out.last() {
+            s += ((x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)).sqrt();
+        }
+        let r = 0.5 + 6.2 * (u.min(1.0) * 3.141_592).sin().max(0.0).powf(0.75) * (0.75 + 0.25 * (if tall { 1.0 - u } else { u } * 9.0).sin());
+        let t = from + (to - from) * (1.0 - (1.0 - u).powf(1.35));
+        out.push(Mark { x, y, r, t, s: 9000.0 + s, tx: dx / l, ty: dy / l, k: 0.0, limb: 900_000, head: i == 0, foot: i + 1 == N, cut: pen::WHOLE });
+    }
+    out
+}
+
+fn cap(m: &mut Mesh, ring: &[(V3, V3)], tip: V3, way: V3, age: f32, _end: bool) {
+    for q in 0..ROUND {
+        let (a, b) = (ring[q], ring[(q + 1) % ROUND]);
+        m.tri([a.0, b.0, tip], [(a.1 + way * 0.4).unit(), (b.1 + way * 0.4).unit(), way], GOLD, [age; 3]);
+    }
+}

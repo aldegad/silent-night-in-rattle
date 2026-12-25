@@ -1,0 +1,191 @@
+//! Houses of the mountains: timber on plaster, a broad roof under deep snow, and windows. And a church.
+
+use crate::mesh::{Mesh, PANE, PLASTER, SNOW, STAR, STONE, WOOD};
+use maths::{noise3, v3, V3};
+
+struct Build {
+    m: Mesh,
+}
+
+impl Build {
+    /// A window in a wall that faces `n`: a lit pane, its frame, a cross, and shutters.
+    fn window(&mut self, at: V3, n: V3, w: f32, h: f32, id: f32, shutters: bool) {
+        let s = v3(n.z, 0.0, -n.x);
+        let q = |x: f32, y: f32, o: f32| at + s * x + V3::UP * y + n * o;
+        let (a, b) = (w * 0.5, h * 0.5);
+        self.m.quad([q(-a, -b, 0.03), q(a, -b, 0.03), q(a, b, 0.03), q(-a, b, 0.03)], PANE, id);
+        let bar = |m: &mut Mesh, x0: f32, y0: f32, x1: f32, y1: f32| {
+            let o = 0.10;
+            m.quad([q(x0, y0, o), q(x1, y0, o), q(x1, y1, o), q(x0, y1, o)], WOOD, 0.35);
+            m.quad([q(x0, y1, 0.0), q(x0, y1, o), q(x1, y1, o), q(x1, y1, 0.0)], SNOW, 0.0);
+        };
+        let e = 0.08;
+        bar(&mut self.m, -a - e, b, a + e, b + e);
+        bar(&mut self.m, -a - e * 2.0, -b - e * 1.4, a + e * 2.0, -b);
+        bar(&mut self.m, -a - e, -b, -a, b);
+        bar(&mut self.m, a, -b, a + e, b);
+        bar(&mut self.m, -0.03, -b, 0.03, b);
+        bar(&mut self.m, -a, 0.06, a, 0.12);
+        if shutters {
+            bar(&mut self.m, -a - e - w * 0.46, -b, -a - e * 1.4, b);
+            bar(&mut self.m, a + e * 1.4, -b, a + e + w * 0.46, b);
+        }
+    }
+
+    /// A gabled roof along z, with snow on it as thick as `deep`, and boards beneath.
+    fn roof(&mut self, at: V3, w: f32, d: f32, rise: f32, over: f32, deep: f32) {
+        let (a, b) = (w * 0.5 + over, d * 0.5 + over * 1.15);
+        let slope = rise / (w * 0.5);
+        let eave = -over * slope;
+        let n = 7;
+        for s in [-1.0f32, 1.0] {
+            let p = |t: f32, z: f32, up: f32| at + v3(s * a * (1.0 - t), eave + (rise - eave) * t + up, z);
+            self.m.quad([p(0.0, -b, -0.10), p(1.0, -b, -0.10), p(1.0, b, -0.10), p(0.0, b, -0.10)], WOOD, 0.15);
+            for z in [-b, b] {
+                self.m.quad([p(0.0, z, -0.28), p(1.0, z, -0.28), p(1.0, z, 0.04), p(0.0, z, 0.04)], WOOD, 0.55);
+            }
+            // The snow has a soft back and a rounded lip.
+            let bump = |t: f32, z: f32| -> f32 {
+                let edge = (1.0 - (2.0 * (z / b).abs() - 1.0).max(0.0).powf(4.0) * 0.45) * (0.45 + 0.55 * (t * 9.0).min(1.0));
+                deep * edge * (1.0 + 0.28 * noise3(v3(t * 3.1 + s * 7.0, z * 0.5, at.x)))
+            };
+            let grid = |i: usize, j: usize| -> (f32, f32) { (i as f32 / n as f32, -b + 2.0 * b * j as f32 / n as f32) };
+            for i in 0..n {
+                for j in 0..n {
+                    let q = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].map(|(i, j)| {
+                        let (t, z) = grid(i, j);
+                        p(t, z, bump(t, z))
+                    });
+                    let face = v3(s * slope, 1.0, 0.0).unit();
+                    let way = |v: V3| (face + v3(0.0, 0.0, (v.z - at.z) / b * 0.25)).unit();
+                    self.m.tri([q[0], q[1], q[2]], [way(q[0]), way(q[1]), way(q[2])], SNOW, [0.0; 3]);
+                    self.m.tri([q[0], q[2], q[3]], [way(q[0]), way(q[2]), way(q[3])], SNOW, [0.0; 3]);
+                }
+                let (t, _) = grid(i, 0);
+                let (r, _) = grid(i + 1, 0);
+                for z in [-b, b] {
+                    self.m.quad([p(t, z, 0.02), p(r, z, 0.02), p(r, z, bump(r, z)), p(t, z, bump(t, z))], SNOW, 0.0);
+                }
+                let (z, y) = (grid(0, i).1, grid(0, i + 1).1);
+                self.m.quad([p(0.0, z, -0.05), p(0.0, y, -0.05), p(0.0, y, bump(0.0, y)), p(0.0, z, bump(0.0, z))], SNOW, 0.0);
+            }
+        }
+    }
+}
+
+/// A house with its middle at the origin. `kind` picks one of four.
+pub fn house(kind: usize) -> Mesh {
+    let mut b = Build { m: Mesh::new() };
+    let (w, d, base, floor, rise) = [(7.6, 9.4, 2.7, 2.3, 3.4), (6.4, 7.6, 2.5, 0.0, 3.3), (9.2, 11.0, 2.9, 4.6, 3.9), (6.0, 6.6, 2.6, 2.2, 3.6)][kind % 4];
+    let tall = base + floor;
+    b.m.block(v3(0.0, -2.0, 0.0), v3(w + 0.16, 2.0 + 0.55, d + 0.16), 0.0, STONE, 0.0);
+    b.m.block(v3(0.0, 0.0, 0.0), v3(w, base, d), 0.0, if kind == 1 { WOOD } else { PLASTER }, 0.30);
+    if floor > 0.0 {
+        b.m.block(v3(0.0, base, 0.0), v3(w + 0.10, floor, d + 0.10), 0.0, WOOD, 0.30);
+    }
+    // Gables.
+    for s in [-1.0f32, 1.0] {
+        let z = s * (d * 0.5 + 0.05);
+        b.m.flat(v3(-w * 0.5, tall, z), v3(w * 0.5, tall, z), v3(0.0, tall + rise, z), WOOD, 0.30);
+        // Beams at the corners and along the floor.
+        for x in [-w * 0.5, w * 0.5] {
+            b.m.block(v3(x, 0.4, s * d * 0.5), v3(0.26, tall - 0.4, 0.26), 0.0, WOOD, 0.12);
+        }
+    }
+    b.roof(v3(0.0, tall, 0.0), w, d, rise, 0.85, 0.52);
+    // A balcony on the front.
+    if floor > 0.0 {
+        b.m.block(v3(0.0, base - 0.1, d * 0.5 + 0.55), v3(w * 0.96, 0.14, 1.1), 0.0, WOOD, 0.2);
+        b.m.block(v3(0.0, base + 0.82, d * 0.5 + 1.05), v3(w * 0.96, 0.12, 0.10), 0.0, WOOD, 0.2);
+        b.m.block(v3(0.0, base + 0.94, d * 0.5 + 1.05), v3(w * 0.96, 0.10, 0.18), 0.0, SNOW, 0.0);
+        for k in 0..15 {
+            b.m.block(v3((k as f32 / 14.0 - 0.5) * w * 0.94, base, d * 0.5 + 1.05), v3(0.09, 0.84, 0.05), 0.0, WOOD, 0.25);
+        }
+    }
+    let mut id = 1.0;
+    let mut row = |b: &mut Build, y: f32, n: usize, h: f32, door: bool| {
+        for s in [-1.0f32, 1.0] {
+            let along = (n + 1).max(2);
+            for k in 0..along {
+                let z = ((k as f32 + 0.5) / along as f32 - 0.5) * d * 0.94;
+                b.window(v3(s * w * 0.5 + s * 0.06, y, z), v3(s, 0.0, 0.0), 0.95, h, id, true);
+                id += 1.0;
+            }
+            for k in 0..n {
+                let x = ((k as f32 + 0.5) / n as f32 - 0.5) * w * 0.88;
+                if door && s > 0.0 && k == n / 2 {
+                    continue;
+                }
+                b.window(v3(x, y, s * d * 0.5 + s * 0.06), v3(0.0, 0.0, s), 0.95, h, id, n < 3);
+                id += 1.0;
+            }
+        }
+    };
+    row(&mut b, 1.62, 3, 1.25, true);
+    if floor > 0.0 {
+        row(&mut b, base + 1.25, 3, 1.25, false);
+    }
+    if floor > 3.0 {
+        row(&mut b, base + 3.45, 3, 1.15, false);
+    }
+    for s in [-1.0f32, 1.0] {
+        b.window(v3(0.0, tall + rise * 0.33, s * (d * 0.5 + 0.08)), v3(0.0, 0.0, s), 0.85, 0.95, 40.0, false);
+    }
+    // The door, its light and its step.
+    b.m.block(v3(0.0, 0.0, d * 0.5 + 0.05), v3(1.15, 2.15, 0.16), 0.0, WOOD, 0.8);
+    b.m.block(v3(0.0, -0.3, d * 0.5 + 0.7), v3(2.0, 0.35, 1.3), 0.0, SNOW, 0.0);
+    // The chimney.
+    let x = w * 0.22;
+    b.m.block(v3(x, tall + rise * 0.35, -d * 0.2), v3(0.8, rise * 0.92, 0.8), 0.0, STONE, 0.0);
+    b.m.block(v3(x, tall + rise * 1.27, -d * 0.2), v3(0.98, 0.34, 0.98), 0.0, SNOW, 0.0);
+    b.m
+}
+
+/// The church: a nave, a tower with a tall spire, and a star on it.
+pub fn church() -> Mesh {
+    let mut b = Build { m: Mesh::new() };
+    b.m.block(v3(0.0, -3.0, 0.0), v3(10.4, 3.6, 20.4), 0.0, STONE, 0.0);
+    b.m.block(V3::ZERO, v3(10.0, 7.2, 20.0), 0.0, PLASTER, 0.3);
+    for s in [-1.0f32, 1.0] {
+        b.m.flat(v3(-5.0, 7.2, s * 10.0), v3(5.0, 7.2, s * 10.0), v3(0.0, 13.2, s * 10.0), PLASTER, 0.3);
+    }
+    b.roof(v3(0.0, 7.2, 0.0), 10.0, 20.0, 6.0, 0.7, 0.62);
+    let mut id = 1.0;
+    for s in [-1.0f32, 1.0] {
+        for k in 0..5 {
+            b.window(v3(s * 5.06, 3.9, -7.6 + 3.8 * k as f32), v3(s, 0.0, 0.0), 1.15, 3.7, id, false);
+            id += 1.0;
+        }
+    }
+    let t = v3(0.0, 0.0, 12.4);
+    b.m.block(t - V3::UP * 3.0, v3(5.8, 22.0, 5.8), 0.0, PLASTER, 0.3);
+    for (y, h, w) in [(4.6, 2.6, 1.2), (10.4, 2.0, 1.0), (15.6, 2.6, 1.8)] {
+        for (n, o) in [(v3(0.0, 0.0, 1.0), 2.96), (v3(1.0, 0.0, 0.0), 2.96), (v3(-1.0, 0.0, 0.0), 2.96)] {
+            b.window(t + n * o + V3::UP * y, n, w, h, id, false);
+            id += 1.0;
+        }
+    }
+    b.m.block(t + V3::UP * 19.0, v3(6.6, 0.45, 6.6), 0.0, SNOW, 0.0);
+    // The spire has eight sides.
+    let (foot, top) = (t + V3::UP * 19.4, t + V3::UP * 36.0);
+    for k in 0..8 {
+        let p = |k: usize| {
+            let a = (k as f32 + 0.5) / 8.0 * maths::TAU;
+            foot + v3(a.sin(), 0.0, a.cos()) * 3.3
+        };
+        let of = if k % 2 == 0 { SNOW } else { WOOD };
+        b.m.flat(p(k), p(k + 1), top, of, 0.1);
+    }
+    b.m.bar(top - V3::UP * 0.6, top + V3::UP * 2.2, 0.07, 0.05, 6, WOOD);
+    for k in 0..5 {
+        let a = k as f32 / 5.0 * maths::TAU;
+        let c = top + V3::UP * 2.6;
+        let q = |a: f32, r: f32| c + v3(a.sin() * r, a.cos() * r, 0.0);
+        let h = maths::TAU / 10.0;
+        for z in [-0.22f32, 0.22] {
+            b.m.flat(q(a, 1.25), q(a + h, 0.52), c + v3(0.0, 0.0, z), STAR, 0.0);
+            b.m.flat(q(a, 1.25), q(a - h, 0.52), c + v3(0.0, 0.0, z), STAR, 0.0);
+        }
+    }
+    b.m
+}

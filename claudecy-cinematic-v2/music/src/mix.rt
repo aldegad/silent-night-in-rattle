@@ -1,0 +1,560 @@
+//! Puts it all together, in one hall.
+
+use crate::brass::{row, HIGH_VOICE, HORN, LOW_VOICE, TROMBONE, TRUMPET};
+use crate::filter::{through, Biquad, Drift, Sweep};
+use crate::ring;
+use crate::space::{answer_of_wood, convolve, echo, strength, Pair, Place, Wood};
+use crate::strings::{play, Desk, FIRM, TENDER};
+use crate::{along, db, hits, magic, master, rise, score, silence, Track, SPEED};
+use maths::Dice;
+use pen::Ink;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The parts of the sound with their names, as they stand in the mix.
+pub type Stems = Vec<(String, Track)>;
+
+/// How loud the whole is, and where its peaks end.
+const GAIN: f64 = -2.2;
+const PEAK: f64 = -2.4;
+
+/// A great hall of wood and stone.
+const HALL: Place = Place {
+    ring: [2.6, 2.8, 2.8, 2.7, 2.4, 1.95, 1.4, 0.85],
+    tone: [-7.0, -3.0, -0.5, 0.0, 0.0, -1.5, -4.0, -9.0],
+    before: 0.024,
+    swell: 0.045,
+    walls: 18,
+    near: 0.45,
+    seed: 1916,
+};
+
+/// Does each of `n` jobs once, on some threads.
+fn share<T: Send>(n: usize, threads: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1).min(n) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let made = job(i);
+                done.lock().unwrap().push((i, made));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Adds `x`, as strongly as `gain` says from moment to moment.
+fn add(out: &mut Track, x: &Track, gain: impl Fn(f64) -> f64) {
+    let speed = SPEED as f64;
+    let mut g = gain(0.0);
+    for (i, block) in out.chunks_mut(32).enumerate() {
+        let from = i * 32;
+        let to = gain((from + 32) as f64 / speed);
+        for (k, o) in block.iter_mut().enumerate() {
+            let e = (g + (to - g) * k as f64 / 32.0) as f32;
+            o[0] += x[from + k][0] * e;
+            o[1] += x[from + k][1] * e;
+        }
+        g = to;
+    }
+}
+
+fn scaled(x: &Track, gain: impl Fn(f64) -> f64) -> Track {
+    let mut out = silence();
+    add(&mut out, x, gain);
+    out
+}
+
+/// Each side through the same filters.
+fn shaped(x: &Track, by: &[Biquad]) -> Track {
+    let mut row = [by.to_vec(), by.to_vec()];
+    x.iter().map(|s| [through(&mut row[0], s[0] as f64) as f32, through(&mut row[1], s[1] as f64) as f32]).collect()
+}
+
+/// Brings an instrument to where its loudest moment in the last song is `lufs`, so that the song stands as it is whatever
+/// is written before it.
+fn settled(x: Track, lufs: f64) -> Track {
+    let g = settling(&x, lufs);
+    scaled(&x, |_| g)
+}
+
+/// The gain for that.
+fn settling(x: &Track, lufs: f64) -> f64 {
+    let mut song = silence();
+    let from = 30 * SPEED;
+    song[from..].copy_from_slice(&x[from..]);
+    db(lufs - master::loudest(&song))
+}
+
+/// Brings a part to where its loudest moment is `lufs`.
+fn at_most(x: Track, lufs: f64) -> Track {
+    let g = db(lufs - master::loudest(&x));
+    scaled(&x, |_| g)
+}
+
+/// Rounds off what stands up to `top` and above, as a skin does that is struck hard. The overtones which that adds are
+/// what a small loudspeaker has of a drum.
+fn rounded(x: &Track, top: f64) -> Track {
+    let bend = |v: f32| -> f32 {
+        let u = v as f64 / top;
+        (v as f64 / (1.0 + u * u).sqrt()) as f32
+    };
+    x.iter().map(|s| [bend(s[0]), bend(s[1])]).collect()
+}
+
+/// Wood is louder at one tone than at the next. Whoever made the instrument has evened that out, though not all of it.
+fn evened(wood: &[Pair], straight: f64, key: f64) -> f64 {
+    strength(wood, straight, ring::pitch(key)).max(0.1).powf(-0.85)
+}
+
+/// How present the small bells are.
+fn lead(t: f64) -> f64 {
+    along(&[(0.0, 0.95), (2.0, 1.05), (6.0, 1.15), (10.9, 1.20), (11.1, 1.0), (12.0, 1.0), (12.9, 1.25), (13.0, 0.95), (15.9, 0.95), (16.0, 0.95), (29.6, 0.95)], t)
+}
+
+/// The tune on a celesta, with small bells an octave above it where everybody plays.
+fn tune() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1886);
+    // Each key's damper falls as the finger leaves it: without that the four notes run into one another.
+    for (t, long, key, level) in score::carol() {
+        let at = (t + dice.between(-0.003, 0.007) as f64).max(0.0);
+        let l = level * lead(t) * db(dice.off(1.0) as f64) * (1.0 + 0.05 * ((t % 4.0) - 1.5));
+        let up = t + long * 0.94;
+        ring::celesta(at, key, l, &mut dice).damp(up, 0.050).lay(&mut out, 1.0, -0.10);
+        ring::celesta(at + 0.003, key - 12.0, 0.50 * l, &mut dice).damp(up, 0.055).lay(&mut out, 1.0, 0.06);
+        // The highest of them would be all that one hears of a run.
+        let g = db(-0.5 * (key - 84.0).max(0.0)) * if t < 2.0 { 0.46 } else if t < 13.0 { 0.16 + 0.022 * (t - 2.0) } else if t < 16.0 { 0.40 } else { 0.50 };
+        ring::bell(at + 0.002, key.min(94.0) + 12.0, g * level, 0.9, 0.7, &mut dice).damp(up, 0.070).lay(&mut out, 1.0, 0.22);
+    }
+    // The second song sings by itself; they go along with it.
+    for (t, long, key, level) in score::wish() {
+        let f = 0.86 + 0.030 * (t - 30.0).max(0.0);
+        let up = t + long * 0.96;
+        let at = t + dice.between(-0.002, 0.007) as f64;
+        ring::celesta(at, key + 12.0, f * level, &mut dice).damp(up, 0.075).lay(&mut out, 1.0, -0.12);
+        ring::bell(at + 0.002, key + 24.0, (0.13 + 0.035 * (t - 30.0).max(0.0)) * level, 1.0, 0.6, &mut dice).damp(up, 0.090).lay(&mut out, 1.0, 0.22);
+    }
+    // What is left of the first one, in the second one's key and ever slower.
+    let mut t = 41.75;
+    for (i, (k, long)) in [(86.0, 0.40), (84.0, 0.21), (86.0, 0.22), (82.0, 0.52), (86.0, 0.46), (84.0, 0.25), (86.0, 0.28), (82.0, 0.75f64)].into_iter().enumerate() {
+        let l = 0.50 - 0.028 * i as f64;
+        ring::celesta(t, k, l, &mut dice).lay(&mut out, 1.0, -0.10);
+        ring::celesta(t + 0.004, k - 12.0, 0.4 * l, &mut dice).lay(&mut out, 1.0, 0.06);
+        t += long;
+    }
+    ring::celesta(t, 94.0, 0.30, &mut dice).lay(&mut out, 1.0, 0.05);
+    // The gold rings as the film opens: it has just been struck.
+    for (k, l, side) in [(79.0, 0.85, -0.3), (86.0, 0.80, 0.3), (91.0, 0.70, 0.0), (94.0, 0.50, -0.5), (98.0, 0.42, 0.5), (103.0, 0.26, 0.1f64)] {
+        ring::bell(0.0, k, l, 1.5, 1.0, &mut dice).lay(&mut out, 1.0, side);
+    }
+    out
+}
+
+fn harp() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1810);
+    let board = answer_of_wood(&Wood { low: 95.0, high: 6_000.0, modes: 70, q: 15.0, hill: 900.0, seed: 47 });
+    for (t, long, key, level) in score::harp() {
+        let mut s = ring::harp((t + dice.between(-0.004, 0.008) as f64).max(0.0), key, level * db(dice.off(1.4) as f64), &mut dice);
+        if long < 0.5 {
+            s = s.damp(t + long * 0.95, 0.060);
+        }
+        let g = evened(&board, 0.55, key);
+        s.at.iter_mut().for_each(|x| *x *= g);
+        s.lay(&mut out, 1.0, -0.42 + 0.36 * ((key - 58.0) / 18.0).max(-1.0).min(1.0));
+    }
+    let mut whole = convolve(&out, &board);
+    add(&mut whole, &out, |_| 0.55);
+    whole
+}
+
+/// Violins and basses without their bows: a short soft pluck, which the wood swallows at once.
+fn plucked() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1840);
+    let board = answer_of_wood(&Wood { low: 120.0, high: 5_000.0, modes: 60, q: 11.0, hill: 1_100.0, seed: 52 });
+    for (t, long, key, level) in score::plucked() {
+        for _ in 0..3 {
+            let mut s = ring::harp((t + dice.between(-0.011, 0.016) as f64).max(0.02), key + dice.off(0.05) as f64, 0.42 * level * db(dice.off(2.2) as f64), &mut dice);
+            let g = evened(&board, 0.35, key);
+            let ring = 0.12 + 0.10 * long;
+            for (i, x) in s.at.iter_mut().enumerate() {
+                *x *= g * (-(i as f64) / (ring * SPEED as f64)).exp();
+            }
+            s.lay(&mut out, 1.0, if key < 54.0 { 0.40 } else { -0.35 } + 0.2 * dice.off(1.0) as f64);
+        }
+    }
+    let mut whole = convolve(&out, &board);
+    add(&mut whole, &out, |_| 0.35);
+    whole
+}
+
+/// The same players with bows that bounce.
+fn thrown() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1841);
+    let board = answer_of_wood(&Wood { low: 190.0, high: 7_500.0, modes: 90, q: 16.0, hill: 1_900.0, seed: 53 });
+    for (t, _, key, level) in score::thrown() {
+        for _ in 0..3 {
+            let mut s = hits::thrown((t + dice.between(-0.010, 0.013) as f64).max(0.0), key, 0.40 * level * db(dice.off(2.0) as f64), &mut dice);
+            let g = evened(&board, 0.35, key);
+            s.at.iter_mut().for_each(|x| *x *= g);
+            s.lay(&mut out, 1.0, if key < 54.0 { 0.45 } else if key < 60.0 { 0.15 } else { -0.42 } + 0.22 * dice.off(1.0) as f64);
+        }
+    }
+    let mut whole = convolve(&out, &board);
+    add(&mut whole, &out, |_| 0.35);
+    whole
+}
+
+fn drums() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1791);
+    for (t, _, key, level) in score::drums() {
+        ring::drum((t + dice.off(0.003) as f64).max(0.0), key, level, &mut dice).lay(&mut out, 1.0, 0.14 + 0.04 * (key - 40.0) / 5.0);
+    }
+    out
+}
+
+fn tubes() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1888);
+    for (t, long, key, level) in score::tubes() {
+        hits::tube(t, key, level, long, &mut dice).lay(&mut out, 1.0, 0.45);
+    }
+    out
+}
+
+fn plates() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1623);
+    for (t, l, long, bright) in [(0.0, 1.25, 2.6, 0.95), (4.0 + 1.0 / 3.0, 0.50, 2.2, 0.7), (11.03, 0.34, 2.0, 0.6), (13.0, 0.85, 5.0, 0.8), (16.0, 0.95, 4.0, 0.8), (19.0, 0.26, 2.0, 0.7), (22.0, 0.85, 4.0, 0.8), (24.0, 0.85, 6.0, 0.75), (26.0, 0.95, 4.0, 0.8), (28.0, 0.36, 2.5, 0.7), (29.6, 0.40, 3.0, 0.7), (37.0, 0.34, 3.0, 0.6), (40.0, 1.0, 6.0, 0.8)] {
+        hits::cymbal(t, l, long, bright, &mut out, &mut dice);
+    }
+    // None is heard where the star draws all in: hiss that swells and is cut sounds like a gasp.
+    for (from, to, l) in [(0.02, 1.0, 0.45), (2.7, 4.32, 0.62), (11.4, 12.99, 0.85), (14.9, 15.70, 0.0), (20.3, 21.98, 0.75), (25.0, 25.98, 0.85), (28.6, 29.60, 0.70), (36.2, 36.99, 0.35), (38.3, 39.98, 0.80)] {
+        hits::swell(from, to, l, &mut out, &mut dice);
+    }
+    out
+}
+
+fn sleigh() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1857);
+    for (t, level) in score::sleigh() {
+        hits::shake((t + dice.off(0.004) as f64).max(0.0), level, &mut dice, &mut out);
+    }
+    out
+}
+
+fn rockets() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1379);
+    for r in story::ROCKETS.iter() {
+        hits::rocket(r, &mut out, &mut dice);
+    }
+    out
+}
+
+/// A voice of the strings: how many desks, from where to where they sit, how far the hands shake, how bright they are
+/// when soft and when loud, their lowest tone, and how strong the voice is.
+const VOICES: [(usize, f64, f64, f64, f64, f64, f64, f64); 5] = [
+    (3, 0.30, 0.65, 9.0, 1_100.0, 2_900.0, 78.0, 1.45),
+    (3, 0.10, 0.50, 17.0, 1_900.0, 4_400.0, 110.0, 1.10),
+    (3, -0.05, 0.25, 17.0, 2_600.0, 5_400.0, 160.0, 0.66),
+    (4, -0.44, 0.02, 22.0, 2_200.0, 4_500.0, 240.0, 0.86),
+    (5, -0.80, -0.26, 25.0, 2_200.0, 4_400.0, 268.0, 1.25),
+];
+
+fn desks() -> Vec<(usize, usize, Desk)> {
+    let mut out = Vec::new();
+    for (v, (n, left, right, shake, dark, bright, body, _)) in VOICES.into_iter().enumerate() {
+        for k in 0..n {
+            let x = k as f64 / (n - 1) as f64;
+            let pan = if left + right < 0.0 { right + (left - right) * x } else { left + (right - left) * x };
+            let body = body * (1.0 + 0.035 * ((k * 3 % 5) as f64 - 2.0));
+            out.push((v, k, Desk { players: 3, pan, shake, dark, bright, body, rosin: 0.24, light: false, touch: FIRM, seed: (v * 10 + k) as u64 + 160 }));
+        }
+    }
+    out
+}
+
+/// Those who sing the second song's tune where it begins: a whole section, violas among them, over the width of the steps.
+/// The number is the line they have.
+fn tender() -> Vec<(usize, Desk)> {
+    let mut out = Vec::new();
+    for k in 0..8 {
+        let low = k % 3 == 1;
+        let pan = -0.78 + 1.05 * k as f64 / 7.0;
+        out.push((0, Desk { players: 4, pan, shake: 15.0, dark: 1_500.0, bright: 3_000.0, body: if low { 165.0 } else { 235.0 } * (1.0 + 0.03 * ((k * 3 % 5) as f64 - 2.0)), rosin: 0.40, light: false, touch: TENDER, seed: 300 + k as u64 }));
+    }
+    for k in 0..4 {
+        out.push((1, Desk { players: 4, pan: -0.70 + 0.16 * k as f64, shake: 13.0, dark: 1_900.0, bright: 3_400.0, body: 262.0 + 8.0 * k as f64, rosin: 0.40, light: false, touch: TENDER, seed: 320 + k as u64 }));
+    }
+    out
+}
+
+/// Every part at its place and its strength.
+fn stems(threads: usize) -> Stems {
+    let ink = Ink::new();
+    let stands = desks();
+    let bows = score::bows();
+    let choir = score::voices();
+    let soft = tender();
+    let tune_lines = score::tender();
+    let mut unsteady = Drift::new(5, 0.4);
+    let sway: Vec<f64> = (0..story::LENGTH as usize * 10 + 12).map(|_| 1.0 + 0.04 * unsteady.next(SPEED / 10)).collect();
+    let press = |t: f64| -> f64 {
+        let x = t * 10.0;
+        let i = (x as usize).min(sway.len() - 2);
+        score::bow(t) * (sway[i] + (sway[i + 1] - sway[i]) * (x - i as f64).min(1.0))
+    };
+    let others = 27;
+    let mut made = share(others + stands.len() + soft.len(), threads, |i| match i {
+        0 => vec![tune()],
+        1 => vec![harp()],
+        2 => vec![plucked()],
+        3 => vec![thrown()],
+        4 => vec![drums()],
+        5 => vec![tubes()],
+        6 => vec![plates()],
+        7 => vec![sleigh()],
+        8 => vec![rockets()],
+        9 => magic::pen(&ink).into_iter().collect(),
+        10 => vec![magic::whooshes()],
+        11 => vec![magic::wave()],
+        12 => vec![magic::tree()],
+        13 => vec![magic::works()],
+        14 => vec![magic::flash()],
+        15 => vec![magic::trail()],
+        16 => vec![magic::burst()],
+        17 => vec![magic::air()],
+        18 => vec![row(&score::horns(), &HORN, 2, -0.45, -0.05, 41, &score::wind)],
+        19 => vec![row(&score::trumpets(), &TRUMPET, 2, 0.10, 0.45, 42, &score::wind), row(&score::trombones(), &TROMBONE, 2, 0.15, 0.60, 43, &score::wind)],
+        20 => vec![magic::comet()],
+        21 => vec![magic::lead()],
+        22 => vec![magic::road()],
+        23 => vec![magic::dive()],
+        24 => vec![magic::enters()],
+        25 => vec![magic::closes()],
+        26 => {
+            let [low, high] = score::landing();
+            vec![row(&low, &TROMBONE, 2, 0.10, 0.55, 44, &score::landed), row(&high, &HORN, 2, -0.50, 0.05, 45, &score::landed)]
+        }
+        _ if i < others + stands.len() => {
+            let (v, _, desk) = &stands[i - others];
+            vec![play(&bows[*v], desk, &press)]
+        }
+        _ => {
+            let (line, desk) = &soft[i - others - stands.len()];
+            vec![play(&tune_lines[*line], desk, &press)]
+        }
+    });
+    // Nine singers to a voice, the women on the left half of the steps and the men on the right.
+    let sung = share(4, threads, |i| {
+        let (kind, left, right) = [(&HIGH_VOICE, -0.75, 0.05), (&HIGH_VOICE, -0.10, 0.65), (&LOW_VOICE, -0.55, 0.20), (&LOW_VOICE, -0.05, 0.70)][i];
+        row(&choir[i..i + 1], kind, 9, left, right, 50 + i as u64, &score::breath)
+    });
+    let mut take = |i: usize| -> Vec<Track> { std::mem::take(&mut made[i]) };
+    let (mut bowed, mut resting) = (silence(), silence());
+    for (i, (v, row, _)) in stands.iter().enumerate() {
+        let g = VOICES[*v].7 * [1.30, 1.08, 0.90, 0.78, 0.68][*row];
+        // The violins leave the second song's first six bars to those who sing it under their breath.
+        let rests = |from: f64, t: f64| 1.0 - rise(from, from + 0.04, t) * (1.0 - rise(35.95, 36.02, t));
+        let x = take(others + i);
+        add(&mut bowed, &x[0], |_| g);
+        if *v > 2 {
+            add(&mut resting, &x[0], |t| -g * (1.0 - rests(if *v == 4 { 29.63 } else { 33.97 }, t)));
+        }
+    }
+    let mut under = silence();
+    for (i, (line, _)) in soft.iter().enumerate() {
+        add(&mut under, &take(others + stands.len() + i)[0], |t| [1.0, 0.45][*line] * (1.0 - rise(35.97, 36.14, t)));
+    }
+    let under = at_most(shaped(&under, &[Biquad::high(110.0, 0.7), Biquad::bell(330.0, 0.7, 2.5), Biquad::bell(1_300.0, 0.6, -7.0), Biquad::bell(2_900.0, 0.8, 1.0), Biquad::bell(6_500.0, 0.6, 1.5)]), -19.0);
+    let under = scaled(&under, |t| db(along(&[(34.9, 0.0), (35.1, -2.5)], t)));
+    let wood = |x: &Track| shaped(x, &[Biquad::high(38.0, 0.7), Biquad::bell(280.0, 0.9, 1.5), Biquad::bell(1_300.0, 0.70, -5.0), Biquad::bell(2_700.0, 0.9, 1.0), Biquad::bell(6_500.0, 0.7, -2.0)]);
+    let g = settling(&wood(&bowed), -14.4644);
+    add(&mut bowed, &resting, |_| 1.0);
+    let strings = scaled(&wood(&bowed), |_| g);
+    let mut voices = silence();
+    for (x, g) in sung.iter().zip([0.90, 0.85, 1.05, 1.10]) {
+        add(&mut voices, x, |_| g);
+    }
+    drop(sung);
+    let voices = settled(shaped(&voices, &[Biquad::high(90.0, 0.7), Biquad::bell(2_900.0, 0.8, -1.0)]), -15.2);
+    let one = |x: Vec<Track>, lufs: f64| -> Track { at_most(x.into_iter().next().unwrap_or_else(silence), lufs) };
+    let first = |x: Vec<Track>| -> Track { x.into_iter().next().unwrap_or_else(silence) };
+    let softer = |x: &Track| shaped(x, &[Biquad::bell(6_500.0, 0.6, -3.5), Biquad::bell(11_000.0, 0.7, -3.5)]);
+    let tune = settled(softer(&first(take(0))), -17.7344);
+    let harp = settled(first(take(1)), -20.5);
+    let plucks = settled(first(take(2)), -29.4225);
+    // Where the whole orchestra plays they make room for it.
+    let thrown = scaled(&settled(first(take(3)), -24.0355), |t| db(along(&[(15.9, 0.0), (16.0, -2.0), (24.0, -2.0), (25.9, 0.0), (26.0, -2.0), (29.6, -2.0), (30.0, 0.0)], t)));
+    let drums = settled(rounded(&settled(first(take(4)), -12.5), 0.50), -13.4);
+    let tubes = settled(first(take(5)), -20.5);
+    let plates = settled(first(take(6)), -21.5);
+    let sleigh = settled(softer(&first(take(7))), -30.93);
+    // Far off, and further where something else is to be heard: under the last chord they are only a murmur.
+    let rockets = scaled(&softer(&one(take(8), -22.5)), |t| db(along(&[(29.6, 0.0), (30.4, -3.0), (34.5, -4.0), (39.9, -7.0), (40.4, -8.0), (41.5, -8.5), (43.0, -12.0), (46.0, -16.0)], t)));
+    let mut quill = take(9).into_iter();
+    let brush = at_most(quill.next().unwrap_or_else(silence), -24.0);
+    let grains = at_most(quill.next().unwrap_or_else(silence), -26.0);
+    let whooshes = one(take(10), -21.0);
+    let wave = one(take(11), -13.0);
+    let tree = one(take(12), -16.0);
+    let works = one(take(13), -19.0);
+    let flash = one(take(14), -18.5);
+    let trail = one(take(15), -25.0);
+    let burst = one(take(16), -19.0);
+    let air = one(take(17), -58.0);
+    let comet = one(take(20), -10.5);
+    // Its overtones are what a small loudspeaker has of the drum.
+    let lead = at_most(rounded(&one(take(21), -15.0), 0.30), -15.5);
+    let road = at_most(shaped(&first(take(22)), &[Biquad::bell(7_500.0, 0.6, -4.0)]), -9.4);
+    let dive = one(take(23), -27.0);
+    let enters = one(take(24), -15.0);
+    let closes = one(take(25), -39.0);
+    let horns = settled(shaped(&first(take(18)), &[Biquad::high(60.0, 0.7)]), -18.0);
+    let mut metal = take(19).into_iter();
+    let trumpets = settled(metal.next().unwrap_or_else(silence), -20.2874);
+    let trombones = settled(metal.next().unwrap_or_else(silence), -16.7085);
+    let mut chord = silence();
+    for x in take(26) {
+        add(&mut chord, &x, |_| 1.0);
+    }
+    let landing = at_most(shaped(&chord, &[Biquad::high(60.0, 0.7)]), -16.8);
+    // The light that runs ahead has the first four seconds, and the players leave it room. And
+    // when all light is drawn in, nobody sings any more: voices that swell and are cut off would be a cry.
+    let room = |t: f64| db(along(&[(0.0, 0.0), (0.2, -3.0), (0.9, -6.0), (1.7, -7.0), (1.95, -8.5), (2.4, -7.0), (3.25, -7.5), (3.45, -9.0), (4.08, -8.5), (4.31, 0.0)], t));
+    let hush = |t: f64| 1.0 - rise(15.0, 15.55, t) * (1.0 - rise(15.96, 15.985, t));
+    let page = |t: f64| db(along(&[(4.36, 0.0), (4.6, -0.8), (9.8, -0.8), (10.8, 0.0)], t));
+    // Where all of them play the depths of their chords would pile up. In the last song nothing is taken away.
+    let slim = |x: &Track, by: f64| -> Track {
+        let thin = shaped(x, &[Biquad::bell(250.0, 0.8, by)]);
+        let much = |t: f64| along(&[(0.1, 0.0), (0.5, 1.0), (4.3, 1.0), (4.6, 0.0), (11.5, 0.0), (12.5, 1.0), (13.6, 0.8), (15.0, 0.0), (15.9, 0.0), (16.0, 0.8), (29.4, 0.8), (29.7, 0.0)], t);
+        let mut out = scaled(x, |t| 1.0 - much(t));
+        add(&mut out, &thin, much);
+        out
+    };
+    // Where all stop at once and the works are laid bare, the strings, the choir and the cymbal go on for a moment longer.
+    let after = |t: f64, much: f64| db(much * along(&[(24.05, 0.0), (24.45, 1.0), (25.1, 1.0), (25.6, 0.0)], t));
+    // At the very top the edge of the bows and the brass is taken back a little.
+    let mild = |x: Track| -> Track {
+        let less = shaped(&x, &[Biquad::bell(3_000.0, 0.6, -2.0)]);
+        let top = |t: f64| along(&[(38.0, 0.0), (38.6, 1.0), (40.9, 1.0), (41.6, 0.0)], t);
+        let mut out = scaled(&x, |t| 1.0 - top(t));
+        add(&mut out, &less, top);
+        out
+    };
+    let (strings, trumpets, trombones) = (mild(strings), mild(trumpets), mild(trombones));
+    let strings = scaled(&slim(&strings, -3.0), |t| room(t) * after(t, 3.0));
+    // After the great chord it is the horns that carry on, until all is drawn in.
+    let horns = scaled(&slim(&horns, -3.0), |t| room(t) * db(along(&[(14.1, 0.0), (14.5, 4.0), (15.4, 4.0), (15.7, 0.0)], t)));
+    let trombones = scaled(&slim(&trombones, -4.0), room);
+    let voices = scaled(&slim(&voices, -3.0), |t| room(t) * hush(t) * after(t, 4.0));
+    let harp = scaled(&harp, |t| room(t) * page(t));
+    let plates = scaled(&plates, |t| room(t) * db(along(&[(23.98, 0.0), (24.0, 2.0), (24.4, 3.5), (25.1, 3.5), (25.5, 0.0), (29.55, 0.0), (29.65, 6.0), (30.6, 6.0), (31.8, 0.0), (38.2, 0.0), (38.7, -1.5), (40.8, -1.5), (41.6, 0.0)], t)));
+    // Its last run is only a part of what is drawn in: by itself it would be a joke.
+    let tune = scaled(&tune, |t| page(t) * db(along(&[(29.6, 0.0), (29.66, -3.0), (35.5, -3.0), (36.0, 0.0)], t)) * db(-12.0 * rise(14.98, 15.25, t) * (1.0 - rise(15.96, 15.985, t))));
+    let plucks = scaled(&plucks, |t| db(along(&[(4.2, 0.0), (4.6, 2.0), (9.8, 2.0), (10.8, 0.0)], t)));
+    let quiet = |t: f64| db(along(&[(0.9, 0.0), (1.2, -2.0), (4.2, -2.0), (4.6, -4.0), (10.2, -4.0), (11.2, 0.0)], t));
+    let sleigh = scaled(&sleigh, quiet);
+    let thrown = scaled(&thrown, |t| db(along(&[(4.2, 0.0), (4.5, -1.0), (9.8, -1.0), (10.6, 0.0)], t)));
+    let mut to_hall = silence();
+    for (x, g) in [
+        (&tune, 0.46), (&harp, 0.50), (&plucks, 0.62), (&thrown, 0.50), (&drums, 0.30), (&tubes, 0.50), (&plates, 0.22), (&sleigh, 0.22), (&rockets, 0.90), (&brush, 1.10), (&grains, 0.80), (&comet, 0.40), (&lead, 0.45), (&road, 0.45), (&dive, 0.60), (&enters, 0.45), (&whooshes, 0.20), (&wave, 0.25), (&tree, 0.40),
+        (&flash, 0.60), (&trail, 0.60), (&burst, 0.40), (&horns, 0.62), (&landing, 0.75), (&trumpets, 0.46), (&trombones, 0.42), (&voices, 0.55), (&strings, 0.34), (&under, 0.90), (&works, 0.34),
+    ] {
+        add(&mut to_hall, x, |_| g);
+    }
+    // Where all of them stop at once, the hall is given more of the last they play, and it is the hall that ends it.
+    let given = |t: f64| along(&[(0.9, 1.0), (1.5, 1.7), (1.95, 1.7), (2.05, 1.0), (15.3, 1.0), (15.50, 2.1), (15.69, 2.1), (15.75, 1.0), (23.3, 1.0), (23.7, 2.6), (24.06, 2.6), (24.2, 1.8), (25.3, 1.8), (25.7, 1.0), (29.1, 1.0), (29.36, 3.6), (29.63, 3.6), (29.7, 1.0), (40.0, 1.0), (41.5, 1.3), (46.0, 1.3)], t);
+    let to_hall = scaled(&to_hall, given);
+    let hall = shaped(&echo(&to_hall, &HALL), &[Biquad::high(120.0, 0.7), Biquad::bell(300.0, 0.8, -1.5)]);
+    let names = ["tune", "harp", "plucks", "thrown", "drums", "tubes", "plates", "sleigh", "rockets", "brush", "grains", "whooshes", "wave", "tree", "works", "flash", "trail", "burst", "air", "comet", "lead", "road", "dive", "enters", "closes", "landing", "horns", "trumpets", "trombones", "voices", "strings", "under", "hall"];
+    names
+        .iter()
+        .map(|n| n.to_string())
+        .zip([tune, harp, plucks, thrown, drums, tubes, plates, sleigh, rockets, brush, grains, whooshes, wave, tree, works, flash, trail, burst, air, comet, lead, road, dive, enters, closes, landing, horns, trumpets, trombones, voices, strings, under, hall])
+        .collect()
+}
+
+/// The star draws the whole sound in: the players swell, and sink away with the light. What is left is their hall, which
+/// rings on and goes off into the distance, darker and darker, until the blow.
+fn drawn_in(near: &Track, hall: &Track) -> Track {
+    let speed = SPEED as f64;
+    let (from, shut, blow) = (story::GATHER, story::FALL, story::STRIKE);
+    let mut out = silence();
+    add(&mut out, near, |_| 1.0);
+    add(&mut out, hall, |_| 1.0);
+    let mut dark = [[Sweep::new(), Sweep::new()], [Sweep::new(), Sweep::new()]];
+    for n in ((from - 0.05) * speed) as usize..(blow * speed) as usize {
+        let t = n as f64 / speed;
+        let x = ((t - from) / (shut - from)).max(0.0).min(1.0);
+        let open = 1.0 - rise(shut - 0.24, shut + 0.01, t);
+        let left = db(-10.0 * (t - shut).max(0.0) - 45.0 * (t - blow + 0.12).max(0.0));
+        let top = 18_000.0 * (0.08f64).powf(rise(shut - 0.12, blow - 0.02, t));
+        let mut s = [0.0f64; 2];
+        for ch in 0..2 {
+            let mut v: f64 = near[n][ch] as f64 * open + hall[n][ch] as f64 * left;
+            for d in dark[ch].iter_mut() {
+                v = d.next(v, top, 0.60).0;
+            }
+            s[ch] = v;
+        }
+        let (mid, side) = ((s[0] + s[1]) * 0.5, (s[0] - s[1]) * 0.5 * (1.0 - 0.6 * x * x));
+        // It goes over into this, and out of it into the blow, which covers that.
+        let g = rise(from - 0.05, from, t) * (1.0 - rise(blow - 0.005, blow, t));
+        out[n] = [((mid + side) * g + out[n][0] as f64 * (1.0 - g)) as f32, ((mid - side) * g + out[n][1] as f64 * (1.0 - g)) as f32];
+    }
+    out
+}
+
+/// The whole sound of the film, and its parts.
+pub fn film(threads: usize) -> (Track, Stems) {
+    let parts = stems(threads);
+    let part = |name: &str| parts.iter().find(|p| p.0 == name).map(|p| p.1.clone()).unwrap_or_else(silence);
+    let mut near = silence();
+    for (_, p) in parts.iter().filter(|p| !["hall", "air", "lead", "closes"].contains(&p.0.as_str())) {
+        add(&mut near, p, |_| 1.0);
+    }
+    let mut out = drawn_in(&near, &part("hall"));
+    add(&mut out, &part("lead"), |_| 1.0);
+    drop(near);
+    let end = story::LENGTH;
+    let air = part("air");
+    // More body and less glare where all play at once, and an open sound at the end.
+    let plain = shaped(&out, &[Biquad::high(28.0, 0.7), Biquad::bell(165.0, 0.7, 0.6), Biquad::bell(320.0, 0.9, -1.2), Biquad::bell(2_800.0, 0.8, -1.4)]);
+    let full = shaped(&out, &[Biquad::high(28.0, 0.7), Biquad::bell(58.0, 0.8, -2.0), Biquad::bell(165.0, 0.7, 0.8), Biquad::bell(310.0, 0.8, -1.2), Biquad::bell(900.0, 0.8, -0.8), Biquad::bell(3_000.0, 0.6, -5.4), Biquad::bell(8_000.0, 0.6, -3.6)]);
+    let much = |t: f64| along(&[(1.0, 0.2), (3.0, 0.2), (13.0, 0.4), (16.3, 1.0), (24.0, 1.0), (24.5, 0.4), (26.3, 1.0), (29.5, 1.0), (30.0, 0.2), (36.5, 0.3), (38.0, 0.35), (40.9, 0.40), (42.0, 0.15), (46.0, 0.0)], t);
+    let mut out = scaled(&plain, |t| 1.0 - much(t));
+    add(&mut out, &full, much);
+    drop((plain, full));
+    // The last climax stands above the others.
+    let ride = |t: f64| {
+        db(along(&[(0.0, 2.5), (0.09, 2.5), (0.28, -3.0), (0.6, -1.5), (0.95, 2.0), (1.06, 2.0), (1.6, -0.3), (2.0, 0.0), (3.4, 0.4), (4.31, 0.9), (4.6, 0.9), (9.6, 0.9), (12.0, 0.2), (12.98, 0.0), (13.0, 0.2), (13.3, 0.9), (14.0, 1.6), (14.5, 3.4), (15.0, 4.4), (15.35, 3.0), (15.60, 2.0), (15.80, 0.8), (15.98, 0.2), (16.0, -0.8), (17.0, -1.2), (19.0, -1.9), (21.9, -1.9), (23.9, -2.2), (24.0, -1.9), (24.8, -0.4), (25.9, -1.0), (26.0, -1.6), (28.0, -2.1), (29.5, -2.1), (30.0, 0.8), (36.5, 0.4), (38.0, 0.7), (39.9, 0.9), (40.1, 0.8), (40.8, 1.6), (43.0, 1.6), (46.0, 1.6)], t))
+    };
+    // It is there at once, and at the end only the night's air is left.
+    let mut open = scaled(&out, |t| ride(t) * rise(0.0, 0.003, t) * (1.0 - rise(end - 0.85, end - 0.06, t)));
+    add(&mut open, &air, |t| rise(end - 0.85, end - 0.06, t));
+    // The ring that closes comes after that, so that it can grow while all else dies away.
+    add(&mut open, &part("closes"), |_| 1.0);
+    master::finish(&mut open, GAIN, PEAK);
+    // The very last thing is let down, so that the file does not end on a step.
+    let n = open.len();
+    let tail = 3 * SPEED / 100;
+    for (i, s) in open[n - tail..].iter_mut().enumerate() {
+        let g = 1.0 - i as f32 / tail as f32;
+        *s = [s[0] * g, s[1] * g];
+    }
+    (open, parts)
+}

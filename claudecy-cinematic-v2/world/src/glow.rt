@@ -1,0 +1,657 @@
+//! Every small light in the air: bulbs, sparks, lanterns, rockets, stars and snow. Each is a glowing ball that has moved a
+//! little while the shutter was open.
+
+use crate::gold::{lift, nib};
+use crate::kit::{Kit, LAND};
+use crate::now::{hue, spark, tree, Now};
+use maths::{hash2, hash_u32, lerp, noise3, sat, step, unit_of, v3, V3, TAU};
+
+pub const PLAIN: u8 = 0;
+/// So far away that it moves with the eye.
+pub const STAR: u8 = 1;
+pub const FLAKE: u8 = 2;
+/// Light in the air about something, that nothing hides sharply.
+pub const HAZE: u8 = 3;
+/// A light on the great tree. There are so many that the ice shows only some of them.
+pub const HUNG: u8 = 4;
+
+#[derive(Clone, Copy)]
+pub struct Glow {
+    /// Where it is when the shutter opens and when it closes.
+    pub a: V3,
+    pub b: V3,
+    pub light: V3,
+    pub size: f32,
+    pub kind: u8,
+}
+
+/// A direction from two numbers from 0 to 1.
+fn ball(u: f32, v: f32) -> V3 {
+    let y = 1.0 - 2.0 * u;
+    let r = (1.0 - y * y).max(0.0).sqrt();
+    v3(r * (TAU * v).sin(), y, r * (TAU * v).cos())
+}
+
+fn dice(i: u32, k: u32) -> f32 {
+    unit_of(hash2(i, k))
+}
+
+/// The colour of a spark as it cools, from 0 when it flies off to 1 when it goes out.
+fn cooling(u: f32) -> V3 {
+    let hot = v3(1.0, 0.86, 0.55);
+    let gold = v3(1.0, 0.56, 0.16);
+    let red = v3(0.85, 0.20, 0.035);
+    if u < 0.25 { hot.lerp(gold, u * 4.0) } else { gold.lerp(red, (u - 0.25) / 0.75) }
+}
+
+/// How far a thing with a start speed gets in still air, and how far it falls.
+fn flight(way: V3, drag: f32, fall: f32, age: f32) -> V3 {
+    let k = (1.0 - (-drag * age).exp()) / drag;
+    // The fall nears its own end speed.
+    let sink = fall / drag * (age - k);
+    way * k - V3::UP * sink
+}
+
+/// Everything that glows at a moment, as seen from `eye`; the shutter closes `open` seconds later.
+pub fn all(kit: &Kit, now: &Now, open: f32, eye: V3, ahead: V3, then: V3) -> Vec<Glow> {
+    let mut out = Vec::with_capacity(60_000);
+    let t = now.t;
+    let seen = |p: V3, far: f32| -> bool {
+        let d = p - eye;
+        d.dot(ahead) > -8.0 && d.length2() < far * far
+    };
+    stars(kit, t, eye, ahead, &mut out);
+    bulbs(kit, now, &seen, &mut out);
+    great(kit, now, open, eye, &mut out);
+    lanterns(kit, now, open, eye, &mut out);
+    let ride = out.len();
+    rails(kit, t, &mut out);
+    brush(kit, t, &mut out);
+    dust(kit, t, open, &mut out);
+    sparks(kit, t, open, &mut out);
+    // While the lens flies through them, those right before it are dimmed, and all of them a little.
+    let along = step(4.8, 4.2, t) * step(0.3, 0.9, t);
+    if along > 0.0 {
+        for g in out[ride..].iter_mut() {
+            let far = (g.a - eye).length().min((g.b - eye).length());
+            g.light = g.light * lerp(1.0, (0.55 - 0.20 * step(1.7, 2.2, t)) * step(4.0, 34.0, far) + 0.03, along);
+        }
+    }
+    gather(kit, t, open, &mut out);
+    strike(kit, t, open, &mut out);
+    rockets(t, open, kit.stage.tall, &mut out);
+    glitter(kit, now, eye, &mut out);
+    snow(now, open, eye, then, &mut out);
+    out
+}
+
+fn stars(kit: &Kit, t: f32, eye: V3, ahead: V3, out: &mut Vec<Glow>) {
+    for s in &kit.stars {
+        if s.way.dot(ahead) < 0.1 {
+            continue;
+        }
+        let k = 0.72 + 0.28 * (s.phase + t * s.pace).sin();
+        let p = eye + s.way * 6000.0;
+        out.push(Glow { a: p, b: p, light: s.glow * (k * 34.0), size: 1.3, kind: STAR });
+    }
+}
+
+fn bulbs(kit: &Kit, now: &Now, seen: &dyn Fn(V3, f32) -> bool, out: &mut Vec<Glow>) {
+    for b in &kit.bulbs {
+        let on = now.burns(b.on);
+        if on <= 0.0 || !seen(b.at, 700.0) {
+            continue;
+        }
+        let k = 0.70 + 0.30 * (b.phase + now.t * 3.1).sin();
+        out.push(Glow { a: b.at, b: b.at, light: b.glow * (on * k), size: b.size, kind: PLAIN });
+    }
+    // The air about each lamp.
+    for l in &kit.lamps {
+        let on = now.burns(l.on);
+        if on > 0.0 && seen(l.at, 700.0) {
+            out.push(Glow { a: l.at, b: l.at, light: l.glow * (0.00085 * on), size: 5.5, kind: HAZE });
+        }
+    }
+}
+
+/// Where one of the great tree's lights is. In the first seconds they leave it and gather where the pen will start.
+fn hung(kit: &Kit, i: usize, t: f32) -> V3 {
+    let b = &kit.crown[i];
+    let s = tree(t).max(if t < 3.0 { 1.0 } else { 0.0 }) * kit.stage.high;
+    let home = kit.stage.tree + b.at * s;
+    if t > 3.0 {
+        return home;
+    }
+    // They run after the line, to where it comes to land.
+    let goal = kit.road.head(story::SPARK as f32 + 0.04);
+    let start = 0.72 + 0.55 * unit_of(hash_u32(i as u32)) + 0.25 * (1.0 - b.at.y);
+    let u = sat((t - start) / 0.78);
+    if u <= 0.0 {
+        return home;
+    }
+    let e = u * u * (3.0 - 2.0 * u);
+    let p = home.lerp(goal, e);
+    // They swirl on the way.
+    let a = b.phase + e * 7.0;
+    let r = 26.0 * e * (1.0 - e) * 4.0 * (0.4 + 0.6 * dice(i as u32, 5));
+    p + v3(a.sin() * r, (a * 1.3).cos() * r * 0.7, a.cos() * r)
+}
+
+fn great(kit: &Kit, now: &Now, open: f32, eye: V3, out: &mut Vec<Glow>) {
+    let t = now.t;
+    if t > 2.2 && t < story::STRIKE as f32 {
+        return;
+    }
+    let after = t - story::STRIKE as f32;
+    // From near by its lights would drown it.
+    let top = kit.stage.tree + V3::UP * (kit.stage.high * now.tree.max(0.01) * 1.012);
+    let calm = lerp(0.30, 1.0, step(30.0, 130.0, (top - eye).length()));
+    for (i, b) in kit.crown.iter().enumerate() {
+        // Its lights wake from the foot up, and flare as they do.
+        let on = if t < 3.0 { if t > 2.08 { 0.0 } else { 1.0 } } else {
+            let d = now.lit * 1.06 - b.on;
+            if d <= 0.0 { 0.0 } else { sat(d * 60.0) * (1.0 + 2.4 * (-d / 0.030).exp()) }
+        };
+        if on <= 0.0 {
+            continue;
+        }
+        let beat = 0.62 + 0.38 * (b.phase + t * (1.6 + 2.0 * dice(i as u32, 1))).sin();
+        let surge = 1.0 + 0.55 * step(25.8, 26.1, t) * (1.0 - step(27.0, 30.0, t));
+        let (p, q) = (hung(kit, i, t), hung(kit, i, t + open));
+        out.push(Glow { a: p, b: q, light: b.glow * (0.25 * on * beat * surge * calm), size: b.size, kind: HUNG });
+    }
+    if now.star > 0.01 && now.tree > 0.5 {
+        out.push(Glow { a: top, b: top, light: v3(1.0, 0.86, 0.58) * (26.0 * now.star * calm), size: 1.3, kind: PLAIN });
+        out.push(Glow { a: top, b: top, light: v3(1.0, 0.66, 0.28) * (0.16 * now.star * calm), size: 17.0, kind: HAZE });
+    }
+    // Light streams up around it while it grows.
+    if after > 0.0 && after < 7.0 {
+        let front = |t: f32| -> f32 { step(0.0, 1.0, sat((t - story::STRIKE as f32) / 5.9)) };
+        for i in 0..2600u32 {
+            let born = dice(i, 11) * 6.2;
+            let life = lerp(0.8, 1.9, dice(i, 12));
+            let a = after - born;
+            if a < 0.0 || a > life {
+                continue;
+            }
+            let at = |t: f32| -> V3 {
+                let a = t - story::STRIKE as f32 - born;
+                let base = front(story::STRIKE as f32 + born) * 0.9;
+                let y = base + a * 0.16;
+                let turn = dice(i, 13) * TAU + a * 3.4 + y * 9.0;
+                let r = (0.335 * (1.0 - y).max(0.02).powf(0.86) + 0.05 * dice(i, 14)) * kit.stage.high;
+                kit.stage.tree + v3(turn.sin() * r, y * kit.stage.high, turn.cos() * r)
+            };
+            let u = a / life;
+            out.push(Glow { a: at(t - 0.030), b: at(t + open), light: cooling(u * 0.6) * (9.0 * (1.0 - u) * step(0.0, 0.08, a)), size: 0.16, kind: PLAIN });
+        }
+    }
+}
+
+/// Where a lantern is, and how brightly it burns.
+pub fn float(kit: &Kit, i: usize, t: f32) -> (V3, f32) {
+    let l = &kit.lanterns[i];
+    let a = t - l.on;
+    if a <= 0.0 {
+        return (l.at, 0.0);
+    }
+    let rise = l.up * (a + 1.2 * ((-a / 1.2).exp() - 1.0));
+    let sway = v3((a * 0.42 + l.phase).sin(), 0.0, (a * 0.35 + l.phase * 1.7).cos()) * (3.4 * (1.0 - (-a / 6.0).exp()));
+    let mut wind = v3(0.65, 0.0, 0.18) * a;
+    // At the end none hangs before the words.
+    let page = kit.stage.page.mid;
+    if t > 29.55 && l.at.z + 0.18 * (38.0 - l.on) > page.z - 34.0 && (l.at.x + 0.65 * (38.0 - l.on) - page.x).abs() < 135.0 {
+        wind.z -= 210.0;
+    }
+    (l.at + V3::UP * rise + sway + wind, sat(a / 0.7) * (0.86 + 0.14 * (t * 7.0 + l.phase * 5.0).sin() * (t * 3.1 + l.phase).cos()))
+}
+
+/// How much of a lantern there is when the lens is so near: none that would fill the picture.
+pub fn apart(p: V3, eye: V3) -> f32 {
+    step(9.0, 24.0, (p - eye).length())
+}
+
+fn lanterns(kit: &Kit, now: &Now, open: f32, eye: V3, out: &mut Vec<Glow>) {
+    for i in 0..kit.lanterns.len() {
+        let (p, on) = float(kit, i, now.t);
+        if on <= 0.0 {
+            continue;
+        }
+        let q = float(kit, i, now.t + open).0;
+        let up = V3::UP * (0.7 * kit.lanterns[i].size);
+        out.push(Glow { a: p + up, b: q + up, light: v3(1.0, 0.47, 0.13) * (0.20 * on * apart(p, eye)), size: 3.4, kind: HAZE });
+    }
+}
+
+/// The lamps on the bridge and along the road.
+fn rails(kit: &Kit, t: f32, out: &mut Vec<Glow>) {
+    let cut = kit.road.cut(t);
+    for (i, (p, on, s)) in kit.road.lamps.iter().enumerate() {
+        let a = t - on;
+        if a < 0.0 || *s < cut {
+            continue;
+        }
+        let k = sat(a / 0.06) * (1.0 + 2.2 * (-a / 0.25).exp()) * (0.85 + 0.15 * (t * 4.0 + i as f32 * 1.7).sin());
+        out.push(Glow { a: *p, b: *p, light: v3(1.0, 0.64, 0.27) * (17.0 * k), size: 0.20, kind: PLAIN });
+        out.push(Glow { a: *p, b: *p, light: v3(1.0, 0.52, 0.18) * (0.012 * k), size: 2.4, kind: HAZE });
+    }
+}
+
+/// The pen is a brush of light: its hairs run on behind it, spread, wave and go out.
+fn brush(kit: &Kit, t: f32, out: &mut Vec<Glow>) {
+    if !(-0.1..story::STRIKE as f32).contains(&t) {
+        return;
+    }
+    // Where it was at even steps of time, so that a hair keeps its shape from picture to picture.
+    const PER: f32 = 150.0;
+    const MOST: usize = 78;
+    let now = (t * PER).floor();
+    let way: Vec<Option<(V3, f32)>> = (0..=MOST).map(|k| spark(kit, (now - k as f32) / PER)).collect();
+    for j in 0..26u32 {
+        let v = ball(dice(j, 51), dice(j, 52));
+        let long = lerp(0.12, 0.50, dice(j, 53));
+        let wide = lerp(0.35, 1.0, dice(j, 54));
+        let at = |k: usize| -> Option<(V3, f32)> {
+            let (p, b) = way[k]?;
+            let s = (now - k as f32) / PER;
+            let a = t - s;
+            let n = j as f32;
+            let wave = v3((s * 31.0 + n).sin(), (s * 27.0 + 2.0 * n).sin(), (s * 23.0 + 3.0 * n).cos()) * (6.0 * a);
+            Some((p + v * (wide * (0.45 + 9.0 * a)) + wave, b))
+        };
+        for k in 0..MOST {
+            let u = (t - (now - k as f32) / PER) / long;
+            if u >= 1.0 {
+                break;
+            }
+            let (Some((p, b)), Some((q, _))) = (at(k), at(k + 1)) else { break };
+            out.push(Glow { a: p, b: q, light: cooling(u * 0.75) * (34.0 * (1.0 - u) * (1.0 - u) * b.min(1.5)), size: lerp(0.10, 0.05, u), kind: PLAIN });
+        }
+    }
+}
+
+/// What the pen rubs off, as chalk does: a fine powder of gold that hangs in the air and sinks, and a thin cloud of it.
+fn dust(kit: &Kit, t: f32, open: f32, out: &mut Vec<Glow>) {
+    let (from, to, writes) = (-EARLY, story::DONE as f32, story::beat_at(story::STROKES[0].start) as f32);
+    const EARLY: f32 = 1.0;
+    const RATE: f32 = 2600.0;
+    const LONG: f32 = 2.5;
+    let page = &kit.stage.page;
+    // The line that becomes the road throws up powder too.
+    let there = |t: f32| if t < writes { (kit.road.head(t), true, 2.4) } else { nib(&kit.ink, page, t) };
+    for i in (((t - LONG).max(from) + EARLY) * RATE) as u32..((t.min(to) + EARLY) * RATE).max(0.0) as u32 {
+        let born = i as f32 / RATE - EARLY;
+        let age = t - born;
+        let life = lerp(0.7, LONG, dice(i, 61));
+        if age > life {
+            continue;
+        }
+        let (p, down, half) = there(born);
+        if !down {
+            continue;
+        }
+        let from = p + ball(dice(i, 62), dice(i, 63)) * (half * 1.1);
+        let way = ball(dice(i, 64), dice(i, 65)) * lerp(1.0, 9.0, dice(i, 66).powf(2.0)) + v3(0.8, 0.6, 1.2);
+        let at = |a: f32| from + flight(way, 2.0, 5.5, a) + v3((a * 2.3 + i as f32).sin(), 0.0, (a * 1.9 + i as f32 * 0.7).cos()) * (0.5 * a);
+        let u = age / life;
+        let blink = 0.55 + 0.45 * (age * lerp(9.0, 22.0, dice(i, 67)) + i as f32).sin();
+        out.push(Glow { a: at(age), b: at(age + open), light: v3(1.0, 0.76, 0.42) * (13.0 * (1.0 - u) * (1.0 - u) * blink), size: lerp(0.045, 0.11, dice(i, 68)), kind: PLAIN });
+    }
+    const PUFFS: f32 = 48.0;
+    const HANGS: f32 = 1.2;
+    for i in (((t - HANGS).max(from) + EARLY) * PUFFS) as u32..((t.min(to) + EARLY) * PUFFS).max(0.0) as u32 {
+        let born = i as f32 / PUFFS - EARLY;
+        let u = ((t - born) / HANGS).max(0.0);
+        let (p, down, _) = there(born);
+        if u >= 1.0 || !down {
+            continue;
+        }
+        let p = p + ball(dice(i, 69), dice(i, 70)) * 1.4 + v3(0.6, -1.4, 0.8) * (t - born);
+        out.push(Glow { a: p, b: p, light: v3(1.0, 0.62, 0.28) * (0.075 * (1.0 - u) * (1.0 - u)), size: lerp(1.5, 7.0, u.sqrt()), kind: HAZE });
+    }
+}
+
+/// Before it falls the star draws in all that shines about it: grains of light run into it on spirals.
+fn gather(kit: &Kit, t: f32, open: f32, out: &mut Vec<Glow>) {
+    let (from, to) = (story::GATHER as f32, story::FALL as f32);
+    if t < from - 0.1 || t > to + 0.05 {
+        return;
+    }
+    let Some((mid, _)) = spark(kit, to - 0.01) else { return };
+    for i in 0..4200u32 {
+        let long = lerp(0.24, 0.50, dice(i, 71));
+        let end = lerp(from + 0.26, to + 0.03, dice(i, 72));
+        let begin = end - long;
+        if t < begin || t >= end {
+            continue;
+        }
+        let far = lerp(24.0, 135.0, dice(i, 73));
+        let (turn, high) = (dice(i, 74) * TAU, (dice(i, 75) - 0.5) * 0.5);
+        let at = |t: f32| -> V3 {
+            let u = sat((t - begin) / long);
+            let r = (far - 20.0).max(4.0) * (1.0 - u * u).powf(0.75) + 20.0;
+            let a = turn + 3.2 * u * u + 2.4 * u.powi(6);
+            // Where the star is on its way up counts less the farther out they are.
+            let c = spark(kit, t.min(to - 0.01)).map(|x| x.0).unwrap_or(mid);
+            c + v3(1.0, 0.16, 0.0) * (r * a.cos()) + v3(-0.12, 0.62, 0.80) * (r * a.sin()) + V3::UP * (high * r)
+        };
+        let u = (t - begin) / long;
+        let c = v3(1.0, 0.60, 0.22).lerp(v3(1.0, 0.92, 0.80), u);
+        out.push(Glow { a: at(t - 0.026), b: at(t + open), light: c * ((26.0 + 90.0 * u * u) * step(0.0, 0.2, u)), size: lerp(0.16, 0.09, u), kind: PLAIN });
+    }
+}
+
+/// Sparks that the pen throws off, and the bursts of its presses.
+fn sparks(kit: &Kit, t: f32, open: f32, out: &mut Vec<Glow>) {
+    if let Some((p, k)) = spark(kit, t) {
+        let q = spark(kit, t + open).map(|x| x.0).unwrap_or(p);
+        out.push(Glow { a: p, b: q, light: v3(1.0, 0.84, 0.54) * (34.0 * k), size: 0.50, kind: PLAIN });
+        out.push(Glow { a: p, b: q, light: v3(1.0, 0.56, 0.20) * (0.17 * k), size: 6.0, kind: HAZE });
+        out.push(Glow { a: p, b: q, light: v3(1.0, 0.46, 0.14) * (0.022 * k), size: 24.0, kind: HAZE });
+    }
+    const RATE: f32 = 1500.0;
+    const LONG: f32 = 2.1;
+    let (from, to) = (-1.0f32, story::STRIKE as f32);
+    let first = (((t - LONG).max(from) - from) * RATE) as u32;
+    let last = ((t.min(to) - from) * RATE).max(0.0) as u32;
+    for i in first..last {
+        let born = i as f32 / RATE + from;
+        let age = t - born;
+        let life = lerp(0.35, LONG, dice(i, 1).powf(2.0));
+        if age > life {
+            continue;
+        }
+        let Some((p, k)) = spark(kit, born) else { continue };
+        let quick = if born > story::SHOWN as f32 { 0.55 } else { 1.0 };
+        let way = ball(dice(i, 2), dice(i, 3)) * lerp(2.0, 15.0, dice(i, 4).powf(2.0)) * quick + v3(0.0, 1.5, 2.0);
+        let at = |a: f32| p + flight(way, 1.5, 7.5, a) + v3(0.6 * (a * 4.0 + i as f32).sin(), 0.0, 0.0) * a;
+        let u = age / life;
+        let blink = 0.65 + 0.35 * (age * 47.0 + i as f32 * 1.7).sin();
+        out.push(Glow { a: at((age - 0.022).max(0.0)), b: at(age + open), light: cooling(u) * (34.0 * (1.0 - u) * blink * k.min(1.6)), size: lerp(0.036, 0.085, dice(i, 5)), kind: PLAIN });
+    }
+    for (n, (at, force)) in story::PRESSES.iter().enumerate() {
+        let age = t - *at as f32;
+        if age < 0.0 || age > 3.4 {
+            continue;
+        }
+        let p = nib(&kit.ink, &kit.stage.page, *at as f32).0;
+        let count = (520.0 * force) as u32;
+        for j in 0..count {
+            let i = j + n as u32 * 4096;
+            let life = lerp(0.7, 3.3, dice(i, 21).powf(1.5));
+            if age > life {
+                continue;
+            }
+            let way = ball(dice(i, 22), dice(i, 23)) * lerp(6.0, 46.0, dice(i, 24).powf(1.6)) + v3(0.0, 6.0, 5.0);
+            let go = |a: f32| p + flight(way, 1.9, 13.0, a);
+            let u = age / life;
+            let blink = if u > 0.45 { 0.45 + 0.85 * dice(i ^ (t * 24.0) as u32, 25) } else { 1.0 };
+            out.push(Glow { a: go((age - 0.034).max(0.0)), b: go(age + open), light: cooling(u) * (46.0 * (1.0 - u) * blink), size: lerp(0.045, 0.115, dice(i, 26)), kind: PLAIN });
+        }
+        // The flash itself.
+        let k = force * (-age / 0.09).exp();
+        if k > 0.02 {
+            out.push(Glow { a: p, b: p, light: v3(1.0, 0.66, 0.30) * (0.9 * k), size: 13.0, kind: HAZE });
+        }
+    }
+}
+
+/// What flies up when the spark strikes the ice, and when the last chord sounds.
+fn strike(kit: &Kit, t: f32, open: f32, out: &mut Vec<Glow>) {
+    let age = t - story::STRIKE as f32;
+    if !(0.0..4.0).contains(&age) {
+        return;
+    }
+    let p = kit.stage.tree + V3::UP * 0.6;
+    for i in 0..5200u32 {
+        let life = lerp(0.8, 3.8, dice(i, 31).powf(1.4));
+        if age > life {
+            continue;
+        }
+        let low = dice(i, 35) < 0.45;
+        let mut way = ball(dice(i, 32), dice(i, 33));
+        way.y = way.y.abs() * if low { 0.10 } else { 1.5 };
+        let way = way.unit() * if low { lerp(40.0, 150.0, dice(i, 34)) } else { lerp(15.0, 110.0, dice(i, 34)) };
+        let go = |a: f32| {
+            let mut q = p + flight(way, 1.7, 15.0, a);
+            // They skip on the ice.
+            if q.y < 0.1 {
+                q.y = 0.1 + (0.1 - q.y).min(4.0) * 0.18;
+            }
+            q
+        };
+        let u = age / life;
+        out.push(Glow { a: go((age - 0.030).max(0.0)), b: go(age + open), light: cooling(u * 0.9) * (74.0 * (1.0 - u)), size: lerp(0.10, 0.24, dice(i, 36)), kind: PLAIN });
+    }
+    let k = (-age / 0.16).exp();
+    if k > 0.01 {
+        out.push(Glow { a: p, b: p, light: v3(1.0, 0.72, 0.36) * (1.8 * k), size: 34.0, kind: HAZE });
+        out.push(Glow { a: p, b: p, light: v3(1.0, 0.92, 0.76) * (60.0 * k), size: 3.0, kind: PLAIN });
+    }
+}
+
+/// Where a rocket bursts. In the tall picture the sky over the words is higher and narrower.
+pub fn burst(tall: bool, r: &story::Rocket) -> V3 {
+    if tall { v3(r.at[0] * 0.74, 345.0 + (r.at[1] - 190.0) * 0.75, r.at[2]) } else { v3(r.at[0], r.at[1], r.at[2]) }
+}
+
+fn rockets(t: f32, open: f32, tall: bool, out: &mut Vec<Glow>) {
+    for (n, r) in story::ROCKETS.iter().enumerate() {
+        let age = t - r.t as f32;
+        let mid = burst(tall, r);
+        let id = n as u32 * 8192 + 100_000;
+        // On its way up.
+        if age < 0.0 && age > -1.0 {
+            let at = |a: f32| {
+                let u = sat(1.0 + a);
+                mid - V3::UP * (120.0 * (1.0 - u) * (1.0 - u)) + v3((u * 23.0 + n as f32).sin() * 0.6, 0.0, 0.0)
+            };
+            out.push(Glow { a: at(age - 0.07), b: at(age + open), light: v3(1.0, 0.70, 0.34) * (24.0 * -age).min(22.0), size: 0.42, kind: PLAIN });
+            continue;
+        }
+        if !(0.0..3.6).contains(&age) {
+            continue;
+        }
+        let kind = n % 3;
+        let base = hue(r.hue);
+        let other = if r.hue == 0 { v3(1.0, 0.90, 0.70) } else { v3(1.0, 0.72, 0.34) };
+        let count = (640.0 * r.size) as u32;
+        let long = if kind == 0 { 3.4 } else { 2.3 };
+        for j in 0..count {
+            let i = id + j;
+            let life = long * lerp(0.62, 1.0, dice(i, 41));
+            if age > life {
+                continue;
+            }
+            // An even ball, a double one, or a drooping willow.
+            let inner = kind == 1 && j % 3 == 0;
+            let speed = r.size * if inner { 62.0 } else { lerp(118.0, 132.0, dice(i, 44)) };
+            let way = ball((j as f32 + 0.5) / count as f32, j as f32 * 0.618_034 + dice(i, 43) * 0.04) * speed;
+            let (drag, fall) = if kind == 0 { (1.95, 13.0) } else { (2.15, 7.0) };
+            let go = |a: f32| mid + flight(way, drag, fall, a.max(0.0));
+            let u = age / life;
+            let tail = if kind == 0 { 0.17 } else { 0.075 };
+            let mut c = if inner { other } else { base };
+            c = v3(1.0, 0.95, 0.85).lerp(c, step(0.0, 0.16, age));
+            let blink = if u > 0.5 { 0.25 + 1.25 * dice(i ^ (t * 20.0) as u32, 45) } else { 1.0 };
+            out.push(Glow { a: go(age - tail), b: go(age + open), light: c * (15.0 * (1.0 - u) * (1.0 - u * 0.4) * blink), size: 0.50, kind: PLAIN });
+        }
+        let k = (-age / 0.13).exp();
+        if k > 0.01 {
+            out.push(Glow { a: mid, b: mid, light: base.lerp(V3::ONE, 0.35) * (0.62 * k * r.size), size: 52.0 * r.size, kind: HAZE });
+        }
+        // The smoke glows for a while.
+        let s = (-age / 0.9).exp() * sat(age / 0.2);
+        out.push(Glow { a: mid, b: mid, light: base * (0.035 * s * r.size), size: 64.0 * r.size, kind: HAZE });
+    }
+}
+
+/// Points on the gold that catch the light for a moment.
+fn glitter(kit: &Kit, now: &Now, eye: V3, out: &mut Vec<Glow>) {
+    let page = &kit.stage.page;
+    let n = kit.ink.marks.len();
+    for i in 0..900u32 {
+        let m = &kit.ink.marks[hash_u32(i * 7 + 3) as usize % n];
+        if m.t > now.t - 0.05 {
+            continue;
+        }
+        let k = (now.t * lerp(2.0, 4.6, dice(i, 51)) + dice(i, 52) * TAU).sin();
+        if k < 0.93 {
+            continue;
+        }
+        let k = (k - 0.93) / 0.07;
+        let (c, s) = ((dice(i, 53) * 2.0 - 1.0) * 0.8, 0.0);
+        let r = crate::gold::half(m.r);
+        let p = page.at(m.x - m.ty * r * c, m.y + m.tx * r * c + s, lift(m.s) + r * page.per * 0.62 + 0.35);
+        let d = (p - eye).length();
+        out.push(Glow { a: p, b: p, light: v3(1.0, 0.90, 0.66) * (30.0 * k), size: 0.0011 * d + 0.03, kind: PLAIN });
+    }
+}
+
+/// Snow falls all about the eye, and the same flakes come round again.
+fn snow(now: &Now, open: f32, eye: V3, then: V3, out: &mut Vec<Glow>) {
+    let t = now.t;
+    // At the end the nearest flakes fall about her, not about the valley.
+    let with = t >= story::ENTERS as f32 - 0.1;
+    for (side, count, low, high, seed) in [(17.0f32, 5200u32, 0.0095f32, 0.022f32, 1u32), (60.0, 6500, 0.026, 0.050, 2), (190.0, 7000, 0.075, 0.13, 3)] {
+        for i in 0..count {
+            let id = i + seed * 65_536;
+            let base = v3(dice(id, 61), dice(id, 62), dice(id, 63)) * side;
+            let pace = lerp(0.9, 2.1, dice(id, 64));
+            let at = |t: f32| -> V3 {
+                let swing = v3((t * 1.3 + dice(id, 65) * TAU).sin(), 0.0, (t * 1.1 + dice(id, 66) * TAU).cos()) * 0.35;
+                base + v3(0.9, -pace, 0.35) * t + swing
+            };
+            let p = at(t);
+            let wrap = |a: f32, e: f32| {
+                let x = (a - e) / side;
+                (x - x.floor() - 0.5) * side + e
+            };
+            let hers = with && seed == 1;
+            let a = if hers { v3(wrap(p.x, 0.0), wrap(p.y, 0.0), wrap(p.z, 0.0)) + eye } else { v3(wrap(p.x, eye.x), wrap(p.y, eye.y), wrap(p.z, eye.z)) };
+            if a.y < 0.0 {
+                continue;
+            }
+            let d = a - eye;
+            let far = d.length();
+            // They fade in at the border of their box, so none springs up.
+            let edge = sat((side * 0.5 - far) / (side * 0.12)) * step(0.12, 0.45, far);
+            if edge <= 0.0 {
+                continue;
+            }
+            let mut c = v3(0.30, 0.37, 0.56);
+            for b in &now.beams {
+                let q = (b.at - a).length2();
+                c += b.glow * (0.30 / (q + b.soft));
+            }
+            let size = lerp(low, high, dice(id, 67).powf(2.0));
+            let b = a + at(t + open) - p + if hers { then - eye } else { V3::ZERO };
+            out.push(Glow { a, b, light: c * edge, size, kind: FLAKE });
+        }
+    }
+}
+
+/// What flies about her at the end: the light that leaves her finger and draws the line, gold dust all round, and the
+/// burst on the last chord. `tip` is her fingertip in the world, `seat` the eye's own axes.
+pub fn finale(kit: &Kit, t: f32, open: f32, tip: V3, eye: V3, seat: [V3; 3], then: (V3, [V3; 3]), tall: bool, out: &mut Vec<Glow>) {
+    let page = &kit.stage.page;
+    let [right, up, ahead] = seat;
+    // Dust that drifts before and behind her.
+    let shown = step(story::ENTERS as f32 - 0.1, story::ENTERS as f32 + 0.6, t);
+    for i in 0..420u32 {
+        let id = i + 700_000;
+        let deep = 1.7 + 9.0 * dice(id, 71) * dice(id, 72);
+        let (wide, high) = if tall { (0.62 * deep, 1.0 * deep) } else { (1.0 * deep, 0.60 * deep) };
+        let at = |t: f32, eye: V3, seat: &[V3; 3]| -> V3 {
+            let [right, up, ahead] = *seat;
+            let x = dice(id, 73) + t * lerp(-0.030, 0.012, dice(id, 74)) + 0.02 * (t * 1.1 + dice(id, 75) * TAU).sin();
+            let y = dice(id, 76) + t * lerp(0.020, 0.075, dice(id, 77));
+            eye + ahead * deep + right * (((x - x.floor()) * 2.0 - 1.0) * wide) + up * (((y - y.floor()) * 2.0 - 1.0) * high)
+        };
+        let k = (t * lerp(1.6, 4.2, dice(id, 78)) + dice(id, 79) * TAU).sin();
+        let k = 0.18 + 0.82 * k.max(0.0) * k.max(0.0);
+        out.push(Glow { a: at(t, eye, &seat), b: at(t + open, then.0, &then.1), light: v3(1.0, 0.72, 0.34) * (4.2 * k * shown), size: lerp(0.0032, 0.0100, dice(id, 80).powf(2.0)), kind: FLAKE });
+    }
+    // The great tree glows behind her.
+    let mid = kit.stage.tree + V3::UP * (kit.stage.high * 0.62);
+    out.push(Glow { a: mid, b: mid, light: v3(1.0, 0.55, 0.20) * (0.26 * shown), size: 48.0, kind: HAZE });
+    // The light that she sends out.
+    let start = story::DRAW as f32;
+    let lands = crate::gold::LANDS;
+    let end = story::DRAWN as f32;
+    let goal = &kit.swash[0];
+    let goal = page.at(goal.x, goal.y, 0.6);
+    let path = |t: f32| -> V3 {
+        if t < lands {
+            let u = sat((t - start) / (lands - start));
+            let e = u * u * (3.0 - 2.0 * u);
+            let near = tip.lerp(goal, e * e * e);
+            // It loops once on its way.
+            let a = e * TAU * 1.15;
+            let r = ((tip - eye).length() * 0.10 + (near - eye).length() * 0.055 * (e * (1.0 - e) * 4.0)) * if tall { 0.42 } else { 1.0 };
+            near + right * (-(a.sin()) * r * (1.0 - e)) + up * ((1.0 - a.cos()) * r * 0.9 * (1.0 - e))
+        } else {
+            let n = kit.swash.len();
+            let (mut lo, mut hi) = (0, n - 1);
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if kit.swash[mid].t <= t { lo = mid } else { hi = mid }
+            }
+            let m = &kit.swash[if t >= end { n - 1 } else { lo }];
+            page.at(m.x, m.y, lift(m.s) + 1.0)
+        }
+    };
+    if t >= start && t < end + 1.6 {
+        let far = |p: V3| (p - eye).length();
+        if t < end {
+            let (p, q) = (path(t), path(t + open));
+            let s = far(p) * 0.0042;
+            out.push(Glow { a: p, b: q, light: v3(1.0, 0.86, 0.58) * 34.0, size: s, kind: PLAIN });
+            out.push(Glow { a: p, b: q, light: v3(1.0, 0.58, 0.22) * 0.30, size: s * 11.0, kind: HAZE });
+        }
+        const RATE: f32 = 900.0;
+        let first = ((t - 1.5).max(start) * RATE) as u32;
+        let last = (t.min(end) * RATE) as u32;
+        for i in first..last {
+            let born = i as f32 / RATE;
+            let age = t - born;
+            let life = lerp(0.4, 1.5, dice(i, 81));
+            if age > life {
+                continue;
+            }
+            let p = path(born);
+            let d = far(p);
+            let way = ball(dice(i, 82), dice(i, 83)) * (d * 0.022 * dice(i, 84)) - V3::UP * (d * 0.010);
+            let go = |a: f32| p + way * ((1.0 - (-1.6 * a).exp()) / 1.6) - V3::UP * (d * 0.012 * a * a);
+            let u = age / life;
+            out.push(Glow { a: go(age), b: go(age + open), light: cooling(u * 0.8) * (17.0 * (1.0 - u) * (0.6 + 0.4 * (age * 31.0 + i as f32).sin())), size: d * lerp(0.0006, 0.0017, dice(i, 85)), kind: PLAIN });
+        }
+    }
+    // The burst from her fingertip.
+    let age = t - story::BURST as f32;
+    if age > 0.0 && age < 4.5 {
+        let d = (tip - eye).length();
+        for i in 0..1500u32 {
+            let id = i + 800_000;
+            let life = lerp(0.7, 4.2, dice(id, 91).powf(1.6));
+            if age > life {
+                continue;
+            }
+            let way = (ball(dice(id, 92), dice(id, 93)) - ahead * 0.35) * (d * lerp(0.10, 1.45, dice(id, 94).powf(1.8)));
+            let go = |a: f32| tip + flight(way, 2.3, d * 0.16, a);
+            let u = age / life;
+            let blink = 0.55 + 0.45 * (age * lerp(9.0, 26.0, dice(id, 96)) + i as f32).sin();
+            out.push(Glow { a: go((age - 0.045).max(0.0)), b: go(age + open), light: cooling(u * 0.7) * (38.0 * (1.0 - u) * blink), size: d * lerp(0.0006, 0.0017, dice(id, 95).powf(2.0)), kind: PLAIN });
+        }
+    }
+}
+
+/// A gentle wind that all loose things feel.
+pub fn wind(p: V3, t: f32) -> V3 {
+    v3(noise3(v3(p.x * 0.03, p.y * 0.03, t * 0.3)), 0.0, noise3(v3(p.z * 0.03 + 9.0, p.y * 0.03, t * 0.3)))
+}
+
+/// Which things of the still world are ground.
+pub fn is_land(tree: u32) -> bool {
+    tree == LAND
+}

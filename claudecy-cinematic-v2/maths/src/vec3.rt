@@ -1,0 +1,203 @@
+//! Three floats, for points, directions and colours.
+
+use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
+
+#[derive(Clone, Copy, Debug)]
+pub struct V3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[inline(always)]
+pub const fn v3(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x, y, z }
+}
+
+impl V3 {
+    pub const ZERO: V3 = v3(0.0, 0.0, 0.0);
+    pub const ONE: V3 = v3(1.0, 1.0, 1.0);
+    pub const UP: V3 = v3(0.0, 1.0, 0.0);
+
+    #[inline(always)]
+    pub fn all(a: f32) -> V3 {
+        v3(a, a, a)
+    }
+
+    #[inline(always)]
+    pub fn dot(self, o: V3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline(always)]
+    pub fn cross(self, o: V3) -> V3 {
+        v3(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    #[inline(always)]
+    pub fn length2(self) -> f32 {
+        self.dot(self)
+    }
+
+    #[inline(always)]
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// The direction, or up if there is none.
+    #[inline(always)]
+    pub fn unit(self) -> V3 {
+        let l = self.length2();
+        if l > 1e-30 {
+            self * (1.0 / l.sqrt())
+        } else {
+            V3::UP
+        }
+    }
+
+    #[inline(always)]
+    pub fn lerp(self, o: V3, t: f32) -> V3 {
+        self + (o - self) * t
+    }
+
+    #[inline(always)]
+    pub fn most(self) -> f32 {
+        let a = if self.x > self.y { self.x } else { self.y };
+        if a > self.z { a } else { self.z }
+    }
+
+    #[inline(always)]
+    pub fn least(self) -> f32 {
+        let a = if self.x < self.y { self.x } else { self.y };
+        if a < self.z { a } else { self.z }
+    }
+
+    #[inline(always)]
+    pub fn min(self, o: V3) -> V3 {
+        v3(
+            if self.x < o.x { self.x } else { o.x },
+            if self.y < o.y { self.y } else { o.y },
+            if self.z < o.z { self.z } else { o.z },
+        )
+    }
+
+    #[inline(always)]
+    pub fn max(self, o: V3) -> V3 {
+        v3(
+            if self.x > o.x { self.x } else { o.x },
+            if self.y > o.y { self.y } else { o.y },
+            if self.z > o.z { self.z } else { o.z },
+        )
+    }
+
+    #[inline(always)]
+    pub fn part(self, axis: usize) -> f32 {
+        match axis {
+            0 => self.x,
+            1 => self.y,
+            _ => self.z,
+        }
+    }
+
+    /// How bright a colour looks, by the weights of Rec. 709.
+    #[inline(always)]
+    pub fn luma(self) -> f32 {
+        0.2126 * self.x + 0.7152 * self.y + 0.0722 * self.z
+    }
+
+    #[inline(always)]
+    pub fn exp(self) -> V3 {
+        v3(self.x.exp(), self.y.exp(), self.z.exp())
+    }
+
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        // A float that is infinite or not a number is not equal to itself times zero.
+        self.x * 0.0 == 0.0 && self.y * 0.0 == 0.0 && self.z * 0.0 == 0.0
+    }
+
+    /// Mirrors a direction that points away from the surface, as `wo` does.
+    #[inline(always)]
+    pub fn mirror(self, n: V3) -> V3 {
+        n * (2.0 * self.dot(n)) - self
+    }
+
+    /// Turns about an axis of length one by an angle.
+    pub fn spin(self, axis: V3, angle: f32) -> V3 {
+        let (s, c) = (angle.sin(), angle.cos());
+        self * c + axis.cross(self) * s + axis * (axis.dot(self) * (1.0 - c))
+    }
+}
+
+impl Add for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn add(self, o: V3) -> V3 {
+        v3(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+
+impl Sub for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn sub(self, o: V3) -> V3 {
+        v3(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+
+impl Mul<f32> for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn mul(self, a: f32) -> V3 {
+        v3(self.x * a, self.y * a, self.z * a)
+    }
+}
+
+impl Mul<V3> for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn mul(self, o: V3) -> V3 {
+        v3(self.x * o.x, self.y * o.y, self.z * o.z)
+    }
+}
+
+impl Div<f32> for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn div(self, a: f32) -> V3 {
+        self * (1.0 / a)
+    }
+}
+
+impl Neg for V3 {
+    type Output = V3;
+    #[inline(always)]
+    fn neg(self) -> V3 {
+        v3(-self.x, -self.y, -self.z)
+    }
+}
+
+impl AddAssign for V3 {
+    #[inline(always)]
+    fn add_assign(&mut self, o: V3) {
+        *self = *self + o;
+    }
+}
+
+impl MulAssign<f32> for V3 {
+    #[inline(always)]
+    fn mul_assign(&mut self, a: f32) {
+        *self = *self * a;
+    }
+}
+
+impl MulAssign<V3> for V3 {
+    #[inline(always)]
+    fn mul_assign(&mut self, o: V3) {
+        *self = *self * o;
+    }
+}

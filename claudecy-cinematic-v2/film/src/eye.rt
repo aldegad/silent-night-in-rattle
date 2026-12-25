@@ -1,0 +1,407 @@
+//! The lens: where it is, where it looks, and how it flies. The wide and the tall picture have flights of their own.
+
+use maths::{lerp, sat, step, v3, V3};
+use world::now::spark;
+use world::Kit;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Eye {
+    pub at: V3,
+    pub right: V3,
+    pub up: V3,
+    pub ahead: V3,
+    /// The focal length, in halves of the picture's shorter side.
+    pub long: f32,
+    /// The lens's opening as a radius in metres, and how far away it is sharp.
+    pub open: f32,
+    pub focus: f32,
+}
+
+impl Eye {
+    pub fn new(at: V3, to: V3, roll: f32, long: f32, open: f32, focus: f32) -> Eye {
+        let ahead = (to - at).unit();
+        let right = ahead.cross(V3::UP).unit();
+        let up = right.cross(ahead);
+        let (s, c) = (roll.sin(), roll.cos());
+        Eye { at, right: right * c + up * s, up: up * c - right * s, ahead, long, open, focus }
+    }
+
+    /// Pixels to a unit at distance one.
+    #[inline(always)]
+    pub fn pixels(&self, w: usize, h: usize) -> f32 {
+        self.long * w.min(h) as f32 * 0.5
+    }
+
+    /// The way through a place in the picture, not of length one: its part along `ahead` is one.
+    #[inline(always)]
+    pub fn way(&self, x: f32, y: f32, w: usize, h: usize) -> V3 {
+        let k = 1.0 / self.pixels(w, h);
+        self.ahead + self.right * ((x - w as f32 * 0.5) * k) + self.up * ((h as f32 * 0.5 - y) * k)
+    }
+
+    /// Where a place in the world falls in the picture, and how far ahead it is.
+    #[inline(always)]
+    pub fn place(&self, p: V3, w: usize, h: usize) -> (f32, f32, f32) {
+        let d = p - self.at;
+        let z = d.dot(self.ahead);
+        let k = self.pixels(w, h) / z.max(1e-3);
+        (w as f32 * 0.5 + d.dot(self.right) * k, h as f32 * 0.5 - d.dot(self.up) * k, z)
+    }
+}
+
+/// A place on a flight: the time, where the lens is, where it looks, how it leans, and how long it is.
+#[derive(Clone, Copy)]
+struct Key {
+    t: f32,
+    at: V3,
+    to: V3,
+    roll: f32,
+    long: f32,
+}
+
+const fn key(t: f32, at: V3, to: V3, roll: f32, long: f32) -> Key {
+    Key { t, at, to, roll, long }
+}
+
+/// Through the keys on a curve without corners (Catmull and Rom's, for times that aren't even).
+fn fly(keys: &[Key], t: f32) -> Key {
+    let n = keys.len();
+    let mut i = 0;
+    while i + 2 < n && t >= keys[i + 1].t {
+        i += 1;
+    }
+    let (a, b) = (&keys[i], &keys[i + 1]);
+    let h = b.t - a.t;
+    let u = sat((t - a.t) / h);
+    let (u2, u3) = (u * u, u * u * u);
+    let (h0, h1, g0, g1) = (2.0 * u3 - 3.0 * u2 + 1.0, 3.0 * u2 - 2.0 * u3, (u3 - 2.0 * u2 + u) * h, (u3 - u2) * h);
+    let pick = |f: &dyn Fn(&Key) -> f32| -> f32 {
+        let slope = |j: usize| -> f32 {
+            let (p, q) = (if j == 0 { 0 } else { j - 1 }, (j + 1).min(n - 1));
+            (f(&keys[q]) - f(&keys[p])) / (keys[q].t - keys[p].t).max(1e-4)
+        };
+        f(a) * h0 + f(b) * h1 + slope(i) * g0 + slope(i + 1) * g1
+    };
+    let at = v3(pick(&|k| k.at.x), pick(&|k| k.at.y), pick(&|k| k.at.z));
+    let to = v3(pick(&|k| k.to.x), pick(&|k| k.to.y), pick(&|k| k.to.z));
+    Key { t, at, to, roll: pick(&|k| k.roll), long: pick(&|k| k.long) }
+}
+
+/// Where the pen is, with its haste taken out: the mean over a while about `t`.
+fn follow(kit: &Kit, t: f32, reach: f32) -> V3 {
+    let (mut s, mut n) = (V3::ZERO, 0.0);
+    for k in 0..25 {
+        let u = (k as f32 - 12.0) / 12.0;
+        let at = (t + u * reach).max(3.86).min(story::DONE as f32 - 0.01);
+        if let Some((p, _)) = spark(kit, at) {
+            let g = (1.0 - u * u) * (1.0 - u * u) + 0.02;
+            s += p * g;
+            n += g;
+        }
+    }
+    s * (1.0 / n)
+}
+
+fn blend(a: &Key, b: &Key, u: f32) -> Key {
+    Key { t: a.t, at: a.at.lerp(b.at, u), to: a.to.lerp(b.to, u), roll: lerp(a.roll, b.roll, u), long: lerp(a.long, b.long, u) }
+}
+
+/// From one place about the pen to another: how far to the side, up and back, in metres.
+fn beside(kit: &Kit, t: f32, legs: &[(f32, V3, V3, f32, f32)]) -> Key {
+    let mut p = follow(kit, t, 0.34);
+    let mut q = follow(kit, t + 0.08, 0.21);
+    // It goes along with the pen, but keeps to the line: up and down only a third as far.
+    let page = &kit.stage.page;
+    let line = lerp(page.at(555.0, 285.0, 0.0).y, page.at(555.0, 560.0, 0.0).y, step(6.76, 7.18, t));
+    p.y = lerp(line, p.y, 0.30);
+    q.y = lerp(line, q.y, 0.30);
+    // The tall picture is too narrow for a word at that distance: it stands farther off and moves along less.
+    let mut far = v3(1.62, 1.62, 1.62);
+    if kit.stage.tall {
+        let k = step(4.35, 6.0, t);
+        p.x = lerp(p.x, lerp(page.mid.x, p.x, 0.50), k);
+        q.x = lerp(q.x, lerp(page.mid.x, q.x, 0.50), k);
+        far = v3(1.62, 1.62, 1.62).lerp(v3(1.75, 1.9, 2.52), k);
+    }
+    let keys: Vec<Key> = legs.iter().map(|(t, at, to, roll, long)| key(*t, *at, *to, *roll, *long)).collect();
+    let k = fly(&keys, t);
+    Key { t, at: p + k.at * far, to: q + k.to, roll: k.roll, long: k.long }
+}
+
+/// Behind the light on the way that it has just drawn: where it was a moment ago, and how far from there, in metres.
+fn ride(kit: &Kit, t: f32, legs: &[(f32, V3, V3, f32, f32)]) -> Key {
+    let was = |t: f32, reach: f32| -> V3 {
+        let mut s = V3::ZERO;
+        for k in 0..9 {
+            s += spark(kit, t + (k as f32 - 4.0) / 4.0 * reach).map(|x| x.0).unwrap_or(V3::ZERO);
+        }
+        s * (1.0 / 9.0)
+    };
+    let keys: Vec<Key> = legs.iter().map(|(t, at, to, roll, long)| key(*t, *at, *to, *roll, *long)).collect();
+    let k = fly(&keys, t);
+    Key { t, at: was(t - 0.62, 0.12) + k.at, to: was(t + 0.03, 0.08) + k.to, roll: k.roll, long: k.long }
+}
+
+const RIDE: [(f32, V3, V3, f32, f32); 11] = [
+    (0.55, v3(30.0, 8.0, 80.0), v3(4.0, 10.0, 0.0), 0.08, 1.90),
+    (0.95, v3(32.0, -2.0, 50.0), v3(0.0, 6.0, 0.0), 0.14, 1.78),
+    (1.35, v3(25.0, -4.0, 22.0), v3(-1.0, 3.0, -2.0), 0.12, 1.66),
+    (1.70, v3(9.0, 9.0, 8.0), v3(-4.0, 2.0, -2.0), -0.04, 1.62),
+    (2.15, v3(4.0, 8.5, 5.0), v3(-6.0, 3.0, 4.0), -0.16, 1.60),
+    (2.60, v3(7.0, 9.0, 3.0), v3(-5.0, 4.0, 6.0), -0.16, 1.58),
+    (3.05, v3(8.0, 9.0, -2.0), v3(-2.0, 5.0, 8.0), -0.06, 1.58),
+    (3.40, v3(7.0, 8.5, -4.0), v3(0.0, 7.0, 4.0), 0.02, 1.62),
+    (3.80, v3(4.0, 7.5, -6.0), v3(0.0, 4.0, 0.0), 0.06, 1.70),
+    (4.30, v3(-8.0, 6.0, 6.0), v3(0.0, 2.0, 0.0), 0.04, 1.85),
+    (4.90, v3(-20.0, 8.0, 30.0), v3(0.0, 0.0, 0.0), -0.02, 2.00),
+];
+
+const WRITE: [(f32, V3, V3, f32, f32); 11] = [
+    (3.9, v3(-26.0, 10.0, 40.0), v3(5.0, -1.0, 0.0), -0.10, 2.05),
+    (4.4, v3(-20.0, 13.0, 40.0), v3(7.0, -5.0, 0.0), -0.05, 2.05),
+    (5.067, v3(4.0, 20.0, 46.0), v3(5.0, -7.0, 0.0), 0.05, 2.00),
+    (5.867, v3(27.0, 15.0, 43.0), v3(-1.0, -5.0, 0.0), 0.08, 2.05),
+    (6.733, v3(33.0, 9.0, 47.0), v3(-6.0, -3.0, 0.0), 0.02, 2.00),
+    (7.2, v3(-18.0, -6.0, 40.0), v3(4.0, 2.0, 0.0), -0.12, 2.00),
+    (7.933, v3(-29.0, 2.0, 38.0), v3(6.0, 1.0, 0.0), -0.06, 2.05),
+    (8.667, v3(-8.0, 16.0, 45.0), v3(5.0, -4.0, 0.0), 0.02, 2.00),
+    (9.6, v3(18.0, 22.0, 48.0), v3(0.0, -6.0, 0.0), 0.07, 2.00),
+    (10.467, v3(31.0, 13.0, 50.0), v3(-8.0, -2.0, 0.0), 0.05, 1.98),
+    (11.467, v3(20.0, 10.0, 78.0), v3(-14.0, 2.0, 0.0), 0.0, 1.98),
+];
+
+/// The flight for the wide picture.
+fn wide(kit: &Kit, t: f32) -> Key {
+    let tree = kit.stage.tree;
+    let open = [
+        // From on high down behind the light, low beside the bridge that it draws, over it, and along the road.
+        key(0.0, v3(18.0, 47.0, 212.0), v3(7.0, 77.0, -30.0), 0.0, 2.22),
+        key(0.45, v3(30.0, 30.0, 146.0), v3(0.0, 40.0, -44.0), 0.06, 2.00),
+        key(0.95, v3(22.0, 9.5, 66.0), v3(-22.0, 18.0, -46.0), 0.14, 1.78),
+        key(1.35, v3(2.0, 9.0, 0.0), v3(-50.0, 14.0, -76.0), 0.10, 1.66),
+    ];
+    if t < 0.6 {
+        return fly(&open, t);
+    }
+    let near = ride(kit, t, &RIDE);
+    if t < 1.2 {
+        return blend(&fly(&open, t), &near, step(0.6, 1.2, t));
+    }
+    if t < 3.9 {
+        return near;
+    }
+    let w = beside(kit, t, &WRITE);
+    if t < 4.9 {
+        return blend(&near, &w, step(3.9, 4.9, t));
+    }
+    let back = [
+        // The dot is set, and the lens sinks and sweeps along beneath the words while the light flies about them.
+        key(10.7, v3(-20.0, 66.0, 140.0), v3(-34.0, 78.0, 0.0), 0.02, 1.95),
+        key(11.2, v3(-82.0, 38.0, 118.0), v3(-44.0, 85.0, 0.0), 0.07, 1.80),
+        key(11.7, v3(-104.0, 17.0, 82.0), v3(-49.0, 91.0, -6.0), 0.08, 1.50),
+        key(12.25, v3(-48.0, 12.0, 90.0), v3(-38.0, 91.0, -6.0), 0.0, 1.46),
+        key(12.65, v3(4.0, 28.0, 126.0), v3(-22.0, 82.0, -8.0), -0.05, 1.66),
+        key(13.0, v3(14.0, 44.0, 162.0), v3(-4.0, 70.0, -14.0), -0.02, 2.02),
+        key(14.2, v3(-2.0, 50.0, 182.0), v3(8.0, 64.0, -20.0), 0.0, 2.12),
+        key(15.0, v3(0.0, 44.0, 186.0), v3(12.0, 70.0, -20.0), 0.0, 2.12),
+        // It looks up at the star that swallows the light, and falls with it.
+        key(15.40, v3(8.0, 30.0, 164.0), v3(56.0, 128.0, -26.0), 0.04, 1.92),
+        key(15.72, v3(14.0, 21.0, 142.0), v3(68.0, 130.0, -26.0), 0.03, 1.88),
+        key(16.0, tree + v3(-44.0, 7.0, 92.0), tree + v3(-2.0, 12.0, 0.0), -0.10, 1.78),
+    ];
+    if t < 11.4 {
+        return blend(&w, &fly(&back, t), step(10.72, 11.35, t));
+    }
+    if t < 16.0 {
+        return fly(&back, t);
+    }
+    // About the tree and up, with the light.
+    let climb = [
+        key(16.0, tree + v3(-44.0, 7.0, 92.0), tree + v3(-2.0, 12.0, 0.0), -0.10, 1.78),
+        key(16.7, tree + v3(-52.0, 4.5, 84.0), tree + v3(0.0, 40.0, 0.0), -0.06, 1.72),
+        key(18.2, tree + v3(-84.0, 24.0, 62.0), tree + v3(2.0, 54.0, 0.0), 0.05, 1.80),
+        key(20.0, tree + v3(-70.0, 62.0, 78.0), tree + v3(0.0, 80.0, -10.0), 0.08, 1.80),
+        key(21.3, tree + v3(-20.0, 88.0, 86.0), tree + v3(0.0, 112.0, 0.0), 0.03, 1.80),
+        key(22.2, tree + v3(6.0, 98.0, 74.0), tree + v3(0.0, 122.0, 0.0), -0.03, 1.80),
+        key(23.35, tree + v3(30.0, 124.0, 78.0), tree + v3(-8.0, 112.0, -10.0), -0.06, 1.85),
+    ];
+    if t < 23.35 {
+        return fly(&climb, t);
+    }
+    let apart = [
+        key(23.95, v3(-168.0, 40.0, 66.0), v3(-30.0, 58.0, -70.0), 0.05, 1.86),
+        key(25.0, v3(-112.0, 33.0, 112.0), v3(-6.0, 58.0, -60.0), 0.03, 1.90),
+        key(26.0, v3(-46.0, 44.0, 152.0), v3(2.0, 64.0, -40.0), 0.0, 1.98),
+        key(27.4, v3(0.0, 66.0, 192.0), v3(8.0, 84.0, -40.0), 0.0, 1.98),
+        key(28.7, v3(16.0, 72.0, 196.0), v3(16.0, 92.0, -40.0), 0.0, 2.0),
+        key(29.65, v3(58.0, 100.0, 66.0), tree + v3(0.0, 108.0, 0.0), 0.05, 1.7),
+    ];
+    if t < 23.95 {
+        // A whip from the star to the whole valley.
+        let u = step(23.35, 23.95, t);
+        return blend(&fly(&climb, 23.35), &apart[0], u);
+    }
+    if t < 29.65 {
+        return fly(&apart, t);
+    }
+    let last = [
+        // Once more down over the roofs, low across the ice under the words, up along the tree, and out to where she comes in.
+        key(29.65, v3(-182.0, 118.0, -58.0), v3(-60.0, 34.0, -14.0), 0.04, 1.72),
+        key(30.4, v3(-146.0, 56.0, -26.0), v3(-20.0, 26.0, -4.0), 0.16, 1.66),
+        key(31.1, v3(-84.0, 14.0, 12.0), v3(36.0, 32.0, -14.0), 0.12, 1.58),
+        key(31.9, v3(-6.0, 7.0, 44.0), v3(98.0, 44.0, -34.0), -0.05, 1.58),
+        key(32.6, v3(58.0, 15.0, 70.0), v3(108.0, 76.0, -38.0), -0.12, 1.62),
+        key(33.3, v3(54.0, 34.0, 134.0), v3(56.0, 84.0, -40.0), -0.05, 1.82),
+        key(34.0, v3(12.0, 32.0, 188.0), v3(28.0, 62.0, -36.0), 0.0, 2.02),
+        key(35.0, v3(14.0, 32.0, 197.0), v3(27.0, 60.0, -30.0), 0.0, 2.08),
+        key(37.6, v3(28.0, 35.0, 200.0), v3(27.0, 62.0, -20.0), 0.0, 2.08),
+        key(39.9, v3(34.0, 36.0, 190.0), v3(27.0, 63.0, -20.0), 0.0, 2.12),
+        // At the last chord it swings out and up, so that the sky with its fires opens.
+        key(41.2, v3(58.0, 30.0, 196.0), v3(28.0, 70.0, -20.0), 0.03, 1.98),
+        key(43.0, v3(74.0, 38.0, 204.0), v3(29.0, 72.0, -20.0), 0.0, 1.98),
+        key(46.0, v3(60.0, 50.0, 214.0), v3(31.0, 70.0, -20.0), 0.0, 2.00),
+    ];
+    fly(&last, t)
+}
+
+const WRITE_TALL: [(f32, V3, V3, f32, f32); 11] = [
+    (3.9, v3(-22.0, 12.0, 50.0), v3(3.0, -6.0, 0.0), -0.08, 1.80),
+    (4.4, v3(-17.0, 17.0, 50.0), v3(4.0, -12.0, 0.0), -0.04, 1.80),
+    (5.067, v3(4.0, 25.0, 55.0), v3(3.0, -16.0, 0.0), 0.04, 1.75),
+    (5.867, v3(25.0, 20.0, 52.0), v3(-1.0, -13.0, 0.0), 0.07, 1.80),
+    (6.733, v3(30.0, 12.0, 56.0), v3(-4.0, -8.0, 0.0), 0.02, 1.75),
+    (7.2, v3(-16.0, -10.0, 50.0), v3(3.0, 5.0, 0.0), -0.10, 1.75),
+    (7.933, v3(-26.0, 0.0, 47.0), v3(4.0, 0.0, 0.0), -0.05, 1.80),
+    (8.667, v3(-7.0, 20.0, 54.0), v3(3.0, -12.0, 0.0), 0.02, 1.75),
+    (9.6, v3(16.0, 27.0, 57.0), v3(0.0, -14.0, 0.0), 0.06, 1.75),
+    (10.467, v3(26.0, 16.0, 62.0), v3(-6.0, -8.0, 0.0), 0.04, 1.75),
+    (11.467, v3(14.0, 10.0, 92.0), v3(-10.0, -6.0, 0.0), 0.0, 1.80),
+];
+
+/// The flight for the tall one.
+fn tall(kit: &Kit, t: f32) -> Key {
+    let tree = kit.stage.tree;
+    let open = [
+        key(0.0, v3(10.0, 56.0, 224.0), v3(0.0, 100.0, -20.0), 0.0, 2.16),
+        key(0.45, v3(26.0, 36.0, 154.0), v3(-2.0, 60.0, -40.0), 0.06, 1.90),
+        key(0.95, v3(23.0, 10.0, 70.0), v3(-22.0, 27.0, -46.0), 0.12, 1.60),
+        key(1.35, v3(3.0, 9.0, 2.0), v3(-50.0, 22.0, -76.0), 0.08, 1.48),
+    ];
+    if t < 0.6 {
+        return fly(&open, t);
+    }
+    // The same ride, with more of the sky above it.
+    let near = ride(kit, t, &RIDE);
+    let near = Key { to: near.to + V3::UP * 9.0 * step(4.6, 3.6, t), roll: near.roll * 0.8, long: near.long * 0.89, ..near };
+    if t < 1.2 {
+        return blend(&fly(&open, t), &near, step(0.6, 1.2, t));
+    }
+    if t < 3.9 {
+        return near;
+    }
+    let w = beside(kit, t, &WRITE_TALL);
+    if t < 4.9 {
+        return blend(&near, &w, step(3.9, 4.9, t));
+    }
+    let back = [
+        key(10.7, v3(18.0, 122.0, 170.0), v3(0.0, 114.0, 0.0), 0.0, 1.86),
+        key(11.2, v3(-46.0, 74.0, 174.0), v3(-3.0, 122.0, 0.0), 0.05, 1.58),
+        key(11.7, v3(-72.0, 34.0, 152.0), v3(-4.0, 128.0, -6.0), 0.07, 1.42),
+        key(12.25, v3(-18.0, 21.0, 158.0), v3(0.0, 128.0, -6.0), 0.0, 1.42),
+        key(12.65, v3(26.0, 42.0, 178.0), v3(1.0, 116.0, -8.0), -0.04, 1.60),
+        key(13.0, v3(20.0, 66.0, 198.0), v3(0.0, 100.0, -14.0), -0.02, 2.02),
+        key(14.2, v3(0.0, 72.0, 206.0), v3(0.0, 92.0, -20.0), 0.0, 2.12),
+        key(15.0, v3(0.0, 66.0, 208.0), v3(0.0, 96.0, -20.0), 0.0, 2.12),
+        key(15.40, v3(-4.0, 48.0, 184.0), v3(3.0, 150.0, -40.0), 0.03, 1.90),
+        key(15.72, v3(-8.0, 40.0, 164.0), v3(6.0, 164.0, -42.0), 0.03, 1.84),
+        key(16.0, tree + v3(-34.0, 8.0, 96.0), tree + v3(0.0, 15.0, 0.0), -0.08, 1.80),
+    ];
+    if t < 11.4 {
+        return blend(&w, &fly(&back, t), step(10.72, 11.35, t));
+    }
+    if t < 16.0 {
+        return fly(&back, t);
+    }
+    let climb = [
+        // It stays under the words, then behind them, so that the tree has the picture to itself.
+        key(16.0, tree + v3(-34.0, 8.0, 96.0), tree + v3(0.0, 15.0, 0.0), -0.08, 1.80),
+        key(16.7, tree + v3(-35.0, 5.0, 68.0), tree + v3(0.0, 33.0, 0.0), -0.05, 1.72),
+        key(17.4, tree + v3(-34.0, 13.0, 49.0), tree + v3(0.0, 45.0, 0.0), -0.02, 1.62),
+        key(18.2, tree + v3(-29.0, 29.0, 48.0), tree + v3(0.0, 52.0, 0.0), 0.03, 1.56),
+        key(19.2, tree + v3(-2.0, 46.0, 50.0), tree + v3(0.0, 62.0, 0.0), 0.06, 1.56),
+        key(20.2, tree + v3(25.0, 64.0, 50.0), tree + v3(0.0, 77.0, -2.0), 0.05, 1.58),
+        key(21.3, tree + v3(25.0, 90.0, 45.0), tree + v3(0.0, 99.0, 0.0), 0.01, 1.60),
+        key(22.2, tree + v3(9.0, 104.0, 46.0), tree + v3(0.0, 105.0, 0.0), -0.03, 1.58),
+        key(23.35, tree + v3(-11.0, 114.0, 47.0), tree + v3(2.0, 99.0, -8.0), -0.05, 1.60),
+    ];
+    if t < 23.35 {
+        return fly(&climb, t);
+    }
+    let apart = [
+        key(23.95, v3(-150.0, 44.0, 96.0), v3(-14.0, 74.0, -60.0), 0.05, 1.66),
+        key(25.0, v3(-92.0, 40.0, 146.0), v3(-2.0, 82.0, -50.0), 0.03, 1.80),
+        key(26.0, v3(-34.0, 52.0, 184.0), v3(0.0, 88.0, -30.0), 0.0, 1.98),
+        key(27.4, v3(0.0, 72.0, 212.0), v3(0.0, 100.0, -30.0), 0.0, 2.0),
+        key(28.7, v3(6.0, 76.0, 212.0), v3(0.0, 104.0, -30.0), 0.0, 2.02),
+        key(29.65, v3(4.0, 96.0, 58.0), tree + v3(0.0, 94.0, 0.0), 0.04, 1.6),
+    ];
+    if t < 23.95 {
+        let u = step(23.35, 23.95, t);
+        return blend(&fly(&climb, 23.35), &apart[0], u);
+    }
+    if t < 29.65 {
+        return fly(&apart, t);
+    }
+    let last = [
+        key(29.65, v3(-168.0, 150.0, 10.0), v3(-20.0, 60.0, -50.0), 0.04, 1.62),
+        key(30.4, v3(-124.0, 68.0, 24.0), v3(0.0, 40.0, -56.0), 0.15, 1.54),
+        key(31.1, v3(-64.0, 15.0, 30.0), v3(4.0, 40.0, -62.0), 0.10, 1.46),
+        key(31.9, v3(4.0, 7.0, 34.0), v3(2.0, 56.0, -62.0), -0.04, 1.44),
+        key(32.6, v3(50.0, 22.0, 52.0), v3(0.0, 88.0, -56.0), -0.11, 1.48),
+        key(33.3, v3(40.0, 42.0, 142.0), v3(0.0, 92.0, -40.0), -0.05, 1.76),
+        key(34.0, v3(-4.0, 39.0, 202.0), v3(0.0, 48.0, -34.0), 0.0, 2.16),
+        key(35.0, v3(0.0, 40.0, 212.0), v3(0.0, 44.0, -20.0), 0.0, 2.20),
+        key(37.6, v3(2.0, 42.0, 214.0), v3(0.0, 45.0, -20.0), 0.0, 2.18),
+        key(39.9, v3(6.0, 43.0, 206.0), v3(0.0, 45.0, -20.0), 0.0, 2.20),
+        key(41.2, v3(26.0, 38.0, 212.0), v3(0.0, 49.0, -20.0), 0.02, 2.10),
+        key(43.0, v3(38.0, 44.0, 216.0), v3(1.0, 50.0, -20.0), 0.0, 2.10),
+        key(46.0, v3(24.0, 52.0, 224.0), v3(1.0, 50.0, -20.0), 0.0, 2.12),
+    ];
+    fly(&last, t)
+}
+
+/// How far before the lens Claudecy stands.
+pub const NEAR: f32 = 4.5;
+
+/// The lens at a time.
+pub fn eye(kit: &Kit, t: f32) -> Eye {
+    let mut k = if kit.stage.tall { tall(kit, t) } else { wide(kit, t) };
+    // A hand holds it: a little, and more when something strikes.
+    let shock = |at: f64, force: f32, long: f32| -> f32 {
+        let a = t - at as f32;
+        if a < 0.0 { 0.0 } else { force * (-a / long).exp() }
+    };
+    let shake = 0.05 + shock(story::STRIKE, 1.1, 0.35) + shock(story::WHOLE, 0.30, 0.25);
+    let n = |s: f32| (t * s).sin() * 0.6 + (t * s * 1.73 + 1.0).sin() * 0.4;
+    k.to += v3(n(19.0), n(23.0), n(17.0)) * shake;
+    // It never dives into the ground.
+    let floor = world::land::height(k.at.x, k.at.z) + 2.6;
+    if k.at.y < floor {
+        k.at.y = floor;
+    }
+    let far = match spark(kit, t) {
+        // While it flies about the words, they are what is sharp.
+        Some((p, _)) if t < 11.5 => lerp((p - k.at).length(), (kit.stage.page.mid - k.at).length(), step(10.95, 11.45, t)),
+        Some((p, _)) if t > story::LEAP as f32 => lerp((kit.stage.page.mid - k.at).length(), (p - k.at).length(), step(15.05, 15.35, t)),
+        _ => (kit.stage.page.mid - k.at).length(),
+    };
+    let far = if t > story::STRIKE as f32 && t < 23.6 { (kit.stage.tree - v3(k.at.x, 0.0, k.at.z)).length().max(50.0) } else { far };
+    let enters = story::ENTERS as f32;
+    let open = if t < 13.4 { lerp(0.05, lerp(0.17, 0.05, step(11.0, 13.4, t)), step(3.5, 4.3, t)) } else if t > enters {
+        // The focus runs from the valley to her as she comes in; it opens again while the lens comes near her for the wink.
+        (0.030 * step(enters, enters + 0.22, t) * step(enters + 1.5, enters + 0.7, t)).max(0.0045 * step(enters, enters + 0.2, t)).max(0.034 * step(36.6, 37.9, t) * step(40.0, 39.0, t))
+    } else { 0.05 };
+    // At the end she stands before the lens, and it is sharp where she is.
+    let focus = if t > enters { NEAR } else { far };
+    Eye::new(k.at, k.to, k.roll, k.long, open, focus)
+}

@@ -1,0 +1,34 @@
+//! When everything happens, for the picture and the music alike. The tune is counted in beats, four to a bar, and the
+//! pen writes on them.
+#![dialect(Rust)]
+
+/// Pictures in a second.
+pub const RATE: u32 = 30;
+/// Seconds in all.
+pub const LENGTH: f32 = 38.0;
+pub const FRAMES: usize = 1140;
+/// The first bar begins here, and a beat takes this long.
+pub const START: f64 = 2.0;
+pub const BEAT: f64 = 0.5;
+/// A bar, for the hands that play.
+pub const BAR: f64 = 4.0 * BEAT;
+/// The spark that opens the film.
+pub const SPARK: f64 = 0.55;
+
+/// Bars count from one and beats from nought. The last bar takes its time.
+pub fn at(bar: i32, beat: f64) -> f64 {
+    beat_at((bar - 1) as f64 * 4.0 + beat)
+}
+
+/// The time of a beat, counted from the first of the tune.
+pub fn beat_at(b: f64) -> f64 {
+    let late = |from: f64, by: f64| -> f64 { if b > from { (b - from).min(4.0) * by } else { 0.0 } };
+    START + b * BEAT + late(58.0, 0.05) + late(60.0, 0.08)
+}
+
+/// The light meets the finger, and everything lights up.
+pub const BURST: f64 = 62.0;
+
+pub fn burst() -> f64 {
+    beat_at(BURST)
+}

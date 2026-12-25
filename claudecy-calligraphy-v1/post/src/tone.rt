@@ -1,0 +1,57 @@
+//! From light to a screen. Colours that a screen can show stay as they are, for the figure is a painting and has its own;
+//! only what is brighter bends towards white.
+
+use crate::by_rows;
+use maths::{hash3, sat, step, unit_of, v3, V3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Grade {
+    pub exposure: f32,
+    pub vignette: f32,
+    pub grain: f32,
+}
+
+/// Up to the knee light is light; above it, it nears one and never gets there.
+#[inline(always)]
+fn shoulder(x: f32) -> f32 {
+    const KNEE: f32 = 0.62;
+    if x <= KNEE { x } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
+}
+
+pub fn to_screen(x: f32) -> f32 {
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Screen colours from 0 to 1, for each pixel.
+pub fn develop(picture: &[V3], w: usize, h: usize, threads: usize, g: &Grade, frame: u32) -> Vec<V3> {
+    by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let (u, v) = ((x as f32 + 0.5) / w as f32 * 2.0 - 1.0, (y as f32 + 0.5) / h as f32 * 2.0 - 1.0);
+            let r = (u * u * 0.80 + v * v * 0.62).sqrt();
+            let c = picture[y * w + x] * (g.exposure * (1.0 - g.vignette * step(0.50, 1.35, r)));
+            // Light too strong for a screen spills a little into the other colours, as it does on film.
+            let spill = (c.most() - 1.0).max(0.0) * 0.10;
+            let c = c + V3::all(spill);
+            let e = v3(to_screen(sat(shoulder(c.x))), to_screen(sat(shoulder(c.y))), to_screen(sat(shoulder(c.z))));
+            let n = unit_of(hash3(x as u32, y as u32, frame)) + unit_of(hash3(x as u32, y as u32, frame + 77_777)) - 1.0;
+            let m = e.luma();
+            *o = e + V3::all(n * g.grain * (0.30 + 2.6 * m * (1.0 - m)));
+        }
+    })
+}
+
+/// Bytes for a file, with a dither of less than a step so that skies don't band.
+pub fn bytes(picture: &[V3], w: usize, frame: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(picture.len() * 3);
+    for (i, c) in picture.iter().enumerate() {
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        for (k, v) in [c.x, c.y, c.z].into_iter().enumerate() {
+            out.push(crate::byte(v, unit_of(hash3(x, y, frame * 3 + k as u32 + 500_000))));
+        }
+    }
+    out
+}

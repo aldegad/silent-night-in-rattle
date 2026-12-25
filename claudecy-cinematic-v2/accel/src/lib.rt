@@ -1,0 +1,458 @@
+//! Finds what a ray meets first: boxes within boxes, eight at a time, about triangles, eight at a time; and above them the
+//! same about whole things that stand in the world many times.
+#![dialect(Rust)]
+
+mod build;
+
+use build::{gather, Kids};
+use maths::{v3, V3};
+use std::simd::prelude::*;
+
+type F = f32x8;
+
+pub const NOTHING: u32 = u32::MAX;
+const LEAF: u32 = 1 << 31;
+
+#[inline(always)]
+fn least(a: F, b: F) -> F {
+    a.simd_lt(b).select(a, b)
+}
+
+#[inline(always)]
+fn most(a: F, b: F) -> F {
+    a.simd_gt(b).select(a, b)
+}
+
+#[inline(always)]
+fn all(x: f32) -> F {
+    F::splat(x)
+}
+
+/// A box along the axes.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub lo: V3,
+    pub hi: V3,
+}
+
+impl Span {
+    pub const EMPTY: Span = Span { lo: v3(1e30, 1e30, 1e30), hi: v3(-1e30, -1e30, -1e30) };
+
+    #[inline(always)]
+    pub fn point(&mut self, p: V3) {
+        self.lo = self.lo.min(p);
+        self.hi = self.hi.max(p);
+    }
+
+    #[inline(always)]
+    pub fn add(&mut self, o: &Span) {
+        self.lo = self.lo.min(o.lo);
+        self.hi = self.hi.max(o.hi);
+    }
+
+    #[inline(always)]
+    pub fn area(&self) -> f32 {
+        let d = self.hi - self.lo;
+        if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+    }
+
+    pub fn mid(&self) -> V3 {
+        (self.lo + self.hi) * 0.5
+    }
+}
+
+/// Eight boxes, and what is in each: another node, or a leaf.
+#[derive(Clone)]
+pub(crate) struct Node {
+    lo: [F; 3],
+    hi: [F; 3],
+    kid: Kids,
+}
+
+/// Up to eight triangles: a corner of each, and the two sides that leave it.
+#[derive(Clone)]
+struct Pack {
+    p: [F; 3],
+    a: [F; 3],
+    b: [F; 3],
+    id: [u32; 8],
+}
+
+/// What a ray met: how far, where on the triangle, which triangle, and which thing it belongs to.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+    pub tri: u32,
+    pub item: u32,
+}
+
+impl Hit {
+    pub fn none(far: f32) -> Hit {
+        Hit { t: far, u: 0.0, v: 0.0, tri: NOTHING, item: NOTHING }
+    }
+
+    #[inline(always)]
+    pub fn any(&self) -> bool {
+        self.tri != NOTHING
+    }
+}
+
+/// A ray, laid out for eight boxes at a time.
+struct Wide {
+    o: [F; 3],
+    d: [F; 3],
+    inv: [F; 3],
+    neg: [bool; 3],
+}
+
+#[inline(always)]
+fn wide(o: V3, d: V3) -> Wide {
+    let f = |x: f32| if x.abs() < 1e-12 { 1e12 } else { 1.0 / x };
+    let i = v3(f(d.x), f(d.y), f(d.z));
+    Wide {
+        o: [all(o.x), all(o.y), all(o.z)],
+        d: [all(d.x), all(d.y), all(d.z)],
+        inv: [all(i.x), all(i.y), all(i.z)],
+        neg: [i.x < 0.0, i.y < 0.0, i.z < 0.0],
+    }
+}
+
+/// Which of the eight boxes the ray enters, and where.
+#[inline(always)]
+fn enter(n: &Node, r: &Wide, near: F, far: F) -> (F, u64) {
+    let (x0, x1) = if r.neg[0] { (n.hi[0], n.lo[0]) } else { (n.lo[0], n.hi[0]) };
+    let (y0, y1) = if r.neg[1] { (n.hi[1], n.lo[1]) } else { (n.lo[1], n.hi[1]) };
+    let (z0, z1) = if r.neg[2] { (n.hi[2], n.lo[2]) } else { (n.lo[2], n.hi[2]) };
+    let a = most(most((x0 - r.o[0]) * r.inv[0], (y0 - r.o[1]) * r.inv[1]), most((z0 - r.o[2]) * r.inv[2], near));
+    let b = least(least((x1 - r.o[0]) * r.inv[0], (y1 - r.o[1]) * r.inv[1]), least((z1 - r.o[2]) * r.inv[2], far));
+    (a, a.simd_le(b).to_bitmask())
+}
+
+impl Pack {
+    /// Where the ray meets the eight, and which of them it meets between `near` and `far`.
+    #[inline(always)]
+    fn meet(&self, r: &Wide, near: F, far: F) -> (F, F, F, u64) {
+        let [bx, by, bz] = self.b;
+        let [ax, ay, az] = self.a;
+        let [dx, dy, dz] = r.d;
+        let (px, py, pz) = (dy * bz - dz * by, dz * bx - dx * bz, dx * by - dy * bx);
+        let det = ax * px + ay * py + az * pz;
+        let inv = all(1.0) / det;
+        let (sx, sy, sz) = (r.o[0] - self.p[0], r.o[1] - self.p[1], r.o[2] - self.p[2]);
+        let u = (sx * px + sy * py + sz * pz) * inv;
+        let (qx, qy, qz) = (sy * az - sz * ay, sz * ax - sx * az, sx * ay - sy * ax);
+        let v = (dx * qx + dy * qy + dz * qz) * inv;
+        let t = (bx * qx + by * qy + bz * qz) * inv;
+        let zero = all(0.0);
+        let m = u.simd_ge(zero) & v.simd_ge(zero) & (u + v).simd_le(all(1.0)) & t.simd_gt(near) & t.simd_lt(far);
+        (t, u, v, m.to_bitmask())
+    }
+}
+
+/// Triangles, sorted into boxes.
+#[derive(Clone)]
+pub struct Tree {
+    nodes: Vec<Node>,
+    packs: Vec<Pack>,
+    pub span: Span,
+}
+
+impl Tree {
+    pub fn new(tris: &[[V3; 3]]) -> Tree {
+        let mut spans = Vec::with_capacity(tris.len());
+        let mut span = Span::EMPTY;
+        for t in tris {
+            let mut s = Span::EMPTY;
+            s.point(t[0]);
+            s.point(t[1]);
+            s.point(t[2]);
+            span.add(&s);
+            spans.push(s);
+        }
+        let (nodes, leaves, order) = gather(&spans, 8);
+        let mut packs = Vec::with_capacity(leaves.len());
+        for (from, to) in leaves {
+            let mut c = [[0.0f32; 8]; 9];
+            let mut id = [NOTHING; 8];
+            for (k, i) in order[from as usize..to as usize].iter().enumerate() {
+                let t = &tris[*i as usize];
+                let (p, a, b) = (t[0], t[1] - t[0], t[2] - t[0]);
+                for (j, x) in [p.x, p.y, p.z, a.x, a.y, a.z, b.x, b.y, b.z].into_iter().enumerate() {
+                    c[j][k] = x;
+                }
+                id[k] = *i;
+            }
+            let f = |j: usize| F::from_array(c[j]);
+            packs.push(Pack { p: [f(0), f(1), f(2)], a: [f(3), f(4), f(5)], b: [f(6), f(7), f(8)], id });
+        }
+        Tree { nodes, packs, span }
+    }
+
+    /// Shortens `hit` if the ray meets one of the triangles before it.
+    pub fn closest(&self, o: V3, d: V3, near: f32, hit: &mut Hit) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let r = wide(o, d);
+        let near = all(near);
+        let mut stack = [(0u32, 0.0f32); 80];
+        let mut n = 1;
+        let mut found = false;
+        while n > 0 {
+            n -= 1;
+            let (at, from) = stack[n];
+            if from > hit.t {
+                continue;
+            }
+            if at & LEAF != 0 {
+                let p = &self.packs[(at & !LEAF) as usize];
+                let (t, u, v, mut m) = p.meet(&r, near, all(hit.t));
+                if m != 0 {
+                    let (t, u, v) = (t.to_array(), u.to_array(), v.to_array());
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if t[k] < hit.t && p.id[k] != NOTHING {
+                            hit.t = t[k];
+                            hit.u = u[k];
+                            hit.v = v[k];
+                            hit.tri = p.id[k];
+                            found = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            let (t, mut m) = enter(node, &r, near, all(hit.t));
+            let t = t.to_array();
+            let base = n;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                // The nearest one ends on top.
+                let mut j = n;
+                while j > base && stack[j - 1].1 < t[k] {
+                    stack[j] = stack[j - 1];
+                    j -= 1;
+                }
+                stack[j] = (node.kid[k], t[k]);
+                n += 1;
+            }
+        }
+        found
+    }
+
+    /// Whether anything stands between two places on the ray.
+    pub fn blocked(&self, o: V3, d: V3, near: f32, far: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let r = wide(o, d);
+        let (near, far) = (all(near), all(far));
+        let mut stack = [0u32; 80];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let at = stack[n];
+            if at & LEAF != 0 {
+                if self.packs[(at & !LEAF) as usize].meet(&r, near, far).3 != 0 {
+                    return true;
+                }
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            let (_, mut m) = enter(node, &r, near, far);
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                stack[n] = node.kid[k];
+                n += 1;
+            }
+        }
+        false
+    }
+}
+
+/// Where a thing stands: its own axes in the world, each as long as it is drawn out along it, and its foot.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub x: V3,
+    pub y: V3,
+    pub z: V3,
+    pub at: V3,
+}
+
+impl Place {
+    pub const HERE: Place = Place { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: V3::ZERO };
+
+    /// Upright, turned about its own axis, and scaled.
+    pub fn stand(at: V3, turn: f32, wide: f32, tall: f32) -> Place {
+        let (s, c) = (turn.sin(), turn.cos());
+        Place { x: v3(c * wide, 0.0, -s * wide), y: v3(0.0, tall, 0.0), z: v3(s * wide, 0.0, c * wide), at }
+    }
+
+    #[inline(always)]
+    pub fn point(&self, p: V3) -> V3 {
+        self.x * p.x + self.y * p.y + self.z * p.z + self.at
+    }
+}
+
+/// One of the things in the world: which triangles, and the way from the world to them.
+#[derive(Clone, Copy)]
+struct Item {
+    tree: u32,
+    id: u32,
+    /// The rows that take a world direction to the thing's own, and where the world's origin lies in it.
+    rx: V3,
+    ry: V3,
+    rz: V3,
+    at: V3,
+}
+
+impl Item {
+    fn new(tree: u32, id: u32, p: &Place) -> Item {
+        let (cx, cy, cz) = (p.y.cross(p.z), p.z.cross(p.x), p.x.cross(p.y));
+        let k = 1.0 / p.x.dot(cx);
+        let (rx, ry, rz) = (cx * k, cy * k, cz * k);
+        Item { tree, id, rx, ry, rz, at: v3(-rx.dot(p.at), -ry.dot(p.at), -rz.dot(p.at)) }
+    }
+
+    #[inline(always)]
+    fn way(&self, d: V3) -> V3 {
+        v3(self.rx.dot(d), self.ry.dot(d), self.rz.dot(d))
+    }
+
+    /// A normal back to the world: by the rows, for it keeps to the surface when the thing is drawn out.
+    #[inline(always)]
+    fn normal(&self, n: V3) -> V3 {
+        self.rx * n.x + self.ry * n.y + self.rz * n.z
+    }
+}
+
+/// All the things in the world, sorted into boxes.
+pub struct World<'a> {
+    trees: Vec<&'a Tree>,
+    nodes: Vec<Node>,
+    items: Vec<Item>,
+    /// For each leaf, the item in it.
+    leaves: Vec<u32>,
+}
+
+impl<'a> World<'a> {
+    /// `things` are which of the trees, a number to know it by, and where it stands.
+    pub fn new(trees: Vec<&'a Tree>, things: &[(u32, u32, Place)]) -> World<'a> {
+        let mut spans = Vec::with_capacity(things.len());
+        let mut items = Vec::with_capacity(things.len());
+        for (tree, id, place) in things {
+            let own = &trees[*tree as usize].span;
+            let mut s = Span::EMPTY;
+            if own.area() > 0.0 {
+                for k in 0..8 {
+                    let p = v3(if k & 1 == 0 { own.lo.x } else { own.hi.x }, if k & 2 == 0 { own.lo.y } else { own.hi.y }, if k & 4 == 0 { own.lo.z } else { own.hi.z });
+                    s.point(place.point(p));
+                }
+            } else {
+                s.point(place.at);
+            }
+            spans.push(s);
+            items.push(Item::new(*tree, *id, place));
+        }
+        let (nodes, ranges, order) = gather(&spans, 1);
+        let leaves = ranges.into_iter().map(|(from, _)| order[from as usize]).collect();
+        World { trees, nodes, items, leaves }
+    }
+
+    pub fn closest(&self, o: V3, d: V3, near: f32, far: f32) -> Hit {
+        let mut hit = Hit::none(far);
+        if self.nodes.is_empty() {
+            return hit;
+        }
+        let r = wide(o, d);
+        let first = all(near);
+        let mut stack = [(0u32, 0.0f32); 80];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let (at, from) = stack[n];
+            if from > hit.t {
+                continue;
+            }
+            if at & LEAF != 0 {
+                let i = self.leaves[(at & !LEAF) as usize];
+                let item = &self.items[i as usize];
+                if self.trees[item.tree as usize].closest(item.way(o) + item.at, item.way(d), near, &mut hit) {
+                    hit.item = i;
+                }
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            let (t, mut m) = enter(node, &r, first, all(hit.t));
+            let t = t.to_array();
+            let base = n;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let mut j = n;
+                while j > base && stack[j - 1].1 < t[k] {
+                    stack[j] = stack[j - 1];
+                    j -= 1;
+                }
+                stack[j] = (node.kid[k], t[k]);
+                n += 1;
+            }
+        }
+        hit
+    }
+
+    pub fn blocked(&self, o: V3, d: V3, near: f32, far: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let r = wide(o, d);
+        let (first, last) = (all(near), all(far));
+        let mut stack = [0u32; 80];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let at = stack[n];
+            if at & LEAF != 0 {
+                let item = &self.items[self.leaves[(at & !LEAF) as usize] as usize];
+                if self.trees[item.tree as usize].blocked(item.way(o) + item.at, item.way(d), near, far) {
+                    return true;
+                }
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            let (_, mut m) = enter(node, &r, first, last);
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                stack[n] = node.kid[k];
+                n += 1;
+            }
+        }
+        false
+    }
+
+    /// Which tree a thing is made of, and the number it is known by.
+    #[inline(always)]
+    pub fn item(&self, i: u32) -> (u32, u32) {
+        let x = &self.items[i as usize];
+        (x.tree, x.id)
+    }
+
+    /// A place and a normal of the thing, as the thing knows the first and the world the second.
+    #[inline(always)]
+    pub fn own(&self, i: u32, p: V3) -> V3 {
+        let x = &self.items[i as usize];
+        x.way(p) + x.at
+    }
+
+    #[inline(always)]
+    pub fn normal(&self, i: u32, n: V3) -> V3 {
+        self.items[i as usize].normal(n)
+    }
+}

@@ -1,0 +1,98 @@
+//! What shines by itself: the cabins' windows, the lights on the tree and its star. Each has its own beat.
+
+use crate::cabin::PANES;
+use crate::land::{Lands, TREE};
+use maths::{hex, Dice, V3};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Window,
+    Bulb,
+    Star,
+    /// A house on the far hill, too small to be more than a light.
+    Far,
+}
+
+#[derive(Clone, Copy)]
+pub struct Lamp {
+    pub kind: Kind,
+    /// Its middle, half its width and half its height, in the last picture's pixels, and which sheet it is on.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub sheet: usize,
+    pub glow: V3,
+    /// The beat on which it lights up.
+    pub beat: f32,
+    pub seed: u32,
+}
+
+/// The beats of the windows, from the left. They come with the letters above them.
+pub const WINDOWS: [f32; 6] = [18.0, 22.0, 25.0, 27.0, 37.0, 40.0];
+/// The star's beat: the line passes right over it.
+pub const STAR: f32 = 55.0;
+
+pub fn lamps(lands: &Lands) -> Vec<Lamp> {
+    let mut out = Vec::new();
+    let mut n = 0;
+    for c in &lands.cabins {
+        let mut both = PANES.map(|p| c.place(p + 12.0, -29.0));
+        if both[0].x > both[1].x {
+            both.swap(0, 1);
+        }
+        for p in both {
+            let beat = WINDOWS[n];
+            out.push(Lamp { kind: Kind::Window, x: p.x, y: p.y, w: 12.0 * c.size, h: 13.0 * c.size, sheet: 2, glow: hex(0xffb95a) * 2.3, beat, seed: n as u32 });
+            n += 1;
+        }
+    }
+    // Strings of bulbs hang round the tree, a row to a tier, and light up from the top.
+    let mut dice = Dice::new(77);
+    let colours = [hex(0xffc040), hex(0xff3a34), hex(0x44b8ff), hex(0xff6fc0), hex(0x58ff8a)];
+    let (x, y, h) = TREE;
+    let mut i = 0usize;
+    for k in 0..6 {
+        let v = 0.095 + 0.150 * k as f32;
+        let half = (0.215 * (1.0 - k as f32 / 6.6) + 0.012) * 0.90;
+        let count = 11 - (k * 3) / 2;
+        for j in 0..count {
+            let a = (j as f32 + 0.5) / count as f32 * 2.0 - 1.0;
+            let sag = 0.040 * (1.0 - a * a) - 0.028;
+            let (u, w) = (a * half + dice.off(0.004), v - sag + dice.off(0.004));
+            out.push(Lamp {
+                kind: Kind::Bulb,
+                x: x + u * h,
+                y: y - w * h,
+                w: 3.3,
+                h: 3.3,
+                sheet: 3,
+                glow: colours[i % 5] * 5.6,
+                beat: STAR + 0.35 + (5 - k) as f32 * 0.5 + j as f32 * 0.045,
+                seed: 100 + i as u32,
+            });
+            i += 1;
+        }
+    }
+    // The next village, over on the far hill, wakes light by light as the first word is written.
+    for i in 0..96u32 {
+        let near = i % 3 != 0;
+        let a = dice.unit();
+        let px = if near { [120.0, 330.0, 590.0, 860.0, 1010.0][(i % 5) as usize] + dice.off(115.0) } else { dice.between(-420.0, 2300.0) };
+        let py = 806.0 + 44.0 * a + 10.0 * (px / 310.0 + 0.6).sin();
+        let tint = [hex(0xffb350), hex(0xffd58a), hex(0xff8a3a), hex(0xffe9c0)][(dice.bits() % 4) as usize];
+        out.push(Lamp {
+            kind: Kind::Far,
+            x: px,
+            y: py,
+            w: 1.5 + 0.9 * dice.unit(),
+            h: 1.5,
+            sheet: 1,
+            glow: tint * dice.between(1.6, 3.6),
+            beat: -1.0 + 44.0 * dice.unit().powf(1.6),
+            seed: 300 + i,
+        });
+    }
+    out.push(Lamp { kind: Kind::Star, x, y: y - h * 1.125, w: 15.0, h: 15.0, sheet: 3, glow: hex(0xffdc8a) * 4.0, beat: STAR, seed: 999 });
+    out
+}

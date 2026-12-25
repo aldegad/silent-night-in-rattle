@@ -1,0 +1,112 @@
+//! The land: a frozen lake, a village on its shore, woods, and mountains all about.
+
+use crate::mesh::{Mesh, GROUND};
+use maths::{fbm, noise3, ridged, sat, step, v3, V3, TAU};
+
+/// Where the shore is, seen from the middle of the lake.
+pub fn shore(x: f32, z: f32) -> f32 {
+    let r = (x * x + z * z).sqrt().max(1e-3);
+    let (a, b) = (x / r, z / r);
+    122.0 + 20.0 * a * a + 16.0 * noise3(v3(a * 1.7 + 3.0, b * 1.7, 0.5)) + 7.0 * noise3(v3(a * 5.0, b * 5.0, 7.5))
+}
+
+/// How high the ground is. The ice lies at nought.
+pub fn height(x: f32, z: f32) -> f32 {
+    let r = (x * x + z * z).sqrt();
+    let out = r - shore(x, z);
+    if out < -3.0 {
+        return 0.0;
+    }
+    let bank = 2.6 * step(-1.5, 9.0, out);
+    let p = v3(x, 0.0, z);
+    // The village stands on gentle ground, and behind it the land rises.
+    let roll = 5.0 * step(10.0, 90.0, out) * (0.6 + fbm(p * 0.011 + v3(1.0, 4.0, 2.0), 3));
+    let rise = (out - 60.0).max(0.0);
+    let hill = 62.0 * step(0.0, 520.0, rise) * (0.65 + 0.9 * (noise3(p * 0.0042 + v3(0.3, 2.0, 0.0)) + 0.35 * noise3(p * 0.011)));
+    let far = step(330.0, 1500.0, r);
+    let mut h = bank + roll + hill.max(0.0);
+    if far > 0.0 {
+        let q = p * 0.00095 + v3(4.3, 1.0, 2.2);
+        let ridge = ridged(q + v3(noise3(p * 0.0009), 0.0, noise3(p * 0.0011 + v3(9.0, 0.0, 0.0))) * 0.35, 6);
+        let peaks = (ridge - 0.42).max(0.0) * 1650.0;
+        // The valley opens towards us, so that the light comes in.
+        let open = 1.0 - 0.55 * step(0.2, 1.0, z / r.max(1.0));
+        h += far * peaks * open * step(2600.0, 1900.0, r).max(0.72);
+    }
+    let fine = 0.35 * step(4.0, 40.0, out) * noise3(p * 0.09);
+    h + fine
+}
+
+/// How the ground faces, by looking a little to all sides.
+pub fn facing(x: f32, z: f32, reach: f32) -> V3 {
+    let e = reach.max(0.25);
+    let dx = height(x + e, z) - height(x - e, z);
+    let dz = height(x, z + e) - height(x, z - e);
+    v3(-dx, 2.0 * e, -dz).unit()
+}
+
+/// How much forest stands at a place, from 0 to 1.
+pub fn woods(x: f32, z: f32) -> f32 {
+    let r = (x * x + z * z).sqrt();
+    let out = r - shore(x, z);
+    let clump = step(-0.10, 0.22, noise3(v3(x * 0.012, 5.0, z * 0.012)) + 0.35 * noise3(v3(x * 0.04, 9.0, z * 0.04)));
+    let mut w = step(26.0, 110.0, out) * (0.25 + 0.75 * clump);
+    // The village keeps its ground clear.
+    w *= 1.0 - 0.93 * village(x, z);
+    w * step(1500.0, 700.0, r)
+}
+
+/// How much of a village there is at a place.
+pub fn village(x: f32, z: f32) -> f32 {
+    let r = (x * x + z * z).sqrt();
+    let out = r - shore(x, z);
+    let across = (x + 10.0) / 215.0;
+    let back = step(0.25, -0.35, z / r.max(1.0));
+    back * step(1.0, 0.72, across.abs()) * step(2.0, 12.0, out) * step(128.0, 96.0, out)
+}
+
+/// The ground as triangles: rings about the lake, finer where we go near.
+pub fn mesh() -> Mesh {
+    const ROUND: usize = 900;
+    let mut rings = vec![0.0f32, 30.0, 60.0, 85.0, 100.0];
+    let mut r = 104.0f32;
+    while r < 5200.0 {
+        rings.push(r);
+        let step = 0.9 + (r - 104.0).max(0.0) * 0.0085;
+        r += step.min(34.0);
+    }
+    let mut at = Vec::with_capacity(rings.len() * ROUND);
+    let mut ways = Vec::with_capacity(rings.len() * ROUND);
+    for (j, r) in rings.iter().enumerate() {
+        for i in 0..ROUND {
+            let a = (i as f32 + 0.5 * (j & 1) as f32) / ROUND as f32 * TAU;
+            let (x, z) = (r * a.sin(), r * a.cos());
+            at.push(v3(x, height(x, z), z));
+            ways.push(facing(x, z, (r * 0.006).max(0.4)));
+        }
+    }
+    let mut m = Mesh::new();
+    let put = |m: &mut Mesh, a: usize, b: usize, c: usize| m.tri([at[a], at[b], at[c]], [ways[a], ways[b], ways[c]], GROUND, [0.0; 3]);
+    for j in 0..rings.len() - 1 {
+        for i in 0..ROUND {
+            let k = (i + 1) % ROUND;
+            let (a, b, c, d) = (j * ROUND + i, j * ROUND + k, (j + 1) * ROUND + i, (j + 1) * ROUND + k);
+            if j & 1 == 0 {
+                put(&mut m, a, b, c);
+                put(&mut m, b, d, c);
+            } else {
+                put(&mut m, a, d, c);
+                put(&mut m, a, b, d);
+            }
+        }
+    }
+    m
+}
+
+/// How white the ground is, for steep rock shows through, and far woods are dark.
+pub fn cover(p: V3, n: V3) -> f32 {
+    let r = (p.x * p.x + p.z * p.z).sqrt();
+    let bare = step(0.80, 0.56, n.y + 0.12 * noise3(p * 0.03)) * step(300.0, 700.0, r);
+    let trees = step(560.0, 760.0, r) * step(330.0, 210.0, p.y + 60.0 * noise3(p * 0.004)) * sat(0.35 + 1.4 * noise3(p * 0.02));
+    1.0 - (0.72 * bare).max(0.80 * trees)
+}

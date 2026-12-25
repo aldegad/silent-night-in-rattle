@@ -1,0 +1,213 @@
+//! The night above: its colours, the moon, the milky way, and northern lights that wind themselves up over the tree.
+
+use maths::{fbm, noise3, sat, step, v3, Dice, V3, PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The way to the moon, and its light.
+pub const MOON: V3 = v3(-0.4095, 0.5592, -0.7209);
+pub const MOONLIGHT: V3 = v3(0.70, 0.86, 1.24);
+
+/// The air's own colour in a direction.
+pub fn air(d: V3) -> V3 {
+    let u = sat(d.y);
+    let low = v3(0.070, 0.078, 0.205);
+    let mid = v3(0.0165, 0.031, 0.118);
+    let high = v3(0.0045, 0.0085, 0.043);
+    let c = low.lerp(mid, step(0.0, 0.22, u)).lerp(high, step(0.12, 0.85, u));
+    // A breath of rose where the day went down, behind the peaks on the right.
+    let glow = sat(d.x * 0.75 - d.z * 0.45);
+    c + v3(0.30, 0.085, 0.120) * (glow * glow * step(0.30, 0.0, u) * 0.50)
+}
+
+/// Northern lights over the whole sky at a time, laid out by direction.
+pub struct Dome {
+    w: usize,
+    h: usize,
+    at: Vec<V3>,
+}
+
+/// Curtains: how thick the light is above a place at a height, from 0 to 1.
+fn curtain(x: f32, z: f32, t: f32, k: f32) -> f32 {
+    let bend = noise3(v3(x * 0.55 + k * 9.0, z * 0.55, t * 0.050));
+    let turn = noise3(v3(x * 1.30 + 4.0, z * 1.30 + k * 5.0, t * 0.085));
+    let n = noise3(v3(x * 0.42 + 0.95 * bend + k * 13.0, z * 0.70 + 0.55 * turn, t * 0.040 + k));
+    let edge = (n * 7.5).abs();
+    if edge > 3.0 {
+        return 0.0;
+    }
+    let body = (-edge * edge * 1.1).exp();
+    let rays = (0.52 + 1.05 * noise3(v3(x * 5.2 + 3.0 * bend, z * 5.2, t * 0.35 + k * 3.0)) + 0.62 * noise3(v3(x * 13.0, z * 13.0, t * 0.6))).max(0.0);
+    body * rays * (0.55 + 0.75 * rays)
+}
+
+impl Dome {
+    /// `power` is how bright the lights are, and `wind` how far they are wound up around `axis`, a direction.
+    pub fn new(w: usize, t: f32, power: f32, wind: f32, axis: V3, threads: usize) -> Dome {
+        let h = w / 5;
+        let out = Mutex::new(vec![V3::ZERO; w * h]);
+        let next = AtomicUsize::new(0);
+        let middle = (axis.x / axis.y.max(0.2), axis.z / axis.y.max(0.2));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let j = next.fetch_add(1, Ordering::Relaxed);
+                    if j >= h {
+                        break;
+                    }
+                    let up = ((j as f32 + 0.5) / h as f32 * PI * 0.5).sin().max(0.004);
+                    let flat = (1.0 - up * up).max(0.0).sqrt();
+                    let mut row = vec![V3::ZERO; w];
+                    for (i, o) in row.iter_mut().enumerate() {
+                        let a = (i as f32 + 0.5) / w as f32 * TAU;
+                        let (dx, dz) = (a.sin() * flat, a.cos() * flat);
+                        let mut c = V3::ZERO;
+                        if up > 0.03 {
+                            const N: usize = 18;
+                            for k in 0..N {
+                                let f = (k as f32 + 0.5) / N as f32;
+                                let y = 0.80 + 0.95 * f;
+                                let (mut x, mut z) = (dx / up * y, dz / up * y);
+                                if wind > 0.0 {
+                                    let (u, v) = (x - middle.0, z - middle.1);
+                                    let r2 = u * u + v * v;
+                                    let g = wind * (-r2 * 0.16).exp();
+                                    let (s, co) = (g.sin(), g.cos());
+                                    x = middle.0 + u * co - v * s;
+                                    z = middle.1 + u * s + v * co;
+                                }
+                                let d = curtain(x, z, t, 0.0) + 0.55 * curtain(x * 0.8 + 3.0, z * 0.8 - 2.0, t * 1.1, 1.0);
+                                if d > 0.0 {
+                                    let hue = v3(0.10, 0.95, 0.48).lerp(v3(0.12, 0.62, 0.95), step(0.05, 0.45, f)).lerp(v3(0.78, 0.22, 0.92), step(0.35, 1.0, f));
+                                    let fall = (1.0 - f) * (1.0 - f) * 1.35 + 0.10;
+                                    c += hue * (d * fall);
+                                }
+                            }
+                            c = c * (power * 0.062 * step(0.03, 0.20, up));
+                        }
+                        *o = c;
+                    }
+                    out.lock().unwrap()[j * w..(j + 1) * w].copy_from_slice(&row);
+                });
+            }
+        });
+        Dome { w, h, at: out.into_inner().unwrap() }
+    }
+
+    pub fn look(&self, d: V3) -> V3 {
+        if d.y <= 0.0 {
+            return V3::ZERO;
+        }
+        let a = d.x.atan2(d.z);
+        let a = if a < 0.0 { a + TAU } else { a };
+        let x = a / TAU * self.w as f32 - 0.5;
+        let y = (d.y.min(1.0).asin() / (PI * 0.5) * self.h as f32 - 0.5).max(0.0);
+        let (fx, fy) = (x.floor(), y.floor());
+        let (u, v) = (x - fx, y - fy);
+        let i = (fx as i32 + self.w as i32) as usize % self.w;
+        let k = (i + 1) % self.w;
+        let j = (fy as usize).min(self.h - 1);
+        let l = (j + 1).min(self.h - 1);
+        let p = |i: usize, j: usize| self.at[j * self.w + i];
+        p(i, j).lerp(p(k, j), u).lerp(p(i, l).lerp(p(k, l), u), v)
+    }
+
+    /// The mean of it all, which colours the snow.
+    pub fn mean(&self) -> V3 {
+        let mut s = V3::ZERO;
+        let mut n = 0.0;
+        for j in (0..self.h).step_by(4) {
+            let up = ((j as f32 + 0.5) / self.h as f32 * PI * 0.5).cos();
+            for i in (0..self.w).step_by(4) {
+                s += self.at[j * self.w + i] * up;
+                n += up;
+            }
+        }
+        s * (1.0 / n)
+    }
+}
+
+/// The moon's face, from its middle in radii.
+fn face(u: f32, v: f32) -> V3 {
+    let r2 = u * u + v * v;
+    let z = (1.0 - r2).max(0.0).sqrt();
+    let p = v3(u * 1.25 + 0.4, v * 1.25, z * 1.25);
+    let plains = step(-0.02, 0.26, fbm(p * 1.3 + v3(3.1, 0.7, 1.9), 5));
+    let fine = fbm(p * 5.0, 4);
+    v3(1.0, 0.955, 0.86) * ((1.0 - 0.38 * plains) * (0.94 + 0.16 * fine) * (0.72 + 0.28 * z))
+}
+
+/// Everything behind the world in a direction, but the stars. `eye` is where the lens looks and how bright the moon is in the
+/// picture: there it stays round and shows its face, while a wide lens would draw it out to an egg near the edge. What
+/// mirrors the sky sees a plain bright disc.
+pub fn look(d: V3, dome: &Dome, veil: f32, eye: Option<(V3, f32)>) -> V3 {
+    let mut c = air(d);
+    // The milky way leans over the valley.
+    let pole = v3(0.62, 0.38, 0.69).unit();
+    let off = d.dot(pole);
+    if off.abs() < 0.42 && d.y > 0.0 {
+        let band = (-off * off * 34.0).exp();
+        let dust = fbm(d * 6.5 + v3(2.0, 0.0, 5.0), 4);
+        let lane = step(0.02, 0.22, fbm(d * 9.0 + v3(7.0, 1.0, 0.0), 4) + 0.10 - off.abs() * 0.8);
+        c += v3(0.62, 0.60, 0.88) * (0.085 * band * (0.72 + 1.5 * dust).max(0.0) * (1.0 - 0.72 * lane) * step(0.05, 0.4, d.y));
+    }
+    let lights = dome.look(d);
+    c += lights;
+    let m = d.dot(MOON);
+    if m > 0.80 {
+        let away = (1.0 - m).max(0.0);
+        c += v3(0.50, 0.62, 0.95) * (0.30 * (-away * 95.0).exp() + 0.085 * (-away * 16.0).exp());
+        const SIZE: f32 = 0.040;
+        if away < SIZE * SIZE * 0.60 {
+            let right = MOON.cross(V3::UP).unit() * -1.0;
+            let up = right.cross(MOON).unit() * -1.0;
+            let (u, v) = match eye {
+                Some((f, _)) => {
+                    // The same circle in the plane of the picture.
+                    let k = MOON.dot(f);
+                    let q = d * (1.0 / d.dot(f)) - MOON * (1.0 / k);
+                    let r = (right - f * right.dot(f)).unit();
+                    (q.dot(r) * k / SIZE, q.dot(r.cross(f)) * k / SIZE)
+                }
+                None => (d.dot(right) / SIZE, d.dot(up) / SIZE),
+            };
+            let r = (u * u + v * v).sqrt();
+            if r < 1.03 {
+                c = c.lerp(face(u, v) * eye.map_or(3.6, |e| e.1), step(1.03, 0.97, r));
+            }
+        }
+    }
+    // Thin clouds, lit by the moon.
+    if veil > 0.0 && d.y > 0.02 {
+        let p = v3(d.x / (d.y + 0.12), 1.0, d.z / (d.y + 0.12));
+        let n = fbm(p * 0.8 + v3(veil, 0.0, 3.0), 5);
+        let k = step(0.02, 0.42, n) * step(0.03, 0.16, d.y) * 0.30;
+        c = c * (1.0 - 0.55 * k) + v3(0.105, 0.125, 0.215) * k * (0.6 + 2.4 * step(0.80, 1.0, m));
+    }
+    c
+}
+
+/// A star: where, how bright, and how it twinkles.
+#[derive(Clone, Copy)]
+pub struct Star {
+    pub way: V3,
+    pub glow: V3,
+    pub pace: f32,
+    pub phase: f32,
+}
+
+pub fn stars() -> Vec<Star> {
+    let mut dice = Dice::new(20261225);
+    let mut out = Vec::new();
+    while out.len() < 3400 {
+        let d = v3(dice.off(1.0), dice.unit(), dice.off(1.0));
+        let l = d.length();
+        if l > 1.0 || l < 0.1 || d.y / l < 0.03 {
+            continue;
+        }
+        let big = dice.unit().powf(11.0);
+        let tint = V3::ONE.lerp(if dice.unit() < 0.45 { v3(1.0, 0.78, 0.52) } else { v3(0.60, 0.76, 1.0) }, dice.unit() * 0.85);
+        out.push(Star { way: d * (1.0 / l), glow: tint * (0.35 + 9.0 * big), pace: dice.between(2.0, 7.0), phase: dice.unit() * TAU });
+    }
+    out
+}

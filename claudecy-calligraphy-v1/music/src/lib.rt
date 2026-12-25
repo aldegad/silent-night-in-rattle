@@ -1,0 +1,52 @@
+//! The film's sound, made sample by sample: a celesta plays "Deck the Halls", an old Welsh tune, while a light writes; a
+//! harp, bells, sleigh bells and strings come in as the village wakes. The pen has a sound of its own, and so has every
+//! window that lights up.
+//!
+//! No sound here was ever recorded. Whatever rings is a sum of sines that die away, each with its own pitch and its own
+//! time; strings are sums of harmonics with a player's unsteady hand; sparks and air are noise and chance, filtered.
+#![dialect(Rust)]
+
+mod filter;
+mod magic;
+mod master;
+mod mix;
+mod ring;
+mod score;
+mod space;
+mod strings;
+mod wave;
+
+pub use master::{loudness, true_peak};
+pub use mix::{film, stems, Stems};
+pub use wave::wav;
+
+/// Left and right, sample by sample, from -1 to 1.
+pub type Track = Vec<[f32; 2]>;
+
+/// Samples to a second.
+pub const SPEED: usize = 48_000;
+
+pub fn samples() -> usize {
+    (story::LENGTH as f64 * SPEED as f64) as usize
+}
+
+pub fn silence() -> Track {
+    vec![[0.0; 2]; samples()]
+}
+
+/// From decibels to a factor.
+pub fn db(x: f64) -> f64 {
+    (x * 0.115_129_254_649_702_3).exp()
+}
+
+/// Zero before `a`, one after `b`, and smooth between.
+pub fn rise(a: f64, b: f64, t: f64) -> f64 {
+    if t <= a {
+        0.0
+    } else if t >= b {
+        1.0
+    } else {
+        let x = (t - a) / (b - a);
+        x * x * (3.0 - 2.0 * x)
+    }
+}

@@ -1,0 +1,33 @@
+//! sound OUT.wav [THREADS] [STEMS_FOLDER] : makes the film's sound, and tells how loud it is.
+#![dialect(Rust)]
+
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        println!("sound OUT.wav [THREADS] [STEMS_FOLDER]");
+        return;
+    }
+    let threads = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(6);
+    let begin = Instant::now();
+    let (whole, parts) = music::film(threads);
+    if let Err(e) = std::fs::write(&args[0], music::wav(&whole)) {
+        println!("{}: {e}", args[0]);
+        return;
+    }
+    println!("{:.1} s, {:.2} LUFS, {:.2} dBTP, made in {:.1} s", whole.len() as f64 / music::SPEED as f64, music::loudness(&whole), music::true_peak(&whole), begin.elapsed().as_secs_f64());
+    let line = |name: &str, x: &[[f32; 2]]| {
+        let row: Vec<String> = music::by_seconds(x).iter().map(|l| if *l < -70.0 { "  .".to_string() } else { format!("{:3.0}", l) }).collect();
+        println!("{name:>10} {}", row.join(" "));
+    };
+    line("whole", &whole);
+    for (name, x) in &parts {
+        line(name, x);
+        if let Some(folder) = args.get(2) {
+            if let Err(e) = std::fs::write(format!("{folder}/{name}.wav"), music::wav(x)) {
+                println!("{name}: {e}");
+            }
+        }
+    }
+}

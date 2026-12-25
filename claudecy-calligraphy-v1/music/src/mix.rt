@@ -1,0 +1,295 @@
+//! Puts it all together, in one hall.
+
+use crate::filter::{through, Biquad, Drift};
+use crate::ring;
+use crate::space::{answer_of_wood, convolve, echo, strength, Pair, Place, Wood};
+use crate::strings::{play, Desk};
+use crate::{db, magic, master, rise, score, silence, Track, SPEED};
+use maths::Dice;
+use pen::Ink;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The parts of the sound with their names, as they stand in the mix.
+pub type Stems = Vec<(String, Track)>;
+
+/// How loud the whole is, and where its peaks end.
+const LOUD: f64 = -15.5;
+const PEAK: f64 = -2.4;
+
+/// A hall of wood, not too large.
+const HALL: Place = Place {
+    ring: [1.7, 1.9, 2.0, 2.0, 1.9, 1.6, 1.2, 0.7],
+    tone: [-6.0, -2.5, -0.5, 0.0, 0.0, -1.5, -4.0, -9.0],
+    before: 0.018,
+    swell: 0.040,
+    walls: 18,
+    near: 0.45,
+    seed: 1862,
+};
+
+/// Does each of `n` jobs once, on some threads.
+fn share<T: Send>(n: usize, threads: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1).min(n) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let made = job(i);
+                done.lock().unwrap().push((i, made));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Adds `x`, as strongly as `gain` says from moment to moment.
+fn add(out: &mut Track, x: &Track, gain: impl Fn(f64) -> f64) {
+    let speed = SPEED as f64;
+    let mut g = gain(0.0);
+    for (i, block) in out.chunks_mut(32).enumerate() {
+        let from = i * 32;
+        let to = gain((from + 32) as f64 / speed);
+        for (k, o) in block.iter_mut().enumerate() {
+            let e = (g + (to - g) * k as f64 / 32.0) as f32;
+            o[0] += x[from + k][0] * e;
+            o[1] += x[from + k][1] * e;
+        }
+        g = to;
+    }
+}
+
+fn scaled(x: &Track, gain: impl Fn(f64) -> f64) -> Track {
+    let mut out = silence();
+    add(&mut out, x, gain);
+    out
+}
+
+/// Each side through the same filters.
+fn shaped(x: &Track, by: &[Biquad]) -> Track {
+    let mut row = [by.to_vec(), by.to_vec()];
+    x.iter().map(|s| [through(&mut row[0], s[0] as f64) as f32, through(&mut row[1], s[1] as f64) as f32]).collect()
+}
+
+/// Wood is louder at one tone than at the next. Whoever made the instrument has evened that out, though not all of it.
+fn evened(wood: &[Pair], straight: f64, key: f64) -> f64 {
+    strength(wood, straight, ring::pitch(key)).max(0.1).powf(-0.85)
+}
+
+/// The tune: a celesta all through, and small bells an octave above it from the second verse.
+fn tune() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1886);
+    let notes = score::tune();
+    for (b, _, key, level) in notes.iter() {
+        let t = story::beat_at(*b) + dice.between(-0.003, 0.008) as f64;
+        let f = 0.62 + 0.38 * score::force(*b);
+        ring::celesta(t, *key, level * f * db(dice.off(0.8) as f64), &mut dice).lay(&mut out, 1.0, -0.08);
+        ring::celesta(t + 0.004, key + 12.0, 0.34 * level * f, &mut dice).lay(&mut out, 1.0, -0.02);
+        if *b >= 32.0 {
+            // A third below, where the tune is broad.
+            let c = score::chord_at(*b);
+            let below = c.tones.iter().map(|k| k + 12.0).filter(|k| *k < key - 2.5).fold(0.0f64, |a, k| a.max(k));
+            if below > 0.0 {
+                ring::celesta(t + 0.006, below, 0.33 * level * f, &mut dice).lay(&mut out, 1.0, 0.06);
+            }
+        }
+    }
+    out
+}
+
+fn bells() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(2512);
+    for (b, long, key, level) in score::tune().into_iter().filter(|n| n.0 >= 16.0) {
+        let t = story::beat_at(b) + 0.002 + dice.off(0.003) as f64;
+        let f = score::force(b);
+        let g = if b >= 48.0 { 0.52 } else if b >= 32.0 { 0.30 } else { 0.27 };
+        ring::bell(t, key + 12.0, g * level * f, 0.9 + 0.35 * long.min(3.0), 0.55, &mut dice).lay(&mut out, 1.0, 0.20);
+        if b >= 48.0 {
+            ring::bell(t + 0.003, key + 24.0, 0.13 * level, 0.8, 0.4, &mut dice).lay(&mut out, 1.0, 0.30);
+        }
+    }
+    // The spark, and the last chord.
+    ring::bell(story::SPARK, 91.0, 0.55, 2.6, 0.8, &mut dice).lay(&mut out, 1.0, 0.0);
+    ring::glass(story::SPARK + 0.004, 96.0, 0.26, 0.004, 2.4, &mut dice).lay(&mut out, 1.0, 0.25);
+    ring::glass(story::SPARK + 0.10, 100.0, 0.14, 0.004, 2.0, &mut dice).lay(&mut out, 1.0, -0.3);
+    for (i, k) in [74.0, 78.0, 81.0, 86.0, 90.0, 93.0, 98.0f64].into_iter().enumerate() {
+        ring::bell(story::burst() + i as f64 * 0.012, k, 0.50 - 0.035 * i as f64, 3.2, 0.6, &mut dice).lay(&mut out, 1.0, 0.5 * (i as f64 * 2.2).sin());
+    }
+    // And after it, a few that fall like the last flakes.
+    for (b, k, l) in [(64.0, 98.0, 0.20), (64.6, 93.0, 0.18), (65.2, 90.0, 0.16), (65.9, 86.0, 0.15), (66.8, 98.0, 0.09f64)] {
+        ring::bell(story::beat_at(b), k, l, 2.4, 0.4, &mut dice).lay(&mut out, 1.0, 0.4 * (b * 3.0).sin());
+    }
+    out
+}
+
+fn harp() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1810);
+    let board = answer_of_wood(&Wood { low: 95.0, high: 6_000.0, modes: 70, q: 15.0, hill: 900.0, seed: 47 });
+    for (b, _, key, level) in score::harp() {
+        let mut s = ring::harp((story::beat_at(b) + dice.between(-0.005, 0.010) as f64).max(0.02), key, level * db(dice.off(1.2) as f64), &mut dice);
+        let g = evened(&board, 0.55, key);
+        s.at.iter_mut().for_each(|x| *x *= g);
+        s.lay(&mut out, 1.0, -0.42 + 0.36 * ((key - 58.0) / 18.0).max(-1.0).min(1.0));
+    }
+    let mut whole = convolve(&out, &board);
+    add(&mut whole, &out, |_| 0.55);
+    whole
+}
+
+/// Violins and basses without their bows: a short soft pluck, which the wood swallows at once.
+fn plucked() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1840);
+    let board = answer_of_wood(&Wood { low: 120.0, high: 5_000.0, modes: 60, q: 11.0, hill: 1_100.0, seed: 52 });
+    for (b, long, key, level) in score::plucked() {
+        for _ in 0..3 {
+            let mut s = ring::harp((story::beat_at(b) + dice.between(-0.007, 0.012) as f64).max(0.02), key + dice.off(0.04) as f64, 0.42 * level * db(dice.off(1.0) as f64), &mut dice);
+            let g = evened(&board, 0.35, key);
+            let ring = 0.13 + 0.10 * long;
+            for (i, x) in s.at.iter_mut().enumerate() {
+                *x *= g * (-(i as f64) / (ring * SPEED as f64)).exp();
+            }
+            s.lay(&mut out, 1.0, if key < 54.0 { 0.42 } else { -0.35 } + 0.2 * dice.off(1.0) as f64);
+        }
+    }
+    let mut whole = convolve(&out, &board);
+    add(&mut whole, &out, |_| 0.35);
+    whole
+}
+
+fn drum() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1791);
+    for (b, _, key, level) in score::drum() {
+        ring::drum(story::beat_at(b) + dice.off(0.004) as f64, key, level, &mut dice).lay(&mut out, 1.0, 0.16);
+    }
+    out
+}
+
+fn sleigh() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1857);
+    for (b, level) in score::sleigh() {
+        magic::shake(story::beat_at(b) + dice.off(0.005) as f64, level, &mut dice, &mut out);
+    }
+    out
+}
+
+/// A voice of the strings: how many desks, from where to where they sit, how far the hands shake, how bright they are
+/// when soft and when loud, their lowest tone, and how strong the voice is in the chord.
+const VOICES: [(usize, f64, f64, f64, f64, f64, f64, f64); 4] = [
+    (3, 0.20, 0.55, 4.0, 1_100.0, 2_600.0, 78.0, 1.00),
+    (3, 0.05, 0.40, 6.0, 2_400.0, 4_600.0, 160.0, 0.54),
+    (4, -0.44, 0.02, 7.0, 3_400.0, 6_600.0, 240.0, 0.48),
+    (5, -0.80, -0.26, 9.0, 3_900.0, 7_800.0, 268.0, 1.00),
+];
+
+fn desks() -> Vec<(usize, usize, Desk)> {
+    let mut out = Vec::new();
+    for (v, (n, left, right, shake, dark, bright, body, _)) in VOICES.into_iter().enumerate() {
+        for k in 0..n {
+            let x = k as f64 / (n - 1) as f64;
+            let pan = if left + right < 0.0 { right + (left - right) * x } else { left + (right - left) * x };
+            let body = body * (1.0 + 0.035 * ((k * 3 % 5) as f64 - 2.0));
+            out.push((v, k, Desk { players: 2, pan, shake, dark, bright, body, rosin: 0.17, light: false, seed: (v * 10 + k) as u64 + 160 }));
+        }
+    }
+    out
+}
+
+/// Every part at its place and its strength.
+pub fn stems(threads: usize) -> Stems {
+    let ink = Ink::new();
+    let stands = desks();
+    let voices = score::voices();
+    let mut unsteady = Drift::new(5, 0.4);
+    let sway: Vec<f64> = (0..story::LENGTH as usize * 10 + 11).map(|_| 1.0 + 0.05 * unsteady.next(SPEED / 10)).collect();
+    let beats: Vec<f64> = (0..story::LENGTH as usize * 10 + 11).map(|i| {
+        let t = i as f64 * 0.1;
+        let mut b = -4.0;
+        while story::beat_at(b + 0.05) < t && b < 80.0 {
+            b += 0.05;
+        }
+        b
+    }).collect();
+    let force = |t: f64| -> f64 {
+        let x = t * 10.0;
+        let i = (x as usize).min(sway.len() - 2);
+        let b = beats[i] + (beats[i + 1] - beats[i]) * (x - i as f64).min(1.0);
+        // They let the last chord go.
+        let end = 1.0 - rise(63.5, 67.0, b);
+        score::force(b) * end * (sway[i] + (sway[i + 1] - sway[i]) * (x - i as f64).min(1.0))
+    };
+    let others = 10;
+    let mut made = share(others + stands.len(), threads, |i| match i {
+        0 => vec![tune()],
+        1 => vec![bells()],
+        2 => vec![harp()],
+        3 => vec![drum()],
+        4 => vec![sleigh()],
+        5 => magic::pen(&ink),
+        6 => vec![magic::lamps()],
+        7 => vec![magic::air()],
+        8 => vec![magic::burst()],
+        9 => vec![plucked()],
+        _ => {
+            let (v, _, desk) = &stands[i - others];
+            vec![play(&voices[*v], desk, &force)]
+        }
+    });
+    let mut take = |i: usize| -> Vec<Track> { std::mem::take(&mut made[i]) };
+    let mut bowed = silence();
+    for (i, (v, row, _)) in stands.iter().enumerate() {
+        let g = VOICES[*v].7 * [1.30, 1.08, 0.90, 0.78, 0.68][*row];
+        add(&mut bowed, &take(others + i)[0], |_| 0.0150 * g);
+    }
+    // What makes a violin sound like a singer is taken down a little.
+    let strings = shaped(&bowed, &[Biquad::high(45.0, 0.7), Biquad::bell(420.0, 0.8, -2.0), Biquad::bell(1_050.0, 0.70, -5.0), Biquad::bell(4_200.0, 0.7, 3.0)]);
+    let (third, last) = (story::beat_at(32.0), story::beat_at(48.0));
+    let strings = scaled(&strings, |t| 0.72 * (1.0 - 0.10 * rise(last - 0.3, last, t)));
+    let tune = scaled(&take(0)[0], |t| 0.225 * (1.0 + 0.30 * rise(third - 0.5, third, t) + 0.34 * rise(last - 0.4, last, t)));
+    // The small bells are bright enough by themselves when everybody plays.
+    let softer = |x: &Track| shaped(x, &[Biquad::bell(6_500.0, 0.6, -5.5), Biquad::bell(11_000.0, 0.7, -4.5)]);
+    let bells = scaled(&softer(&take(1)[0]), |t| 0.150 * (1.0 - 0.22 * rise(last - 0.3, last, t) * (1.0 - rise(story::burst() - 0.1, story::burst(), t))));
+    let harp = scaled(&take(2)[0], |_| 0.150);
+    let drum = scaled(&take(3)[0], |_| 0.200);
+    let sleigh = scaled(&softer(&take(4)[0]), |_| 0.280);
+    let quill = take(5);
+    let hiss = scaled(&quill[0], |_| 0.052);
+    let grains = scaled(&quill[1], |_| 0.200);
+    let lamps = scaled(&softer(&take(6)[0]), |_| 0.130);
+    let air = scaled(&take(7)[0], |t| 0.010 * (1.0 - 0.35 * rise(1.5, 4.0, t)));
+    let burst = scaled(&take(8)[0], |_| 0.42);
+    let plucks = scaled(&take(9)[0], |_| 0.150);
+    let mut to_hall = silence();
+    for (x, g) in [(&tune, 0.42), (&bells, 0.50), (&harp, 0.38), (&plucks, 0.40), (&drum, 0.42), (&sleigh, 0.24), (&hiss, 0.30), (&grains, 0.60), (&lamps, 0.60), (&burst, 0.40)] {
+        add(&mut to_hall, x, |_| g);
+    }
+    let far = shaped(&strings, &[Biquad::bell(850.0, 0.7, -3.0), Biquad::bell(2_500.0, 0.9, -3.0)]);
+    add(&mut to_hall, &far, |_| 0.20);
+    let hall = shaped(&echo(&to_hall, &HALL), &[Biquad::high(110.0, 0.7)]);
+    let names = ["tune", "bells", "harp", "drum", "sleigh", "pen", "grains", "lamps", "air", "burst", "plucks", "strings", "hall"];
+    names.iter().map(|n| n.to_string()).zip([tune, bells, harp, drum, sleigh, hiss, grains, lamps, air, burst, plucks, strings, hall]).collect()
+}
+
+/// The whole sound of the film.
+pub fn film(threads: usize) -> (Track, Stems) {
+    let parts = stems(threads);
+    let mut out = silence();
+    for (_, p) in &parts {
+        add(&mut out, p, |_| 1.0);
+    }
+    let end = story::LENGTH as f64;
+    let mut open = scaled(&out, |t| rise(0.0, 0.12, t) * (1.0 - rise(end - 2.1, end - 0.02, t)));
+    master::finish(&mut open, LOUD, PEAK);
+    (open, parts)
+}

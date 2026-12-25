@@ -1,0 +1,53 @@
+//! Vectors, chance and noise: the arithmetic that every other crate of the film uses.
+#![dialect(Rust)]
+
+pub mod noise;
+pub mod rand;
+mod simd;
+pub mod vec3;
+
+pub use noise::{fbm, noise3, ridged};
+pub use rand::{hash2, hash3, hash_u32, unit_of, Dice};
+pub use vec3::{v3, V3};
+
+pub const PI: f32 = 3.141_592_7;
+pub const TAU: f32 = 6.283_185_5;
+
+#[inline(always)]
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+pub fn sat(x: f32) -> f32 {
+    clamp(x, 0.0, 1.0)
+}
+
+#[inline(always)]
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Zero below `a`, one above `b`, and smooth between them. `a` may be the greater one.
+#[inline(always)]
+pub fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a));
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A colour as it is written for screens, `0xrrggbb`, as light.
+pub fn hex(c: u32) -> V3 {
+    let f = |k: u32| light_of(((c >> k) & 255) as f32 / 255.0);
+    v3(f(16), f(8), f(0))
+}
+
+/// From a screen's value to light, both from 0 to 1.
+pub fn light_of(x: f32) -> f32 {
+    if x <= 0.040_45 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}

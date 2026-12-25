@@ -1,0 +1,160 @@
+//! Curves through a few places, as METAFONT draws them: John Hobby's rule finds, from the directions at the two ends, the
+//! curve that a hand would make between them.
+
+/// A place that the pen passes, in x-heights: to the right of the letter's start, and up from the line. `on` is the
+/// direction on arrival and `off` the one on leaving, in degrees, with 0 to the right and 90 up.
+#[derive(Clone, Copy)]
+pub struct Knot {
+    pub x: f32,
+    pub y: f32,
+    pub on: f32,
+    pub off: f32,
+    /// How hard the pen is pressed here, next to what its direction asks for.
+    pub press: f32,
+    /// The least half width here: a ball, which is round and soon over.
+    pub least: f32,
+    /// The least half width from here to where the next knot has its own.
+    pub body: f32,
+    /// The beat on which the pen is here, counted from the letter's stress. `ANY` if it doesn't matter.
+    pub beat: f32,
+    /// The pen comes down or lifts here in the air, and so the stroke runs out to a point.
+    pub tip: bool,
+}
+
+/// No direction is given: the circle through the neighbours tells it.
+pub const FREE: f32 = 1e9;
+pub const ANY: f32 = -1e9;
+
+pub const fn k(x: f32, y: f32) -> Knot {
+    Knot { x, y, on: FREE, off: FREE, press: 1.0, least: 0.0, body: 0.0, beat: ANY, tip: false }
+}
+
+pub const fn d(x: f32, y: f32, way: f32) -> Knot {
+    Knot { x, y, on: way, off: way, press: 1.0, least: 0.0, body: 0.0, beat: ANY, tip: false }
+}
+
+/// A corner.
+pub const fn c(x: f32, y: f32, on: f32, off: f32) -> Knot {
+    Knot { x, y, on, off, press: 1.0, least: 0.0, body: 0.0, beat: ANY, tip: false }
+}
+
+impl Knot {
+    pub const fn w(self, press: f32) -> Knot {
+        Knot { press, ..self }
+    }
+
+    pub const fn ball(self, least: f32) -> Knot {
+        Knot { least, ..self }
+    }
+
+    pub const fn b(self, body: f32) -> Knot {
+        Knot { body, ..self }
+    }
+
+    pub const fn t(self, beat: f32) -> Knot {
+        Knot { beat, ..self }
+    }
+
+    pub const fn tip(self) -> Knot {
+        Knot { tip: true, ..self }
+    }
+}
+
+/// How far out the inner points of a curve lie.
+fn reach(a: f32, b: f32) -> f32 {
+    let (sa, ca) = a.sin_cos();
+    let (sb, cb) = b.sin_cos();
+    let up = 2.0 + 1.414_213_6 * (sa - sb / 16.0) * (sb - sa / 16.0) * (ca - cb);
+    up / (3.0 * (1.0 + 0.618_034 * ca + 0.381_966 * cb))
+}
+
+fn turned(a: f32) -> f32 {
+    let mut a = a;
+    while a > 3.141_592_7 {
+        a -= 6.283_185_5;
+    }
+    while a < -3.141_592_7 {
+        a += 6.283_185_5;
+    }
+    a
+}
+
+/// A sample of a curve: where, and how hard and how wide by what stands at the knots.
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    pub press: f32,
+    pub least: f32,
+}
+
+/// How wide a drop of this size still is so far from its middle, on the side where it hangs on the stroke.
+fn drop(size: f32, far: f32) -> f32 {
+    let x = (1.0 - far / (size * 2.5 + 1e-6)).max(0.0);
+    size * x * x * (3.0 - 2.0 * x)
+}
+
+/// Points close together along the whole path, and which of them each knot is.
+pub fn trace(knots: &[Knot], fine: f32) -> (Vec<Point>, Vec<usize>) {
+    let n = knots.len();
+    let rad = 0.017_453_292f32;
+    let mut on = vec![0.0f32; n];
+    let mut off = vec![0.0f32; n];
+    let chord = |i: usize| -> (f32, f32) {
+        let (dx, dy) = (knots[i + 1].x - knots[i].x, knots[i + 1].y - knots[i].y);
+        (dy.atan2(dx), (dx * dx + dy * dy).sqrt())
+    };
+    for i in 0..n {
+        if knots[i].on != FREE {
+            on[i] = knots[i].on * rad;
+            off[i] = knots[i].off * rad;
+        } else if i > 0 && i + 1 < n {
+            let ((a, la), (b, lb)) = (chord(i - 1), chord(i));
+            let psi = turned(b - a);
+            on[i] = a + psi.sin().atan2(lb / la + psi.cos());
+            off[i] = on[i];
+        }
+    }
+    // A free end bends as the other end does.
+    if knots[0].on == FREE {
+        off[0] = 2.0 * chord(0).0 - on[1];
+    }
+    if knots[n - 1].on == FREE {
+        on[n - 1] = 2.0 * chord(n - 2).0 - off[n - 2];
+    }
+    let mut out = Vec::new();
+    let mut at = vec![0usize; n];
+    for i in 0..n - 1 {
+        let (a, b) = (knots[i], knots[i + 1]);
+        let (way, long) = chord(i);
+        if long < 1e-5 {
+            at[i + 1] = out.len();
+            continue;
+        }
+        let (theta, phi) = (turned(off[i] - way), turned(way - on[i + 1]));
+        let (p, q) = (reach(theta, phi) * long, reach(phi, theta) * long);
+        let (s0, c0) = off[i].sin_cos();
+        let (s1, c1) = on[i + 1].sin_cos();
+        let (ux, uy) = (a.x + c0 * p, a.y + s0 * p);
+        let (vx, vy) = (b.x - c1 * q, b.y - s1 * q);
+        let steps = ((long * 1.25 / fine) as usize).max(4);
+        for j in 0..steps {
+            let t = j as f32 / steps as f32;
+            let s = 1.0 - t;
+            let (k0, k1, k2, k3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+            let e = t * t * (3.0 - 2.0 * t);
+            out.push(Point {
+                x: k0 * a.x + k1 * ux + k2 * vx + k3 * b.x,
+                y: k0 * a.y + k1 * uy + k2 * vy + k3 * b.y,
+                press: a.press + (b.press - a.press) * e,
+                // A ball hangs on the stroke like a drop.
+                least: drop(a.least, t * long).max(drop(b.least, s * long))
+                    .max(a.body + (b.body - a.body) * e),
+            });
+        }
+        at[i + 1] = out.len();
+    }
+    let e = knots[n - 1];
+    out.push(Point { x: e.x, y: e.y, press: e.press, least: e.least.max(e.body) });
+    (out, at)
+}

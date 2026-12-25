@@ -1,0 +1,102 @@
+//! A log cabin with a thick roof of snow.
+
+use crate::sheet::{cell, Cell};
+use maths::{fbm, hash2, hex, noise3, step, unit_of, v3, V3};
+
+#[derive(Clone, Copy)]
+pub struct Cabin {
+    /// The middle of its floor, its size, and 1 or -1 for which way it is turned.
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub turn: f32,
+    pub seed: u32,
+}
+
+/// The two windows, from the left: where they begin, in the cabin's own measure. They are 24 by 26.
+pub const PANES: [f32; 2] = [-34.0, 12.0];
+
+impl Cabin {
+    pub fn at(&self, x: f32, y: f32) -> Option<Cell> {
+        let (u, v) = ((x - self.x) / (self.size * self.turn), (y - self.y) / self.size);
+        if u.abs() > 74.0 || v < -122.0 || v > 6.0 {
+            return None;
+        }
+        let q = self.seed as f32;
+        let a = u.abs();
+        let side = self.turn;
+        // The roof's snow, with a swell and with icicles at its eaves.
+        let swell = 1.6 * noise3(v3(u * 0.09, q, 1.0));
+        let top = -113.0 + 63.0 * (a / 68.0).powf(1.12) + swell + 5.0 * step(60.0, 70.0, a);
+        let ice = {
+            let i = (u / 4.6).floor();
+            let r = unit_of(hash2(i as i32 as u32, self.seed));
+            let w = (u / 4.6 - i - 0.5).abs() * 2.0;
+            (3.0 + 9.0 * r * r) * (1.0 - w).max(0.0) * step(70.0, 62.0, a)
+        };
+        let below = -60.0 + 13.0 * (a / 68.0) * (a / 68.0) + 1.5 * noise3(v3(u * 0.14, q, 2.0));
+        if a < 71.0 && v > top && v < below {
+            let h = (v - top) / (below - top).max(1.0);
+            let white = hex(0xf4f2ff) * (1.0 - 0.34 * step(0.45, 1.0, h) + 0.05 * noise3(v3(u * 0.2, v * 0.2, q)));
+            return Some(cell(white, 1.0, side * (u / 68.0) * 0.7, -0.85 + 0.9 * step(0.5, 1.0, h), 1.0, 1.0));
+        }
+        if a < 70.0 && v >= below && v < below + ice {
+            return Some(cell(hex(0xcfd8ff), 0.85, 0.0, -0.1, 0.6, 1.0));
+        }
+        // The chimney.
+        if u > 21.0 && u < 43.0 && v > -121.0 && v < -109.0 + 1.5 * noise3(v3(u * 0.3, q, 4.0)) {
+            return Some(cell(hex(0xf7f5ff), 1.0, 0.0, -0.8, 1.0, 1.0));
+        }
+        if u > 24.0 && u < 40.0 && v > -112.0 && v < -70.0 {
+            let (row, off) = ((v / 5.0).floor(), if ((v / 5.0).floor() as i32) % 2 == 0 { 0.0 } else { 4.0 });
+            let joint = ((v / 5.0 - row) < 0.16) || (((u + off) / 8.0).fract().abs() < 0.10);
+            let stone = hex(0x3a2434) * (0.8 + 0.5 * unit_of(hash2(row as i32 as u32, ((u + off) / 8.0) as i32 as u32)));
+            return Some(cell(if joint { stone * 0.45 } else { stone }, 1.0, side * (u - 32.0) / 14.0, 0.0, 0.0, 1.0));
+        }
+        if a < 56.0 && v > -62.0 && v < 4.0 {
+            let shade = 1.0 - 0.62 * step(below + 13.0, below - 2.0, v);
+            // Glass, which is dark until somebody comes home.
+            for p in PANES {
+                let (i, j) = (u - p, v + 42.0);
+                if i > -3.0 && i < 27.0 && j > -3.0 && j < 29.5 {
+                    if i > 0.0 && i < 24.0 && j > 0.0 && j < 26.0 {
+                        let bar = (i - 12.0).abs() < 1.0 || (j - 12.5).abs() < 1.0;
+                        return Some(if bar { cell(hex(0x4a2c3c) * shade, 1.0, 0.0, 0.0, 0.0, 1.0) } else { cell(hex(0x1c1a36), 1.0, 0.0, 0.0, 0.0, 1.0) });
+                    }
+                    let sill = j > 26.0;
+                    let c = if sill { hex(0xf1eeff) } else { hex(0x6a4150) * shade };
+                    return Some(cell(c, 1.0, 0.0, if sill { -0.8 } else { 0.0 }, 0.0, 1.0));
+                }
+            }
+            if a < 8.5 && v > -36.0 {
+                let c = if a < 7.0 && v > -34.0 { hex(0x7a2f3c) * (0.85 + 0.25 * ((u / 3.5).fract().abs())) } else { hex(0x39202c) };
+                return Some(cell(c * shade, 1.0, 0.0, 0.0, 0.0, 1.0));
+            }
+            // Logs, whose ends show at the corners.
+            let (row, f) = (((v + 62.0) / 9.0).floor(), ((v + 62.0) / 9.0).fract());
+            let round = (f - 0.5) * 2.0;
+            let grain = 0.85 + 0.45 * fbm(v3(u * 0.05, v * 0.9, q + row), 3);
+            if a > 50.0 {
+                let (i, j) = ((a - 51.5) / 4.5, round);
+                if i * i + j * j > 1.0 {
+                    return if a < 52.0 { Some(cell(hex(0x1d1019), 1.0, 0.0, 0.0, 0.0, 1.0)) } else { None };
+                }
+                let rings = 0.85 + 0.25 * ((i * i + j * j).sqrt() * 14.0).sin();
+                return Some(cell(hex(0x8a5a56) * (rings * shade), 1.0, side * i, j * 0.7, 0.0, 1.0));
+            }
+            let c = hex(0x5b3646) * (grain * shade * (1.0 - 0.55 * round.abs().powf(3.0)));
+            return Some(cell(c, 1.0, 0.0, round * 0.75, 0.0, 1.0));
+        }
+        None
+    }
+
+    pub fn shadow(&self, x: f32, y: f32) -> f32 {
+        let (u, v) = ((x - self.x) / (self.size * 80.0), (y - self.y - 2.0) / (self.size * 12.0));
+        0.40 * (1.0 - (u * u + v * v).sqrt()).max(0.0)
+    }
+
+    /// A point of the cabin, by its own measure.
+    pub fn place(&self, u: f32, v: f32) -> V3 {
+        v3(self.x + u * self.size * self.turn, self.y + v * self.size, 0.0)
+    }
+}

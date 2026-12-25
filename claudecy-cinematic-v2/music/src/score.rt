@@ -1,0 +1,569 @@
+//! What is played. A bar of three beats takes one second, so times are bars and seconds at once.
+//!
+//! "Shchedryk" in G minor: its four notes (B flat, A, B flat, G), the same a third higher, the tune that comes down from
+//! the high G, and the run up from D. Then "We Wish You a Merry Christmas" in B flat, whose first line and last line are
+//! joined at the bar where both have the chord of B flat, so that the end falls on the last burst of light.
+
+use crate::strings::Held;
+use maths::Dice;
+
+/// A note: when, how long, its key as MIDI counts, and how strong it is.
+pub type Note = (f64, f64, f64, f64);
+
+/// A third of a second, and a sixth.
+pub const Q: f64 = 1.0 / 3.0;
+pub const E: f64 = 1.0 / 6.0;
+
+/// A chord: from when, its lowest tone, and four above it.
+#[derive(Clone, Copy)]
+pub struct Chord {
+    pub from: f64,
+    pub root: f64,
+    pub tones: [f64; 4],
+}
+
+const fn c(from: f64, root: f64, tones: [f64; 4]) -> Chord {
+    Chord { from, root, tones }
+}
+
+const CHORDS: [Chord; 46] = [
+    c(0.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(1.0, 34.0, [55.0, 58.0, 62.0, 67.0]),
+    // The village, the road, the sky: E flat, F, and home to G with the first letter.
+    c(2.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(3.0, 41.0, [53.0, 57.0, 60.0, 65.0]),
+    c(4.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(5.0, 41.0, [53.0, 58.0, 62.0, 65.0]),
+    c(6.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(6.5, 38.0, [54.0, 57.0, 60.0, 66.0]),
+    c(7.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(8.0, 41.0, [53.0, 58.0, 62.0, 65.0]),
+    c(9.0, 39.0, [55.0, 60.0, 63.0, 67.0]),
+    // Up by half tones, to where all the words flash.
+    c(10.0, 34.0, [55.0, 58.0, 62.0, 67.0]),
+    c(11.0, 36.0, [55.0, 60.0, 63.0, 67.0]),
+    c(12.0, 37.0, [55.0, 58.0, 61.0, 64.0]),
+    c(12.5, 38.0, [54.0, 57.0, 60.0, 66.0]),
+    c(13.0, 39.0, [55.0, 58.0, 62.0, 67.0]),
+    c(14.0, 38.0, [53.0, 58.0, 62.0, 65.0]),
+    c(15.0, 38.0, [54.0, 57.0, 60.0, 66.0]),
+    c(16.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(17.0, 41.0, [53.0, 58.0, 62.0, 65.0]),
+    c(18.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(19.0, 38.0, [55.0, 58.0, 62.0, 67.0]),
+    c(20.0, 38.0, [54.0, 57.0, 60.0, 66.0]),
+    c(21.0, 38.0, [54.0, 57.0, 62.0, 66.0]),
+    c(22.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(23.0, 38.0, [53.0, 58.0, 62.0, 65.0]),
+    c(24.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(25.5, 38.0, [54.0, 57.0, 62.0, 66.0]),
+    c(26.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(27.0, 38.0, [53.0, 58.0, 62.0, 65.0]),
+    c(28.0, 36.0, [55.0, 58.0, 60.0, 63.0]),
+    c(29.0, 41.0, [57.0, 60.0, 63.0, 65.0]),
+    c(30.0, 46.0, [53.0, 58.0, 62.0, 65.0]),
+    c(31.0, 39.0, [55.0, 58.0, 63.0, 67.0]),
+    c(32.0, 40.0, [55.0, 58.0, 60.0, 64.0]),
+    c(33.0, 41.0, [53.0, 57.0, 60.0, 65.0]),
+    c(34.0, 42.0, [54.0, 57.0, 60.0, 62.0]),
+    c(35.0, 43.0, [55.0, 58.0, 62.0, 67.0]),
+    c(36.0, 39.0, [55.0, 58.0, 60.0, 63.0]),
+    c(36.0 + 2.0 * Q, 41.0, [57.0, 60.0, 63.0, 65.0]),
+    c(37.0, 38.0, [53.0, 58.0, 62.0, 65.0]),
+    c(38.0, 43.0, [55.0, 58.0, 62.0, 65.0]),
+    c(39.0, 36.0, [55.0, 58.0, 60.0, 63.0]),
+    c(39.0 + 2.0 * Q, 41.0, [57.0, 60.0, 63.0, 65.0]),
+    c(40.0, 46.0, [53.0, 58.0, 62.0, 65.0]),
+    c(46.0, 46.0, [53.0, 58.0, 62.0, 65.0]),
+];
+
+pub fn chord_at(t: f64) -> Chord {
+    let mut now = CHORDS[0];
+    for c in CHORDS {
+        if c.from <= t + 1e-6 {
+            now = c;
+        }
+    }
+    now
+}
+
+/// The four notes that go round and round.
+fn round(b: f64, keys: [f64; 4]) -> [Note; 4] {
+    [(b, Q, keys[0], 1.0), (b + Q, E, keys[1], 0.66), (b + 0.5, E, keys[2], 0.82), (b + 2.0 * Q, Q, keys[3], 0.76)]
+}
+
+const LOW: [f64; 4] = [82.0, 81.0, 82.0, 79.0];
+const HIGH: [f64; 4] = [86.0, 84.0, 86.0, 82.0];
+
+/// A note of a third, two quavers, two more.
+fn down(b: f64, keys: [f64; 5]) -> [Note; 5] {
+    [(b, Q, keys[0], 1.0), (b + Q, E, keys[1], 0.75), (b + 0.5, E, keys[2], 0.86), (b + 2.0 * Q, E, keys[3], 0.80), (b + 5.0 * E, E, keys[4], 0.78)]
+}
+
+fn quavers(b: f64, keys: [f64; 6]) -> [Note; 6] {
+    let mut out = [(0.0, E, 0.0, 0.0); 6];
+    for (i, k) in keys.into_iter().enumerate() {
+        out[i] = (b + i as f64 * E, E, k, 0.72 + 0.05 * i as f64);
+    }
+    out
+}
+
+const RUN: [f64; 6] = [74.0, 76.0, 78.0, 79.0, 81.0, 82.0];
+const FROM_G: [f64; 5] = [91.0, 91.0, 91.0, 89.0, 87.0];
+const FROM_D: [f64; 5] = [86.0, 86.0, 86.0, 84.0, 82.0];
+const FROM_C: [f64; 5] = [84.0, 84.0, 84.0, 86.0, 84.0];
+
+fn lifted<const N: usize>(keys: [f64; N], by: f64) -> [f64; N] {
+    let mut out = keys;
+    for k in out.iter_mut() {
+        *k += by;
+    }
+    out
+}
+
+/// The carol's tune as the small bells play it, but for the two bars in which the picture is taken apart.
+pub fn carol() -> Vec<Note> {
+    let mut out = Vec::new();
+    for b in 0..12 {
+        out.extend(round(b as f64, LOW));
+    }
+    out.extend(quavers(12.0, lifted(RUN, 12.0)));
+    out.extend(round(13.0, HIGH));
+    out.extend(round(14.0, HIGH));
+    // Drawn in by the star: ever higher and ever faster.
+    let keys = [74.0, 76.0, 78.0, 79.0, 81.0, 82.0, 84.0, 86.0, 90.0];
+    let at = |i: usize| story::LEAP + (story::FALL - story::LEAP - 0.03) * (1.0 - (1.0 - i as f64 / 9.0).powf(1.7));
+    for (i, k) in keys.into_iter().enumerate() {
+        out.push((at(i), at(i + 1) - at(i), k, 0.70 + 0.05 * i as f64));
+    }
+    for b in 16..20 {
+        out.extend(round(b as f64, HIGH));
+    }
+    out.extend(quavers(20.0, RUN));
+    out.extend(quavers(21.0, lifted(RUN, 12.0)));
+    for b in [22.0, 26.0] {
+        out.extend(down(b, FROM_G));
+        out.extend(down(b + 1.0, FROM_D));
+    }
+    out.extend(down(28.0, FROM_C));
+    out.extend([(29.0, Q, 81.0, 0.9), (29.0 + Q, E, 84.0, 0.9), (29.5, E, 87.0, 1.0)]);
+    out
+}
+
+/// The carol's second line, which the violins put over the round as it grows.
+fn answer() -> Vec<Note> {
+    let mut out = Vec::new();
+    out.extend(down(7.0, lifted(FROM_G, -12.0)));
+    out.extend(down(8.0, lifted(FROM_D, -12.0)));
+    out.extend(down(9.0, lifted(FROM_C, -12.0)));
+    out
+}
+
+/// Under the last letters, and with the light that flies about the words, they climb: a half tone with each chord and a
+/// leap in each.
+fn climb(by: f64, level: f64) -> Vec<Held> {
+    [
+        (10.0, 10.0 + T, 74.0), (10.0 + T, 11.0, 79.0), (11.0, 11.0 + T, 75.0), (11.0 + T, 12.0, 79.0),
+        (12.0, 12.0 + Q, 76.0), (12.0 + Q, 12.5, 82.0), (12.5, 12.0 + T, 78.0), (12.0 + T, 12.0 + 5.0 * E, 81.0), (12.0 + 5.0 * E, 13.0, 84.0f64),
+    ]
+    .into_iter()
+    .map(|(from, to, key)| Held { from, to, key: key + by, level })
+    .collect()
+}
+
+/// In the version whose last song was approved, strings and horns rose by this many half tones while the star drew the
+/// light in. That sounded like a cry, and now they hold their chord. But it had carried their vibrations on by so many
+/// swings, and those are made up for in the silence before the blow: so the last song stays the same to the sample.
+pub fn bend(t: f64) -> f64 {
+    if t < story::GATHER || t > story::STRIKE - 0.012 {
+        return 0.0;
+    }
+    let x = ((t - story::GATHER) / (story::FALL - story::GATHER)).min(1.0);
+    8.0 * x * x * (0.35 + 0.65 * x)
+}
+
+/// The second song, in the octave in which it is sung.
+pub fn wish() -> Vec<Note> {
+    let mut out = vec![(30.0 - Q, Q, 65.0, 0.75)];
+    let five = |b: f64, k: [f64; 5]| [(b, Q, k[0], 1.0), (b + Q, E, k[1], 0.78), (b + 0.5, E, k[2], 0.80), (b + 2.0 * Q, E, k[3], 0.80), (b + 5.0 * E, E, k[4], 0.74)];
+    let three = |b: f64, k: [f64; 3]| [(b, Q, k[0], 1.0), (b + Q, Q, k[1], 0.80), (b + 2.0 * Q, Q, k[2], 0.84)];
+    out.extend(five(30.0, [70.0, 70.0, 72.0, 70.0, 69.0]));
+    out.extend(three(31.0, [67.0, 67.0, 67.0]));
+    out.extend(five(32.0, [72.0, 72.0, 74.0, 72.0, 70.0]));
+    out.extend(three(33.0, [69.0, 65.0, 65.0]));
+    out.extend(five(34.0, [74.0, 74.0, 75.0, 74.0, 72.0]));
+    out.extend([(35.0, Q, 70.0, 1.0), (35.0 + Q, Q, 67.0, 0.8), (35.0 + 2.0 * Q, E, 65.0, 0.75), (35.0 + 5.0 * E, E, 65.0, 0.75)]);
+    out.extend(three(36.0, [67.0, 72.0, 69.0]));
+    out.extend(three(37.0, [74.0, 72.0, 70.0]));
+    out.extend([(38.0, Q, 77.0, 1.0), (38.0 + Q, Q, 65.0, 0.8), (38.0 + 2.0 * Q, E, 65.0, 0.75), (38.0 + 5.0 * E, E, 65.0, 0.78)]);
+    out.extend(three(39.0, [67.0, 72.0, 69.0]));
+    out
+}
+
+/// A line from numbers: from when, to when, which key.
+fn held(notes: &[(f64, f64, f64)]) -> Vec<Held> {
+    notes.iter().map(|(a, b, k)| Held { from: *a, to: *b, key: *k, level: 1.0 }).collect()
+}
+
+fn tune_of(notes: &[Note], from: f64, to: f64, by: f64) -> Vec<Held> {
+    notes.iter().filter(|n| n.0 > from - 0.01 && n.0 < to - 0.01).map(|n| Held { from: n.0, to: n.0 + n.1, key: n.2 + by, level: 0.80 + 0.20 * n.3 }).collect()
+}
+
+const T: f64 = 2.0 * Q;
+
+/// The pen presses for the first time, and whatever ran up to it lets go.
+const FIRST: f64 = 4.0 + Q;
+
+/// Two bars make a line of the song: it swells to where the second begins, and eases.
+fn phrase(t: f64) -> f64 {
+    let x = ((t - 30.0) * 0.5 + 0.02).rem_euclid(1.0);
+    0.78 + 0.40 * (x * 3.141_592_653_589_793).sin()
+}
+
+/// High up on the string the same force is shrill, so they take it back.
+fn gentle(n: Held) -> Held {
+    Held { level: n.level * crate::db(-0.45 * (n.key - 84.0).max(0.0)), ..n }
+}
+
+/// The bowed strings: basses, cellos, violas, second and first violins.
+pub fn bows() -> [Vec<Held>; 5] {
+    let end = 43.8;
+    let bass = held(&[
+        (0.0, 1.0, 43.0), (1.0, 2.0, 34.0), (2.0, 3.0, 39.0), (3.0, 4.0, 41.0), (4.0, 5.0, 43.0), (5.0, 6.0, 41.0), (6.0, 6.5, 39.0), (6.5, 7.0, 38.0), (7.0, 8.0, 43.0), (8.0, 9.0, 41.0), (9.0, 10.0, 39.0),
+        (10.0, 11.0, 34.0), (11.0, 12.0, 36.0), (12.0, 12.5, 37.0), (12.5, 13.0, 38.0), (13.0, 14.0, 39.0), (14.0, 15.0, 38.0), (15.0, 16.0, 38.0), (16.0, 17.0, 43.0), (17.0, 18.0, 41.0), (18.0, 19.0, 39.0),
+        (19.0, 20.0, 38.0), (20.0, 20.5, 38.0), (20.5, 21.0, 38.0), (21.0, 21.5, 38.0), (21.5, 22.0, 38.0), (22.0, 23.0, 39.0), (23.0, 24.0, 38.0), (24.0, 25.0, 43.0), (25.0, 25.5, 38.0), (25.5, 26.0, 38.0), (26.0, 27.0, 39.0), (27.0, 28.0, 38.0), (28.0, 29.0, 36.0),
+        (29.0, 29.97, 41.0), (30.0, 31.0, 46.0), (31.0, 32.0, 39.0), (32.0, 33.0, 40.0), (33.0, 34.0, 41.0), (34.0, 35.0, 42.0), (35.0, 36.0, 43.0), (36.0, 36.0 + T, 39.0), (36.0 + T, 37.0, 41.0),
+        (37.0, 38.0, 38.0), (38.0, 39.0, 43.0), (39.0, 39.0 + T, 36.0), (39.0 + T, 40.0, 41.0), (40.0, end, 34.0),
+    ]);
+    let (carol, wish) = (carol(), wish());
+    let mut cello = held(&[
+        (0.0, 1.0, 55.0), (1.0, 2.0, 58.0), (2.0, 3.0, 51.0), (3.0, 4.0, 53.0), (4.0, FIRST, 55.0),
+        (7.0, 8.0, 55.0), (8.0, 9.0, 53.0), (9.0, 10.0, 51.0), (10.0, 11.0, 46.0), (11.0, 12.0, 48.0), (12.0, 12.5, 49.0), (12.5, 13.0, 50.0),
+        (13.0, 14.0, 67.0), (14.0, 15.0, 65.0), (15.0, 15.5, 63.0), (15.5, 16.0, 62.0), (16.0, 17.0, 55.0), (17.0, 18.0, 53.0), (18.0, 19.0, 51.0), (19.0, 20.0, 50.0), (20.0, 21.0, 54.0), (21.0, 22.0, 57.0),
+        (22.0, 23.0, 58.0), (23.0, 24.0, 58.0), (24.0, 25.5, 55.0), (25.5, 26.0, 54.0), (26.0, 27.0, 58.0), (27.0, 28.0, 58.0), (28.0, 29.0, 55.0), (29.0, 29.62, 57.0),
+    ]);
+    // The second song begins with them, an octave below the violins. That is where it is warm.
+    cello.extend(tune_of(&wish, 29.6, 34.0, -12.0).into_iter().map(|n| Held { level: n.level * 1.9 * phrase(n.from), ..n }));
+    cello.extend(held(&[
+        (34.0, 34.0 + T, 62.0), (34.0 + T, 35.0, 66.0), (35.0, 35.0 + T, 67.0), (35.0 + T, 36.0, 65.0), (36.0, 37.0, 63.0), (37.0, 38.0, 65.0), (38.0, 39.0, 62.0), (39.0, 40.0, 63.0), (40.0, end, 53.0),
+    ]).into_iter().map(|n| Held { level: if n.from < 37.0 { 0.55 } else { 1.0 }, ..n }));
+    let viola = held(&[
+        (0.0, 1.0, 58.0), (1.0, 2.0, 62.0), (2.0, 3.0, 63.0), (3.0, 4.0, 60.0), (4.0, FIRST, 62.0),
+        (7.0, 8.0, 58.0), (8.0, 9.0, 58.0), (9.0, 10.0, 60.0), (10.0, 11.0, 58.0), (11.0, 12.0, 60.0), (12.0, 12.5, 61.0), (12.5, 13.0, 60.0), (13.0, 14.0, 62.0), (14.0, 15.0, 62.0), (15.0, 16.0, 60.0),
+        (16.0, 17.0, 62.0), (17.0, 18.0, 62.0), (18.0, 19.0, 58.0), (19.0, 20.0, 58.0), (20.0, 21.0, 60.0), (21.0, 22.0, 62.0), (22.0, 23.0, 63.0), (23.0, 24.0, 62.0), (24.0, 25.5, 62.0), (25.5, 26.0, 60.0), (26.0, 27.0, 63.0), (27.0, 28.0, 62.0), (28.0, 29.0, 60.0), (29.0, 29.97, 63.0),
+        (30.0, 31.0, 58.0), (31.0, 32.0, 58.0), (32.0, 33.0, 58.0), (33.0, 34.0, 57.0), (34.0, 35.0, 60.0), (35.0, 36.0, 58.0), (36.0, 36.0 + T, 60.0), (36.0 + T, 37.0, 57.0), (37.0, 38.0, 58.0), (38.0, 39.0, 58.0), (39.0, 39.0 + T, 58.0),
+        (39.0 + T, 40.0, 57.0), (40.0, end, 62.0),
+    ]);
+    let mut second = held(&[
+        (0.0, 1.0, 62.0), (1.0, 2.0, 67.0), (2.0, 3.0, 67.0), (3.0, 4.0, 69.0), (4.0, FIRST, 70.0),
+        (7.0, 8.0, 67.0), (8.0, 9.0, 65.0), (9.0, 10.0, 63.0), (13.0, 14.0, 67.0), (14.0, 15.0, 65.0), (15.0, 16.0, 66.0), (16.0, 17.0, 70.0), (17.0, 18.0, 70.0), (18.0, 19.0, 70.0), (19.0, 20.0, 67.0),
+    ]);
+    second.extend(climb(-12.0, 1.15));
+    second.sort_by(|a, b| a.from.total_cmp(&b.from));
+    second.extend(tune_of(&carol, 20.0, 24.0, -12.0));
+    second.extend(held(&[(24.0, 25.5, 79.0), (25.5, 26.0, 78.0)]));
+    second.extend(tune_of(&carol, 26.0, 29.7, -12.0));
+    second.extend(held(&[(30.0, 31.0, 65.0), (31.0, 32.0, 63.0), (32.0, 33.0, 64.0), (33.0, 34.0, 60.0)]).into_iter().map(|n| Held { level: 0.55, ..n }));
+    second.extend(tune_of(&wish, 34.0, 40.0, 0.0));
+    second.extend(held(&[(40.0, end, 70.0)]));
+    // One line that goes up without a rest, with the light, to the first letter.
+    let mut first = held(&[(0.0, 1.0, 67.0), (1.0, 2.0, 70.0), (2.0, 2.5, 75.0), (2.5, 3.0, 79.0), (3.0, 3.0 + Q, 77.0), (3.0 + Q, 3.0 + T, 81.0), (3.0 + T, 4.0, 84.0), (4.0, FIRST, 86.0)]);
+    first.extend(tune_of(&answer(), 7.0, 10.0, 0.0).into_iter().map(|n| Held { level: n.level * 1.25, ..n }));
+    first.extend(climb(0.0, 1.15));
+    first.extend(held(&[(13.0, 14.0, 86.0), (14.0, 15.0, 86.0), (15.0, 16.0, 84.0)]));
+    first.extend(tune_of(&carol, 16.0, 24.0, 0.0).into_iter().map(gentle));
+    first.extend(held(&[(24.0, 25.5, 86.0), (25.5, 26.0, 86.0)]));
+    first.extend(tune_of(&carol, 26.0, 29.7, 0.0).into_iter().map(gentle));
+    // Low on the violin the tune has to be played out, or the middle voices cover it.
+    first.extend(tune_of(&wish, 29.6, 34.0, 0.0).into_iter().map(|n| Held { level: n.level * 2.8 * phrase(n.from), ..n }));
+    first.extend(tune_of(&wish, 34.0, 38.0, 12.0).into_iter().map(|n| Held { level: n.level * 1.35 * phrase(n.from), ..n }));
+    // Above the tune's last line they come down by steps.
+    first.extend(held(&[(38.0, 39.0, 89.0), (39.0, 39.0 + T, 87.0), (39.0 + T, 40.0, 84.0), (40.0, end, 86.0)]).into_iter().map(|n| Held { level: if n.from < 40.0 { 0.60 } else { 1.0 }, ..n }));
+    [bass, cello, viola, second, first]
+}
+
+/// How hard the bows press.
+pub fn bow(t: f64) -> f64 {
+    crate::along(&[
+        (0.0, 0.95), (0.35, 0.70), (0.95, 0.86), (1.6, 0.66), (2.0, 0.72), (3.0, 0.88), (3.4, 1.0), (4.30, 1.34), (4.37, 0.44), (6.9, 0.56), (7.0, 0.70), (9.0, 0.80), (10.0, 0.94), (11.0, 1.10), (12.0, 1.24), (12.95, 1.40), (13.0, 1.36), (13.7, 0.98), (14.9, 0.88), (15.14, 0.86), (15.69, 1.45), (15.703, 0.0), (15.985, 0.0), (16.0, 1.20), (19.9, 1.02), (20.0, 0.92),
+        (21.95, 1.25), (22.0, 1.25), (23.95, 1.12), (24.08, 1.10), (24.6, 0.76), (25.1, 0.56), (25.55, 0.72), (25.95, 1.20), (26.0, 1.30), (28.0, 1.20), (29.5, 1.30), (29.64, 0.88), (29.8, 0.64), (30.0, 0.50), (33.0, 0.56), (34.0, 0.68), (36.0, 0.82), (37.0, 0.98), (38.0, 1.12), (39.9, 1.40), (40.0, 1.36), (41.3, 0.92), (42.6, 0.48), (43.8, 0.16),
+    ], t)
+}
+
+/// Horns, trumpets, and trombones with a tuba below: each inner list is one player's line.
+pub fn horns() -> Vec<Vec<Held>> {
+    let (carol, wish) = (carol(), wish());
+    let mut lead = held(&[(0.0, 1.7, 67.0), (2.0, 3.0, 63.0), (3.0, 4.0, 65.0), (4.0, FIRST, 67.0)]);
+    lead.extend(climb(-12.0, 1.0));
+    lead.extend(held(&[(13.0, 14.0, 67.0), (14.0, 15.0, 65.0), (15.0, 15.5, 63.0), (15.5, 15.95, 62.0), (16.0, 17.0, 67.0), (17.0, 18.0, 65.0), (18.0, 19.0, 63.0), (19.0, 20.0, 62.0), (20.0, 21.0, 62.0), (21.0, 21.95, 66.0)]));
+    lead.extend(tune_of(&carol, 22.0, 23.9, -24.0));
+    lead.extend(tune_of(&carol, 26.0, 29.7, -24.0));
+    lead.extend(tune_of(&wish, 29.6, 34.0, -12.0));
+    lead.extend(held(&[(34.0, 35.0, 62.0), (35.0, 36.0, 62.0), (36.0, 36.0 + T, 63.0), (36.0 + T, 37.0, 60.0)]));
+    lead.extend(tune_of(&wish, 37.0, 40.0, -12.0));
+    lead.push(Held { from: 40.0, to: 43.4, key: 58.0, level: 1.0 });
+    let mut other = held(&[(0.0, 1.7, 62.0), (2.0, 3.0, 58.0), (3.0, 4.0, 60.0), (4.0, FIRST, 62.0), (10.0, 11.0, 58.0), (11.0, 12.0, 60.0), (12.0, 12.5, 58.0), (12.5, 13.0, 57.0), (13.0, 14.0, 58.0), (14.0, 15.0, 58.0), (15.0, 15.95, 57.0), (16.0, 17.0, 62.0), (17.0, 18.0, 58.0), (18.0, 19.0, 58.0), (19.0, 20.0, 55.0), (20.0, 21.0, 57.0), (21.0, 21.95, 60.0), (22.0, 23.0, 58.0), (23.0, 24.0, 53.0)]);
+    other.extend(held(&[(26.0, 27.0, 58.0), (27.0, 28.0, 53.0), (28.0, 29.0, 55.0), (29.0, 29.6, 60.0), (30.0, 31.0, 53.0), (31.0, 32.0, 51.0), (32.0, 33.0, 52.0), (33.0, 34.0, 53.0), (34.0, 35.0, 57.0), (35.0, 36.0, 58.0), (36.0, 36.0 + T, 58.0), (36.0 + T, 37.0, 57.0), (37.0, 38.0, 58.0), (38.0, 39.0, 58.0), (39.0, 39.0 + T, 58.0), (39.0 + T, 40.0, 57.0), (40.0, 43.4, 53.0)]));
+    vec![lead.clone(), other.clone(), lead, other]
+}
+
+pub fn trumpets() -> Vec<Vec<Held>> {
+    let carol = carol();
+    let mut one = held(&[(12.0 + T, 13.0, 72.0), (13.0, 14.2, 74.0)]);
+    one.extend(tune_of(&carol, 16.0, 20.0, -12.0).into_iter().map(|n| Held { level: n.level * 1.45, ..n }));
+    one.extend(tune_of(&carol, 21.0, 23.9, -12.0));
+    one.extend(tune_of(&carol, 26.0, 29.7, -12.0));
+    let mut two = one.clone();
+    let mut three = one.clone();
+    // The last line of the song is theirs.
+    let line = tune_of(&wish(), 37.0, 40.0, 0.0);
+    one.extend(line.iter().map(|n| Held { level: n.level * 1.35, ..*n }));
+    one.extend(held(&[(40.0, 42.6, 82.0)]));
+    two.extend(line);
+    two.extend(held(&[(40.0, 42.6, 77.0)]));
+    three.extend(held(&[(40.0, 42.6, 74.0)]));
+    vec![one, two, three]
+}
+
+pub fn trombones() -> Vec<Vec<Held>> {
+    let end = 43.0;
+    vec![
+        held(&[(0.0, 1.6, 58.0), (11.0, 12.0, 55.0), (12.0, 12.5, 58.0), (12.5, 13.0, 57.0), (13.0, 14.4, 58.0), (16.0, 17.0, 55.0), (17.0, 18.0, 53.0), (18.0, 19.0, 51.0), (19.0, 20.0, 50.0), (20.0, 21.0, 57.0), (21.0, 21.95, 60.0), (22.0, 23.0, 63.0), (23.0, 23.9, 62.0), (26.0, 27.0, 63.0), (27.0, 28.0, 62.0), (28.0, 29.0, 60.0), (29.0, 29.6, 63.0), (37.0, 38.0, 62.0), (38.0, 39.0, 62.0), (39.0, 39.0 + T, 63.0), (39.0 + T, 40.0, 63.0), (40.0, end, 62.0)]),
+        held(&[(0.0, 1.6, 55.0), (11.0, 12.0, 51.0), (12.0, 12.5, 52.0), (12.5, 13.0, 54.0), (13.0, 14.4, 55.0), (16.0, 17.0, 55.0), (17.0, 18.0, 53.0), (18.0, 19.0, 51.0), (19.0, 20.0, 50.0), (20.0, 21.0, 54.0), (21.0, 21.95, 57.0), (22.0, 23.0, 58.0), (23.0, 23.9, 58.0), (26.0, 27.0, 58.0), (27.0, 28.0, 58.0), (28.0, 29.0, 55.0), (29.0, 29.6, 57.0), (37.0, 38.0, 58.0), (38.0, 39.0, 58.0), (39.0, 39.0 + T, 55.0), (39.0 + T, 40.0, 57.0), (40.0, end, 53.0)]),
+        held(&[(0.0, 1.6, 43.0), (11.0, 12.0, 36.0), (12.0, 12.5, 37.0), (12.5, 13.0, 38.0), (13.0, 14.0, 39.0), (14.0, 15.0, 38.0), (15.0, 15.95, 38.0), (16.0, 17.0, 43.0), (17.0, 18.0, 41.0), (18.0, 19.0, 39.0), (19.0, 20.0, 38.0), (20.0, 21.0, 38.0), (21.0, 21.95, 38.0), (22.0, 23.0, 39.0), (23.0, 23.9, 38.0), (26.0, 27.0, 39.0), (27.0, 28.0, 38.0), (28.0, 29.0, 36.0), (29.0, 29.6, 41.0), (37.0, 38.0, 38.0), (38.0, 39.0, 43.0), (39.0, 39.0 + T, 36.0), (39.0 + T, 40.0, 41.0), (40.0, end, 34.0)]),
+        held(&[(11.0, 12.0, 48.0), (12.0, 12.5, 49.0), (12.5, 13.0, 50.0), (13.0, 14.4, 51.0), (16.0, 17.0, 50.0), (17.0, 18.0, 46.0), (18.0, 19.0, 46.0), (19.0, 20.0, 43.0), (20.0, 21.0, 50.0), (21.0, 21.95, 50.0), (22.0, 23.0, 51.0), (23.0, 23.9, 50.0), (26.0, 27.0, 51.0), (27.0, 28.0, 50.0), (28.0, 29.0, 48.0), (29.0, 29.6, 53.0), (37.0, 38.0, 50.0), (38.0, 39.0, 50.0), (39.0, 39.0 + T, 48.0), (39.0 + T, 40.0, 53.0), (40.0, end, 46.0)]),
+    ]
+}
+
+/// The tune of the second song in its first six bars, for those who sing it under their breath: as it is, and for the last
+/// two of these bars an octave above.
+pub fn tender() -> [Vec<Held>; 2] {
+    let song = wish();
+    [0.0, 12.0].map(|up| tune_of(&song, if up > 0.0 { 34.0 } else { 29.6 }, 36.0, up).into_iter().map(|n| Held { level: n.level * phrase(n.from), ..n }).collect())
+}
+
+/// Where the works are laid bare the brass and the horns come down on one last chord, and let it die away.
+pub fn landing() -> [Vec<Vec<Held>>; 2] {
+    let one = |key: f64| held(&[(story::APART, story::APART + 1.45, key)]);
+    [vec![one(43.0), one(50.0), one(55.0)], vec![one(55.0), one(58.0), one(62.0), one(67.0)]]
+}
+
+/// The breath for that.
+pub fn landed(t: f64) -> f64 {
+    crate::along(&[(23.9, 1.0), (24.05, 1.10), (24.3, 0.92), (24.8, 0.70), (25.2, 0.46), (25.42, 0.16)], t)
+}
+
+/// How hard they blow.
+pub fn wind(t: f64) -> f64 {
+    crate::along(&[
+        (0.0, 1.15), (0.35, 0.80), (1.6, 0.35), (2.0, 0.40), (3.0, 0.62), (4.30, 1.02), (4.40, 0.40), (10.0, 0.50), (11.0, 0.78), (12.0, 0.98), (12.95, 1.22), (13.0, 1.28), (13.6, 0.80), (14.3, 0.52), (15.14, 0.52), (15.69, 1.20), (15.703, 0.0), (15.985, 0.0), (16.0, 1.08), (18.0, 0.92), (19.9, 0.95), (20.0, 0.62), (21.95, 1.12), (22.0, 1.12), (23.9, 1.05), (26.0, 1.20), (28.0, 1.10), (29.5, 1.20), (29.62, 0.50), (30.0, 0.40), (33.9, 0.44), (36.0, 0.55),
+        (37.0, 0.70), (38.0, 0.92), (39.9, 1.30), (40.0, 1.28), (41.5, 0.85), (43.4, 0.40),
+    ], t)
+}
+
+/// The choir: sopranos, altos, tenors, basses.
+pub fn voices() -> [Vec<Held>; 4] {
+    let end = 43.0;
+    [
+        held(&[
+            (0.0, 2.0, 74.0), (2.0, 3.0, 75.0), (3.0, 4.0, 77.0), (4.0, FIRST, 79.0), (11.0, 12.0, 75.0), (12.0, 12.5, 76.0), (12.5, 13.0, 78.0), (13.0, 14.0, 79.0), (14.0, 15.0, 77.0), (15.0, 15.9, 74.0), (16.0, 17.0, 79.0), (17.0, 18.0, 77.0), (18.0, 19.0, 75.0), (19.0, 20.0, 74.0), (20.0, 21.0, 74.0), (21.0, 21.95, 78.0), (22.0, 23.0, 79.0), (23.0, 24.0, 74.0), (24.0, 25.3, 74.0),
+            (26.0, 27.0, 79.0), (27.0, 28.0, 77.0), (28.0, 29.0, 75.0), (29.0, 29.97, 77.0), (30.0, 32.0, 70.0), (32.0, 33.0, 72.0), (33.0, 34.0, 72.0), (34.0, 35.0, 74.0), (35.0, 36.0, 74.0), (36.0, 36.0 + T, 72.0), (36.0 + T, 37.0, 72.0), (37.0, 38.0, 74.0),
+            (38.0, 39.0, 77.0), (39.0, 39.0 + T, 79.0), (39.0 + T, 40.0, 81.0), (40.0, end, 82.0),
+        ]),
+        held(&[
+            (0.0, 3.0, 70.0), (3.0, 4.0, 72.0), (4.0, FIRST, 74.0), (11.0, 12.0, 72.0), (12.0, 12.5, 70.0), (12.5, 13.0, 72.0), (13.0, 14.0, 74.0), (14.0, 15.0, 74.0), (15.0, 15.9, 72.0), (16.0, 17.0, 74.0), (17.0, 18.0, 74.0), (18.0, 19.0, 70.0), (19.0, 20.0, 70.0), (20.0, 21.0, 69.0), (21.0, 21.95, 72.0), (22.0, 23.0, 75.0), (23.0, 24.0, 70.0), (24.0, 25.3, 70.0),
+            (26.0, 27.0, 75.0), (27.0, 28.0, 74.0), (28.0, 29.0, 72.0), (29.0, 29.97, 72.0), (30.0, 31.0, 65.0), (31.0, 33.0, 67.0), (33.0, 34.0, 65.0), (34.0, 35.0, 66.0), (35.0, 36.0, 67.0), (36.0, 36.0 + T, 67.0), (36.0 + T, 37.0, 69.0), (37.0, 38.0, 70.0),
+            (38.0, 39.0, 74.0), (39.0, 40.0, 75.0), (40.0, end, 77.0),
+        ]),
+        held(&[
+            (0.0, 2.0, 62.0), (2.0, 3.0, 67.0), (3.0, 4.0, 65.0), (4.0, FIRST, 70.0), (11.0, 12.0, 63.0), (12.0, 12.5, 64.0), (12.5, 13.0, 66.0), (13.0, 14.0, 67.0), (14.0, 15.0, 65.0), (15.0, 15.9, 66.0), (16.0, 17.0, 67.0), (17.0, 18.0, 65.0), (18.0, 19.0, 67.0), (19.0, 20.0, 67.0), (20.0, 21.0, 66.0), (21.0, 21.95, 69.0), (22.0, 23.0, 70.0), (23.0, 24.0, 65.0), (24.0, 25.3, 67.0),
+            (26.0, 27.0, 70.0), (27.0, 28.0, 65.0), (28.0, 29.0, 67.0), (29.0, 29.97, 69.0), (37.0, 38.0, 65.0),
+            (38.0, 39.0, 70.0), (39.0, 39.0 + T, 70.0), (39.0 + T, 40.0, 72.0), (40.0, end, 74.0),
+        ]),
+        held(&[
+            (0.0, 2.0, 55.0), (2.0, 3.0, 51.0), (3.0, 4.0, 53.0), (4.0, FIRST, 55.0), (11.0, 12.0, 48.0), (12.0, 12.5, 49.0), (12.5, 13.0, 50.0), (13.0, 14.0, 51.0), (14.0, 15.0, 50.0), (15.0, 15.9, 50.0), (16.0, 17.0, 55.0), (17.0, 18.0, 53.0), (18.0, 19.0, 51.0), (19.0, 20.0, 50.0), (20.0, 21.95, 50.0), (22.0, 23.0, 51.0), (23.0, 24.0, 50.0), (24.0, 25.3, 55.0),
+            (26.0, 27.0, 51.0), (27.0, 28.0, 50.0), (28.0, 29.0, 48.0), (29.0, 29.97, 53.0), (37.0, 38.0, 50.0),
+            (38.0, 39.0, 55.0), (39.0, 39.0 + T, 48.0), (39.0 + T, 40.0, 53.0), (40.0, end, 46.0),
+        ]),
+    ]
+}
+
+/// How open they sing: softly on a round vowel, and with open mouths when it grows.
+pub fn breath(t: f64) -> f64 {
+    crate::along(&[
+        (0.0, 0.62), (0.95, 1.0), (1.6, 0.52), (2.0, 0.50), (3.3, 0.78), (4.28, 1.12), (4.36, 0.30), (10.9, 0.30), (11.0, 0.52), (12.0, 0.86), (12.95, 1.20), (13.0, 1.24), (13.7, 0.80), (15.14, 0.72), (15.69, 1.35), (15.703, 0.0), (15.985, 0.0), (16.0, 1.0), (19.9, 0.85), (20.0, 0.80), (21.95, 1.15), (22.0, 1.15), (24.1, 1.0), (24.7, 0.72), (25.3, 0.50), (25.6, 0.56), (25.95, 1.05), (26.0, 1.20), (28.0, 1.10), (29.6, 1.15), (30.0, 0.27), (33.0, 0.33), (36.0, 0.46),
+        (37.0, 0.66), (38.0, 0.98), (39.9, 1.35), (40.0, 1.35), (41.2, 0.90), (42.4, 0.45), (43.0, 0.25),
+    ], t)
+}
+
+/// The harp: the round an octave down, broken chords, and runs into the great bars.
+pub fn harp() -> Vec<Note> {
+    let mut out: Vec<Note> = Vec::new();
+    let mut run = |from: f64, to: f64, low: i32, high: i32, scale: &[i32], level: f64| {
+        let keys: Vec<i32> = (low..=high).filter(|k| scale.contains(&(k % 12))).collect();
+        for (i, k) in keys.iter().enumerate() {
+            let x = i as f64 / keys.len() as f64;
+            out.push((from + (to - from) * x.powf(0.88), 1.0, *k as f64, level * (0.45 + 0.55 * x)));
+        }
+    };
+    let minor = [7, 9, 10, 0, 2, 3, 6];
+    let flat = [10, 0, 2, 3, 5, 7, 9];
+    // Three runs, each from higher up and each longer, to the first letter.
+    run(1.30, 1.97, 55, 87, &[7, 10, 2], 0.42);
+    run(2.25, 2.97, 58, 91, &[3, 7, 10], 0.46);
+    run(3.30, 4.31, 53, 98, &[5, 7, 9, 10, 0, 2, 3], 0.66);
+    run(10.72, 11.05, 55, 82, &minor, 0.34);
+    run(12.35, 12.97, 50, 94, &minor, 0.60);
+    run(21.40, 21.97, 50, 94, &minor, 0.60);
+    run(25.45, 25.97, 50, 94, &minor, 0.60);
+    run(29.62, 29.98, 53, 89, &[5, 9, 0, 3], 0.45);
+    run(36.50, 36.98, 53, 89, &flat, 0.42);
+    run(39.30, 39.97, 46, 94, &flat, 0.62);
+    for n in carol().iter().filter(|n| n.0 < 13.0) {
+        out.push((n.0, n.1, n.2 - 12.0, 0.62 * n.3 * if n.0 < 2.0 { 1.15 } else { 0.85 + 0.02 * n.0 }));
+    }
+    for b in 0..13 {
+        let c = chord_at(b as f64);
+        out.push((b as f64, 2.0, c.root, 0.60));
+        out.push((b as f64, 2.0, c.root + 12.0, 0.45));
+    }
+    // Broken chords, up and down again.
+    for b in [13, 14, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] {
+        for i in 0..6 {
+            let t = b as f64 + i as f64 * E;
+            let c = chord_at(t + 0.01);
+            let key = [c.root + 12.0, c.tones[1], c.tones[2], c.tones[3], c.tones[1] + 12.0, c.tones[2] + 12.0][i];
+            out.push((t, 1.0, key, if i == 0 { 0.60 } else { 0.42 } * if b < 20 { 1.0 } else { 0.62 + 0.04 * (b - 30) as f64 }));
+        }
+    }
+    for (i, k) in [34.0, 46.0, 53.0, 58.0, 62.0, 65.0, 70.0, 74.0, 77.0, 82.0, 86.0f64].into_iter().enumerate() {
+        out.push((40.0 + i as f64 * 0.030, 6.0, k, 0.80));
+    }
+    out
+}
+
+/// Plucked strings: the low ones on the bar, the others after it.
+pub fn plucked() -> Vec<Note> {
+    let mut out = Vec::new();
+    for b in (1..13).chain(30..37) {
+        let t = b as f64;
+        let c = chord_at(t);
+        let f = if b < 4 { 0.95 } else if b < 13 { 0.80 + 0.03 * t } else { 0.55 };
+        out.push((t, 1.0, c.root, 0.95 * f));
+        out.push((t, 1.0, c.root + 12.0, 0.50 * f));
+        for i in [1.0, 2.0] {
+            let at = t + i * Q;
+            for k in &chord_at(at + 0.001).tones[1..] {
+                out.push((at, 0.6, *k, if i == 1.0 { 0.36 } else { 0.46 } * f));
+            }
+        }
+        if b < 13 {
+            out.push((t + 0.5, 0.5, chord_at(t + 0.501).root + 12.0, 0.55 * f));
+        }
+    }
+    out
+}
+
+/// Bows that are thrown at the string: quavers that drive on, with the weight on the first and the fourth of six.
+pub fn thrown() -> Vec<Note> {
+    let mut out = Vec::new();
+    let mut bar = |b: i32, level: f64, twice: bool| {
+        let n = if twice { 12 } else { 6 };
+        for i in 0..n {
+            let t = b as f64 + i as f64 / n as f64;
+            let c = chord_at(t + 0.001);
+            let heavy = i % (n / 2) == 0;
+            let l = level * if heavy { 1.0 } else if twice && i % 2 == 1 { 0.45 } else { 0.62 };
+            out.push((t, E, c.tones[1], l * 0.8));
+            out.push((t, E, c.tones[2], l));
+            if level > 0.5 {
+                out.push((t, E, c.tones[3], l * 0.9));
+            }
+            if heavy {
+                out.push((t, E, c.root + 12.0, l * 1.1));
+            }
+        }
+    };
+    // They run ahead with the light, make room for the chalk, and grow again.
+    for (b, level) in [(1, 0.40), (2, 0.52), (3, 0.66), (4, 0.30), (5, 0.32), (6, 0.36), (7, 0.44), (8, 0.50), (9, 0.56), (10, 0.66), (11, 0.80), (12, 0.92)] {
+        bar(b, level, b == 3 || b == 12);
+    }
+    for b in 16..24 {
+        bar(b, if b < 20 { 0.85 } else { 0.95 }, b >= 20);
+    }
+    for b in 26..29 {
+        bar(b, 1.0, true);
+    }
+    for b in 34..40 {
+        bar(b, 0.30 + 0.08 * (b - 34) as f64, false);
+    }
+    out
+}
+
+/// Kettledrums: the great bars, the beats between, and rolls that lead to them.
+pub fn drums() -> Vec<Note> {
+    let mut out: Vec<Note> = Vec::new();
+    out.push((0.0, 1.0, 43.0, 1.35));
+    out.push((0.0, 1.0, 38.0, 0.70));
+    for (t, w) in story::PRESSES {
+        let c = chord_at(t + 0.001);
+        // The bar has the weight, and the beats between only drive. The first press of all is an arrival.
+        let part = if t < FIRST + 0.01 { 0.95 } else if (t + 0.001) % 1.0 < 0.01 { 0.56 } else { 0.25 };
+        out.push((t, 0.6, c.root.max(38.0), part * w as f64 * (0.66 + 0.05 * t)));
+    }
+    // A pulse from the first bar on, which grows to the first letter, and another under the light that flies about the words.
+    for i in 1..13 {
+        let t = i as f64 * Q;
+        out.push((t, 0.6, chord_at(t + 0.001).root.max(38.0), if i % 3 == 0 { 0.62 } else { 0.27 } * (0.72 + 0.045 * i as f64)));
+    }
+    for i in 1..6 {
+        let t = 11.0 + i as f64 * Q;
+        out.push((t, 0.6, chord_at(t + 0.001).root.max(38.0), if i % 3 == 0 { 0.85 } else { 0.42 }));
+    }
+    out.push((13.0, 1.0, 39.0, 1.30));
+    out.push((13.0, 1.0, 46.0, 0.60));
+    out.push((14.0, 1.0, 38.0, 0.55));
+    for (t, k, l) in [
+        (16.0, 43.0, 1.35), (16.0 + T, 38.0, 0.62), (17.0, 41.0, 0.90), (17.0 + T, 38.0, 0.60), (18.0, 39.0, 0.92), (18.0 + T, 38.0, 0.62), (19.0, 38.0, 0.95), (19.0 + Q, 38.0, 0.55), (19.0 + T, 38.0, 0.70), (20.0, 38.0, 0.95),
+        (22.0, 39.0, 1.30), (22.0 + T, 39.0, 0.65), (23.0, 38.0, 1.0), (23.0 + Q, 38.0, 0.60), (23.0 + T, 38.0, 0.80), (24.0, 43.0, 1.15), (24.0, 38.0, 0.50), (26.0, 39.0, 1.40), (26.0 + T, 39.0, 0.70), (27.0, 38.0, 1.05), (27.0 + T, 38.0, 0.70), (28.0, 36.0, 1.05), (28.0 + T, 38.0, 0.7), (29.0, 41.0, 1.1),
+        (30.0, 46.0, 0.45), (33.0, 41.0, 0.40), (35.0, 43.0, 0.42), (37.0, 38.0, 0.70), (38.0, 43.0, 0.75), (39.0, 36.0, 0.80), (40.0, 46.0, 1.05), (40.0, 41.0, 0.75),
+    ] {
+        out.push((t, 1.0, k, l));
+    }
+    let mut dice = Dice::new(3);
+    for (from, to, key, most) in [(3.55, 4.31, 43.0, 0.55), (12.1, 12.96, 38.0, 0.85), (15.05, 15.68, 38.0, 0.70), (20.6, 21.95, 38.0, 0.80), (25.2, 25.95, 38.0, 0.80), (29.1, 29.6, 41.0, 0.75), (38.4, 39.95, 41.0, 0.85)] {
+        let mut t: f64 = from;
+        while t < to {
+            let x = (t - from) / (to - from);
+            out.push((t, 0.3, key, most * (0.16 + 0.84 * x * x) * (0.85 + 0.3 * dice.unit() as f64)));
+            t += 0.042 + 0.006 * dice.off(1.0) as f64;
+        }
+    }
+    out
+}
+
+/// Long tubes that are struck with a hammer.
+pub fn tubes() -> Vec<Note> {
+    vec![
+        (0.0, 2.0, 67.0, 0.8), (13.0, 2.0, 70.0, 1.0), (13.0, 2.0, 63.0, 0.6), (14.0, 2.0, 65.0, 0.6), (16.0, 2.0, 67.0, 1.0), (17.0, 2.0, 65.0, 0.8), (18.0, 2.0, 63.0, 0.8), (19.0, 2.0, 62.0, 0.8), (22.0, 2.0, 70.0, 1.0), (22.5, 2.0, 67.0, 0.7), (23.0, 2.0, 65.0, 0.8), (23.5, 1.0, 62.0, 0.6), (24.0, 2.0, 67.0, 0.9),
+        (26.0, 2.0, 70.0, 1.0), (26.5, 2.0, 67.0, 0.8), (27.0, 2.0, 65.0, 0.9), (27.5, 2.0, 62.0, 0.7), (28.0, 2.0, 63.0, 0.9), (28.5, 2.0, 60.0, 0.7), (29.0, 2.0, 65.0, 0.9), (37.0, 2.0, 65.0, 0.55), (38.0, 2.0, 70.0, 0.6), (39.0, 2.0, 63.0, 0.65),
+        (40.0, 5.0, 70.0, 1.0), (40.5, 5.0, 65.0, 0.7), (41.0, 5.0, 74.0, 0.65), (41.5, 5.0, 70.0, 0.5),
+    ]
+}
+
+/// The sleigh bells: when, and how hard they are shaken.
+pub fn sleigh() -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for b in (1..24).chain(26..40) {
+        let level = if b < 4 { 0.85 } else if b < 7 { 0.50 } else if b < 13 { 0.75 } else if b < 16 { 0.45 } else if b < 30 { 1.0 } else if b < 37 { 0.50 } else { 0.75 };
+        for (i, l) in [0.95, 0.26, 0.60, 0.42, 0.72, 0.30].into_iter().enumerate() {
+            let t = b as f64 + i as f64 * E;
+            if t > 29.55 && t < 30.0 {
+                continue;
+            }
+            out.push((t, l * level));
+        }
+    }
+    out.push((40.0, 1.2));
+    out
+}

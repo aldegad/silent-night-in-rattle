@@ -1,0 +1,409 @@
+//! One picture: the sky, the sheets of land with their lamps, the writing, Claudecy, the snow before it all; looked at a
+//! few times while the shutter is open, each time from a slightly different spot within the pixel.
+
+use crate::gold::{joined, met, shine, Met};
+use crate::lens::{beat_of, Lens, FAR};
+use crate::spots::{self, Spot};
+use crate::warmth::{Embers, Warmth};
+use maths::{hash3, lerp, noise3, sat, step, unit_of, v3, V3};
+use night::figure::TIP;
+use night::lamps::Lamp;
+use night::sky::{self, Star, MOON};
+use night::{Cell, Lands, Sheet};
+use pen::{Ink, Pen};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+pub struct World {
+    pub ink: Ink,
+    pub embers: Embers,
+    pub lands: Lands,
+    pub lamps: Vec<Lamp>,
+    pub stars: Vec<Star>,
+    pub moon: Sheet,
+    pub figure: Sheet,
+}
+
+/// How far the night has given way, from the start to the end.
+struct Mood {
+    /// The light on the land, and the sky's.
+    land: V3,
+    sky: f32,
+    moon: f32,
+    /// How bright the world is that the gold mirrors.
+    mirror: f32,
+    /// The light on her, and whether she is there at all.
+    her: V3,
+    there: f32,
+    /// How far the pen's light has come on its way to her.
+    near: f32,
+    /// How near the pen is to her finger.
+    close: f32,
+    flash: f32,
+    /// How much of the night's haze lies on her.
+    dusk: f32,
+}
+
+fn mood(t: f32) -> Mood {
+    let b = beat_of(t);
+    let since = t - story::burst() as f32;
+    let flash = if since > 0.0 { (-since / 0.40).exp() } else { 0.0 };
+    let open = step(0.0, 0.20, since);
+    let day = 0.02 + 0.05 * step(-3.0, 6.0, b) + 0.10 * step(8.0, 24.0, b) + 0.13 * step(26.0, 46.0, b) + 0.18 * step(48.0, 61.0, b) + 0.52 * open;
+    let land = v3(0.020, 0.030, 0.085).lerp(v3(0.50, 0.485, 0.80), day);
+    let sky = 0.26 + 0.14 * step(-3.0, 24.0, b) + 0.18 * step(26.0, 46.0, b) + 0.17 * step(48.0, 61.0, b) + 0.25 * open;
+    let up = step(51.0, 61.0, b);
+    Mood {
+        land,
+        sky,
+        moon: 0.55 * up * up + 0.45 * open,
+        mirror: 0.42 + 0.20 * step(8.0, 46.0, b) + 0.38 * step(50.0, 62.0, b),
+        // She stands in the violet of the night sky until the light comes to her.
+        her: v3(0.25, 0.20, 0.42).lerp(V3::ONE * 0.90, 0.30 * step(59.5, 62.0, b) + 0.70 * open),
+        near: step(54.0, 59.0, b) * (1.0 - open),
+        there: if b > 50.0 { 1.0 } else { 0.0 },
+        close: 0.16 + 0.84 * step(56.0, 61.8, b),
+        flash,
+        dusk: 1.0 - open,
+    }
+}
+
+/// How many pixels the camera moves over the page in one picture.
+pub fn pace(ink: &pen::Ink, t: f32) -> f32 {
+    let (was, will) = (Lens::new(ink, t - 0.5 / story::RATE as f32), Lens::new(ink, t + 0.5 / story::RATE as f32));
+    ((will.x - was.x) * (will.x - was.x) + (will.y - was.y) * (will.y - was.y)).sqrt() * 0.5 * (was.zoom + will.zoom)
+}
+
+/// A moment while the shutter is open.
+struct Moment {
+    t: f32,
+    lens: Lens,
+    pen: Pen,
+    jog: (f32, f32),
+    stars: Vec<Spot>,
+    distant: Vec<Spot>,
+    windows: Vec<Spot>,
+    bulbs: Vec<Spot>,
+    far: Vec<Spot>,
+    glints: Vec<Spot>,
+    front: Vec<Spot>,
+}
+
+/// The sky without its stars, worked out coarsely, for it has no edges.
+struct Dome {
+    at: Vec<V3>,
+}
+
+const DW: usize = 193;
+const DH: usize = 109;
+
+fn dome(lens: &Lens, m: &Mood, t: f32) -> Dome {
+    let mut at = Vec::with_capacity(DW * DH);
+    for j in 0..DH {
+        for i in 0..DW {
+            let way = lens.way(i as f32 * 10.0 - 960.0, j as f32 * 10.0 - 540.0);
+            let (x, y) = lens.meet(way, 30_000.0);
+            let d = ((x - MOON.0) * (x - MOON.0) + (y - MOON.1) * (y - MOON.1)).sqrt();
+            let a = sat(1.0 - d / 820.0);
+            let halo = v3(1.0, 0.62, 0.36) * (0.34 * a * a * a) + v3(1.0, 0.72, 0.46) * (0.16 * step(520.0, 330.0, d));
+            let c = sky::air(y) * m.sky + sky::aurora(x, y, t) * (0.25 + 0.75 * m.sky) + halo * m.moon;
+            at.push(c + v3(0.004, 0.005, 0.012));
+        }
+    }
+    Dome { at }
+}
+
+impl Dome {
+    #[inline(always)]
+    fn look(&self, x: f32, y: f32) -> V3 {
+        let u = maths::clamp((x + 960.0) * 0.1, 0.0, DW as f32 - 1.001);
+        let v = maths::clamp((y + 540.0) * 0.1, 0.0, DH as f32 - 1.001);
+        let (i, j) = (u as usize, v as usize);
+        let k = j * DW + i;
+        let (a, b) = (u - i as f32, v - j as f32);
+        self.at[k].lerp(self.at[k + 1], a).lerp(self.at[k + DW].lerp(self.at[k + DW + 1], a), b)
+    }
+}
+
+/// Puts small things into a few rows of a picture.
+fn strew(rows: &mut [V3], w: usize, y0: usize, scale: f32, jog: (f32, f32), spots: &[Spot]) {
+    let high = rows.len() / w;
+    let (mx, my) = (w as f32 * 0.5 - jog.0, w as f32 * 9.0 / 32.0 - jog.1);
+    for s in spots {
+        let reach = s.reach() + 1.0 / scale;
+        let (cx, cy) = (s.x * scale + mx, s.y * scale + my);
+        let (x0, x1) = ((cx - reach * scale).max(0.0), (cx + reach * scale + 1.0).min(w as f32));
+        let (a, b) = ((cy - reach * scale - y0 as f32).max(0.0), (cy + reach * scale + 1.0 - y0 as f32).min(high as f32));
+        if x0 >= x1 || a >= b {
+            continue;
+        }
+        for y in a as usize..b as usize {
+            let dy = ((y0 + y) as f32 + 0.5 - cy) / scale;
+            let row = &mut rows[y * w + x0 as usize..y * w + x1 as usize];
+            for (i, o) in row.iter_mut().enumerate() {
+                let dx = ((x0 as usize + i) as f32 + 0.5 - cx) / scale;
+                let k = s.at(dx, dy);
+                if k > 0.0 {
+                    *o = *o * (1.0 - s.hide * k.min(1.0)) + s.glow * k;
+                }
+            }
+        }
+    }
+}
+
+/// Hangs a sheet before what is already there.
+fn hang(rows: &mut [V3], w: usize, y0: usize, scale: f32, m: &Moment, sheet: &Sheet, light: V3, warm: &Warmth, gain: f32) {
+    let near = FAR / m.lens.zoom;
+    let foot = (sheet.deep + near) / (FAR + sheet.deep);
+    let wide = foot * (1.0 / scale).max(m.lens.blur(sheet.deep) * 1.5);
+    // Its crystals come out as it comes into focus.
+    let clear = step(1.75, 1.25, wide);
+    for (i, row) in rows.chunks_mut(w).enumerate() {
+        let py = ((y0 + i) as f32 + 0.5 + m.jog.1) / scale - 540.0;
+        // Above its top there is nothing.
+        let (_, ya) = m.lens.meet(m.lens.way(-960.0, py), sheet.deep);
+        let (_, yb) = m.lens.meet(m.lens.way(960.0, py), sheet.deep);
+        if ya.max(yb) < sheet.y0 - 2.0 {
+            continue;
+        }
+        for (x, o) in row.iter_mut().enumerate() {
+            let px = (x as f32 + 0.5 + m.jog.0) / scale - 960.0;
+            let (u, v) = m.lens.meet(m.lens.way(px, py), sheet.deep);
+            let c = sheet.look(u, v, wide).to_array();
+            if c[3] < 0.002 {
+                continue;
+            }
+            let k = 1.0 / c[3];
+            let glow = warm.fall(u, v, c[4] * k, c[5] * k) * gain;
+            let mut lit = light + glow;
+            if c[6] > 0.05 && clear > 0.0 {
+                // Here and there a crystal faces the light.
+                let (a, b) = ((u * 0.55).floor(), (v * 0.55).floor());
+                let h = hash3(a as i32 as u32, b as i32 as u32, 5);
+                if h & 255 < 5 {
+                    let wink = (m.t * (1.0 + unit_of(h) * 2.5) + unit_of(hash3(h, 1, 2)) * 6.28 + u * 0.02).sin();
+                    lit += (light * 0.7 + glow * 2.2) * (c[6] * step(0.55, 1.0, wink) * 2.2 * clear);
+                }
+            }
+            *o = *o * (1.0 - c[3]) + v3(c[0], c[1], c[2]) * lit;
+        }
+    }
+}
+
+fn write(rows: &mut [V3], w: usize, y0: usize, scale: f32, m: &Moment, world: &World, mood: &Mood) {
+    let since = m.t - story::burst() as f32;
+    let lit = if m.pen.down { 1.0 } else { 0.55 } + 2.5 * mood.flash;
+    for (i, row) in rows.chunks_mut(w).enumerate() {
+        let py = ((y0 + i) as f32 + 0.5 + m.jog.1) / scale - 540.0;
+        for (x, o) in row.iter_mut().enumerate() {
+            let px = (x as f32 + 0.5 + m.jog.0) / scale - 960.0;
+            let (u, v) = m.lens.meet(m.lens.way(px, py), 0.0);
+            let (one, two) = met(&world.ink, u, v, m.t);
+            if !one.any() {
+                continue;
+            }
+            let (out, mix) = if two.any() { joined(&one, &two) } else { (one.out, 0.0) };
+            if out < 0.0 {
+                let d = ((u - TIP.0) * (u - TIP.0) + (v - TIP.1) * (v - TIP.1)).sqrt();
+                let late = since - d / 1_500.0;
+                let wave = if late > 0.0 { 0.95 * (-late / 0.42).exp() } else { 0.0 };
+                *o = shine(&one, &two, mix, u, v, &m.pen, lit, mood.mirror, wave);
+                continue;
+            }
+            // Around the gold lies a dark red edge, thicker below, as if the letter had a body.
+            let around = |hit: &Met| -> (f32, f32, f32) {
+                let low = (hit.dx * 0.42 + hit.dy * 0.90) / (hit.dx * hit.dx + hit.dy * hit.dy).sqrt().max(1e-4);
+                let edge = (2.3 + 3.2 * low.max(0.0)) * step(0.05, 0.9, hit.age) * step(1.0, 6.0, hit.r).max(0.45);
+                (step(edge + 0.6, edge - 0.6, hit.out), 0.34 * step(12.5, 2.0, hit.out) * step(0.1, 1.0, hit.age), (-hit.age / 0.8).exp())
+            };
+            let (mut body, mut soft, mut warm) = around(&one);
+            if two.any() {
+                let (b, s, g) = around(&two);
+                warm = if b > body { g } else { warm };
+                body = body.max(b);
+                soft = soft.max(s);
+            }
+            let side = v3(0.085, 0.010, 0.013) * (0.35 + 0.65 * mood.mirror) + v3(0.50, 0.16, 0.030) * (0.55 * warm);
+            *o = (*o * (1.0 - soft)).lerp(side, body);
+        }
+    }
+}
+
+/// Her, as she was painted: only the light on her changes, and the rim that the writing's glow draws.
+fn stand(rows: &mut [V3], w: usize, y0: usize, scale: f32, m: &Moment, world: &World, mood: &Mood, warm: &Warmth) {
+    if mood.there <= 0.0 {
+        return;
+    }
+    let sheet = &world.figure;
+    let foot = 1.0 / m.lens.zoom;
+    for (i, row) in rows.chunks_mut(w).enumerate() {
+        let py = ((y0 + i) as f32 + 0.5 + m.jog.1) / scale - 540.0;
+        for (x, o) in row.iter_mut().enumerate() {
+            let px = (x as f32 + 0.5 + m.jog.0) / scale - 960.0;
+            let (u, v) = m.lens.meet(m.lens.way(px, py), 0.0);
+            if u < 1060.0 || u > 2170.0 {
+                continue;
+            }
+            // A soft dark veil parts her from the moon.
+            let veil = sheet.look(u - 2.0, v - 6.0, 26.0).to_array()[3];
+            if veil < 0.004 {
+                continue;
+            }
+            *o = *o * (1.0 - v3(0.52, 0.66, 0.50).luma() * 0.62 * sat(veil * 1.15) * 0.9);
+            let c = sheet.sharp(u, v, foot / scale);
+            if c[3] < 0.003 {
+                continue;
+            }
+            let (dx, dy) = (TIP.0 - u, TIP.1 - v);
+            let far = (dx * dx + dy * dy).sqrt().max(1.0);
+            let (dx, dy) = (dx / far, dy / far);
+            let k = 1.0 / c[3];
+            // Where a step towards the light leaves her outline, the light catches an edge.
+            let past = sheet.look(u + dx * 5.5, v + dy * 5.5, 4.5).to_array()[3];
+            let rim = sat(1.0 - past * 1.12) * c[3];
+            let w = warm.look(u, v);
+            let own = v3(c[0], c[1], c[2]);
+            let glow = v3(1.0, 0.66, 0.34) * (w[0] * 0.15 * mood.close + 0.12 * mood.flash);
+            // Behind her the moon draws a cooler rim, before she is lit.
+            let back = sat(1.0 - sheet.look(u + 3.0, v - 3.5, 4.0).to_array()[3] * 1.1) * c[3];
+            let (gx, gy) = (m.pen.x - u, m.pen.y - v);
+            let comes = v3(1.0, 0.76, 0.55) * (mood.near * 0.85 / (1.0 + (gx * gx + gy * gy) / (520.0 * 520.0)));
+            let mut p = own * (mood.her + glow + comes) + v3(0.010, 0.007, 0.024) * (c[3] * mood.dusk);
+            p += v3(1.0, 0.68, 0.36) * (rim * (0.60 * w[0] * (0.35 + 0.65 * mood.close) + 0.08 * mood.mirror) * (0.35 + 0.65 * own.luma() * k + 0.2));
+            p += v3(1.0, 0.80, 0.60) * (back * 0.16 * mood.moon);
+            *o = *o * (1.0 - c[3]) + p;
+        }
+    }
+}
+
+/// The light of one picture. `looks` is how many times it is looked at.
+pub fn expose(world: &World, frame: f32, w: usize, h: usize, looks: usize, threads: usize) -> Vec<V3> {
+    let scale = w as f32 / 1920.0;
+    let start = frame / story::RATE as f32;
+    let middle = start + 0.25 / story::RATE as f32;
+    let mood = mood(middle);
+    let mid = Lens::new(&world.ink, middle);
+    let dome = dome(&mid, &mood, middle);
+    let ink = &world.ink;
+    let on = |off: f32| world.embers.on(ink, middle, off, mood.flash);
+    // The light on the mountains and the far hill, on the middle one, on what is near, and on her.
+    let warm = [on(420.0), on(300.0), on(215.0), on(170.0)];
+    // When the camera hurries, what hangs in the air fades instead of drawing dashes.
+    let pace = pace(ink, middle);
+    let hurry = pace / 18.0;
+    // A quick camera is looked through more often, or the shine on the letters falls into lines.
+    let looks = if looks > 1 { looks + (looks as f32 * (pace / 22.0 - 0.6).clamp(0.0, 1.4)) as usize } else { looks };
+    let calm = 1.0 / (1.0 + hurry * hurry * hurry * hurry);
+    let mut moments = Vec::new();
+    for k in 0..looks {
+        let t = start + (k as f32 + 0.5) / looks as f32 * 0.5 / story::RATE as f32;
+        let rest = 0.5 / (looks as f32 * story::RATE as f32);
+        let lens = if looks == 1 { mid } else { Lens::new(ink, t).before(&Lens::new(ink, t + rest), rest) };
+        // Steps of the plastic number spread the looks over the pixel.
+        let (a, b) = ((0.5 + 0.754_877_7 * (k + 1) as f32).fract(), (0.5 + 0.569_840_3 * (k + 1) as f32).fract());
+        let air = mood.land * 0.95 + V3::all(0.012);
+        let face = step(55.0, 60.0, beat_of(t));
+        let mut front = spots::snow(&lens, t, air, &warm[3], false, face, calm);
+        // Only close to the pen do sparks stay bright then.
+        let tip = ink.pen(t);
+        let (tx, ty, _) = lens.see(v3(tip.x, tip.y, 0.0)).unwrap_or((0.0, 0.0, 1.0));
+        front.extend(spots::sparks(ink, &lens, t).into_iter().map(|mut s| {
+            let far = ((s.x - tx) * (s.x - tx) + (s.y - ty) * (s.y - ty)).sqrt();
+            s.glow = s.glow * lerp(calm, 1.0, 0.55 * step(300.0, 40.0, far));
+            s
+        }));
+        front.extend(spots::burst(&lens, t));
+        front.extend(spots::point(ink, &lens, t));
+        moments.push(Moment {
+            t,
+            pen: ink.pen(t),
+            jog: (a - 0.5, b - 0.5),
+            stars: spots::stars(&world.stars, &lens, t, 0.35 + 0.65 * mood.sky),
+            distant: spots::lamps(&world.lamps, 1, world.lands.sheets[1].deep, &lens, t),
+            windows: spots::lamps(&world.lamps, 2, world.lands.sheets[2].deep, &lens, t),
+            bulbs: spots::lamps(&world.lamps, 3, world.lands.sheets[3].deep, &lens, t),
+            far: spots::snow(&lens, t, air, &warm[3], true, 0.0, calm),
+            glints: spots::glints(ink, &lens, t),
+            front,
+            lens,
+        });
+    }
+    let out = Mutex::new(vec![V3::ZERO; w * h]);
+    let next = AtomicUsize::new(0);
+    const BAND: usize = 12;
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let y0 = next.fetch_add(BAND, Ordering::Relaxed);
+                if y0 >= h {
+                    break;
+                }
+                let high = BAND.min(h - y0);
+                let mut sum = vec![V3::ZERO; w * high];
+                let mut rows = vec![V3::ZERO; w * high];
+                for m in &moments {
+                    for (i, row) in rows.chunks_mut(w).enumerate() {
+                        let py = ((y0 + i) as f32 + 0.5 + m.jog.1) / scale - 540.0;
+                        for (x, o) in row.iter_mut().enumerate() {
+                            *o = dome.look((x as f32 + 0.5 + m.jog.0) / scale - 960.0, py);
+                        }
+                    }
+                    strew(&mut rows, w, y0, scale, m.jog, &m.stars);
+                    if mood.moon > 0.001 {
+                        rise(&mut rows, w, y0, scale, m, &world.moon, mood.moon);
+                    }
+                    let s = &world.lands.sheets;
+                    hang(&mut rows, w, y0, scale, m, &s[0], mood.land * 0.85, &warm[0], 0.13);
+                    hang(&mut rows, w, y0, scale, m, &s[1], mood.land, &warm[0], 0.24);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.distant);
+                    hang(&mut rows, w, y0, scale, m, &s[2], mood.land, &warm[1], 0.32);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.windows);
+                    hang(&mut rows, w, y0, scale, m, &s[3], mood.land, &warm[2], 0.32);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.bulbs);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.far);
+                    write(&mut rows, w, y0, scale, m, world, &mood);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.glints);
+                    stand(&mut rows, w, y0, scale, m, world, &mood, &warm[3]);
+                    hang(&mut rows, w, y0, scale, m, &s[4], mood.land * 1.12, &warm[3], 0.20);
+                    strew(&mut rows, w, y0, scale, m.jog, &m.front);
+                    for (a, b) in sum.iter_mut().zip(&rows) {
+                        *a += *b;
+                    }
+                }
+                let k = 1.0 / looks as f32;
+                let mut out = out.lock().unwrap();
+                for (o, s) in out[y0 * w..(y0 + high) * w].iter_mut().zip(&sum) {
+                    *o = *s * k;
+                }
+            });
+        }
+    });
+    let _ = (lerp(0.0, 1.0, 0.0), noise3(V3::ZERO));
+    out.into_inner().unwrap()
+}
+
+/// The moon, far behind the land.
+fn rise(rows: &mut [V3], w: usize, y0: usize, scale: f32, m: &Moment, moon: &Sheet, bright: f32) {
+    for (i, row) in rows.chunks_mut(w).enumerate() {
+        let py = ((y0 + i) as f32 + 0.5 + m.jog.1) / scale - 540.0;
+        for (x, o) in row.iter_mut().enumerate() {
+            let px = (x as f32 + 0.5 + m.jog.0) / scale - 960.0;
+            let (u, v) = m.lens.meet(m.lens.way(px, py), moon.deep);
+            if (u - MOON.0).abs() > MOON.2 + 4.0 || (v - MOON.1).abs() > MOON.2 + 4.0 {
+                continue;
+            }
+            let c = moon.look(u, v, 1.0 / scale + m.lens.blur(moon.deep)).to_array();
+            // It comes out of the mist.
+            *o = *o * (1.0 - c[3] * bright) + v3(c[0], c[1], c[2]) * bright;
+        }
+    }
+}
+
+pub fn moon(threads: usize) -> Sheet {
+    let (mx, my, r) = MOON;
+    let face = |x: f32, y: f32| -> Cell {
+        let (u, v) = ((x - mx) / r, (y - my) / r);
+        if u * u + v * v > 1.0 { night::sheet::nothing() } else { night::sheet::cell(sky::moon(u, v), 1.0, 0.0, 0.0, 0.0, 1.0) }
+    };
+    Sheet::paint(mx - r - 6.0, my - r - 6.0, mx + r + 6.0, my + r + 6.0, 1.0, 30_000.0, threads, face)
+}

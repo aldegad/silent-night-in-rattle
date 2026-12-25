@@ -1,0 +1,90 @@
+//! Claudecy: the painting as it is, but for its edges, where the paper it was cut from still shone through.
+
+use crate::sheet::{cell, Level, Sheet, nothing};
+use maths::{hex, light_of, v3, V3};
+use picture::Picture;
+
+/// Where the painting hangs in the last picture: its corner and its scale. Her fingertip is at `TIP`.
+pub const CORNER: (f32, f32) = (872.0, 16.0);
+pub const SCALE: f32 = 1.25;
+pub const TIP: (f32, f32) = (1087.0, 421.0);
+
+pub fn figure(p: &Picture, threads: usize) -> Sheet {
+    let (w, h) = (p.w, p.h);
+    let paper = hex(0xfef4ec);
+    let mut solid = vec![0.0f32; w * h];
+    let mut colour = vec![V3::ZERO; w * h];
+    for i in 0..w * h {
+        let c = &p.rgba[i * 4..i * 4 + 4];
+        solid[i] = c[3] as f32 / 255.0;
+        let f = |x: u8| light_of(x as f32 / 255.0);
+        colour[i] = v3(f(c[0]), f(c[1]), f(c[2]));
+    }
+    // How near the clear part is, up to three pixels.
+    let near = |x: usize, y: usize, r: i32| -> f32 {
+        let mut least = 9.0f32;
+        for j in -r..=r {
+            for i in -r..=r {
+                let (a, b) = (x as i32 + i, y as i32 + j);
+                if a < 0 || b < 0 || a >= w as i32 || b >= h as i32 {
+                    continue;
+                }
+                if solid[b as usize * w + a as usize] < 0.35 {
+                    least = least.min(((i * i + j * j) as f32).sqrt());
+                }
+            }
+        }
+        least
+    };
+    let mut depth = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if solid[y * w + x] > 0.0 {
+                depth[y * w + x] = near(x, y, 4);
+            }
+        }
+    }
+    let mut at = vec![nothing(); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if solid[i] <= 0.0 {
+                continue;
+            }
+            let mut c = colour[i];
+            let mut a = solid[i];
+            if depth[i] < 3.0 {
+                // At an edge the colour comes from the nearest places that lie well inside.
+                let (mut sum, mut most) = (V3::ZERO, 0.0f32);
+                for j in -5i32..=5 {
+                    for k in -5i32..=5 {
+                        let (p, q) = (x as i32 + k, y as i32 + j);
+                        if p < 0 || q < 0 || p >= w as i32 || q >= h as i32 {
+                            continue;
+                        }
+                        let n = q as usize * w + p as usize;
+                        if depth[n] < 2.0 {
+                            continue;
+                        }
+                        let g = (-((j * j + k * k) as f32) / 5.0).exp() * if depth[n] >= 3.0 { 1.0 } else { 0.35 };
+                        sum += colour[n] * g;
+                        most += g;
+                    }
+                }
+                let inside = if most > 1e-4 { sum * (1.0 / most) } else {
+                    // A single hair: take the paper out of it.
+                    let l = (c.luma() / paper.luma()).min(1.0);
+                    v3(0.42, 0.035, 0.040) * (0.55 + 0.6 * l)
+                };
+                // The paper is the lightest thing there: what is lighter than the inside is paper.
+                let light = ((c.luma() - inside.luma()) / (paper.luma() - inside.luma()).max(0.05)).max(0.0).min(1.0);
+                let k = if inside.luma() > 0.55 { 0.35 } else { 1.0 };
+                a *= 1.0 - light * k * if depth[i] < 1.8 { 1.0 } else { 0.35 };
+                let keep = ((depth[i] - 1.2) / 1.8).max(0.0).min(1.0);
+                c = inside.lerp(c.min(inside * 1.5 + V3::all(0.02)), keep);
+            }
+            at[i] = cell(c, a, 0.0, 0.0, 0.0, 1.0);
+        }
+    }
+    Sheet::of(Level { w, h, at }, CORNER.0, CORNER.1, 1.0 / SCALE, 0.0, threads)
+}

@@ -1,0 +1,259 @@
+//! "Deck the Halls": a Welsh dance for New Year's Eve, "Nos Galan", older than 1800, with Thomas Oliphant's words of 1862.
+//! Sixteen bars in C, of which the last four are lifted to D. The setting is this film's own.
+
+use crate::strings::Held;
+use maths::Dice;
+
+/// A note: its beat, how many beats it lasts, its key as MIDI counts, and how strong it is.
+pub type Note = (f64, f64, f64, f64);
+
+const VERSE: [(f64, f64); 15] = [
+    (1.5, 79.0), (0.5, 77.0), (1.0, 76.0), (1.0, 74.0),
+    (1.0, 72.0), (1.0, 74.0), (1.0, 76.0), (1.0, 72.0),
+    (0.5, 74.0), (0.5, 76.0), (0.5, 77.0), (0.5, 74.0), (1.5, 76.0), (0.5, 74.0),
+    (1.0, 72.0),
+];
+const BRIDGE: [(f64, f64); 16] = [
+    (1.5, 74.0), (0.5, 76.0), (1.0, 77.0), (1.0, 74.0),
+    (1.5, 76.0), (0.5, 77.0), (1.0, 79.0), (1.0, 74.0),
+    (0.5, 76.0), (0.5, 78.0), (1.0, 79.0), (0.5, 81.0), (0.5, 83.0), (1.0, 84.0),
+    (1.0, 83.0), (1.0, 81.0),
+];
+const LAST: [(f64, f64); 16] = [
+    (1.5, 81.0), (0.5, 79.0), (1.0, 78.0), (1.0, 76.0),
+    (1.0, 74.0), (1.0, 76.0), (1.0, 78.0), (1.0, 74.0),
+    (0.5, 83.0), (0.5, 83.0), (0.5, 83.0), (0.5, 83.0), (1.5, 81.0), (0.5, 79.0),
+    (1.0, 78.0), (1.0, 76.0),
+];
+
+/// The tune from its first bar to the last chord.
+pub fn tune() -> Vec<Note> {
+    let mut out = Vec::new();
+    let mut b = 0.0;
+    let mut say = |part: &[(f64, f64)], b: &mut f64| {
+        for (long, key) in part {
+            // The first beat of a bar leads, the third follows.
+            let within = *b % 4.0;
+            let level = if within == 0.0 { 1.0 } else if within == 2.0 { 0.90 } else if within.fract() == 0.0 { 0.80 } else { 0.68 };
+            out.push((*b, *long, *key, level));
+            *b += long;
+        }
+    };
+    for _ in 0..2 {
+        say(&VERSE, &mut b);
+        say(&[(1.0, 71.0), (2.0, 72.0)], &mut b);
+    }
+    say(&BRIDGE, &mut b);
+    say(&[(2.0, 79.0)], &mut b);
+    say(&LAST, &mut b);
+    say(&[(6.0, 74.0)], &mut b);
+    out
+}
+
+/// A chord: from which beat, its lowest tone, and four above it.
+#[derive(Clone, Copy)]
+pub struct Chord {
+    pub from: f64,
+    pub root: f64,
+    pub tones: [f64; 4],
+}
+
+const fn chord(from: f64, root: f64, tones: [f64; 4]) -> Chord {
+    Chord { from, root, tones }
+}
+
+pub fn chords() -> Vec<Chord> {
+    let mut out = Vec::new();
+    for v in [0.0, 16.0] {
+        out.push(chord(v, 48.0, [55.0, 60.0, 64.0, 67.0]));
+        out.push(chord(v + 3.0, 47.0, [55.0, 59.0, 62.0, 67.0]));
+        out.push(chord(v + 4.0, 45.0, [57.0, 60.0, 64.0, 69.0]));
+        out.push(chord(v + 6.0, 52.0, [55.0, 60.0, 64.0, 67.0]));
+        out.push(chord(v + 8.0, 41.0, [57.0, 62.0, 65.0, 69.0]));
+        out.push(chord(v + 10.0, 43.0, [55.0, 60.0, 64.0, 67.0]));
+        out.push(chord(v + 12.0, 41.0, [57.0, 60.0, 65.0, 69.0]));
+        out.push(chord(v + 13.0, 43.0, [55.0, 59.0, 62.0, 65.0]));
+        out.push(chord(v + 14.0, 48.0, [55.0, 60.0, 64.0, 67.0]));
+    }
+    out.push(chord(32.0, 43.0, [55.0, 59.0, 62.0, 65.0]));
+    out.push(chord(34.0, 47.0, [55.0, 59.0, 62.0, 65.0]));
+    out.push(chord(36.0, 48.0, [55.0, 60.0, 64.0, 67.0]));
+    out.push(chord(38.0, 47.0, [55.0, 59.0, 62.0, 67.0]));
+    out.push(chord(40.0, 40.0, [55.0, 59.0, 64.0, 67.0]));
+    out.push(chord(42.0, 45.0, [57.0, 60.0, 64.0, 69.0]));
+    out.push(chord(43.0, 42.0, [57.0, 60.0, 62.0, 66.0]));
+    out.push(chord(44.0, 50.0, [55.0, 59.0, 62.0, 67.0]));
+    out.push(chord(45.0, 38.0, [54.0, 57.0, 60.0, 66.0]));
+    out.push(chord(46.0, 43.0, [55.0, 59.0, 62.0, 67.0]));
+    // The held G becomes the seventh of A, which leads up to D.
+    out.push(chord(47.0, 45.0, [55.0, 57.0, 61.0, 64.0]));
+    out.push(chord(48.0, 50.0, [57.0, 62.0, 66.0, 69.0]));
+    out.push(chord(51.0, 49.0, [57.0, 61.0, 64.0, 69.0]));
+    out.push(chord(52.0, 47.0, [54.0, 59.0, 62.0, 66.0]));
+    out.push(chord(54.0, 42.0, [57.0, 62.0, 66.0, 69.0]));
+    out.push(chord(56.0, 43.0, [55.0, 59.0, 62.0, 67.0]));
+    out.push(chord(58.0, 45.0, [57.0, 62.0, 66.0, 69.0]));
+    out.push(chord(60.0, 47.0, [54.0, 59.0, 62.0, 66.0]));
+    out.push(chord(61.0, 45.0, [55.0, 57.0, 61.0, 64.0]));
+    out.push(chord(62.0, 38.0, [57.0, 62.0, 66.0, 69.0]));
+    out
+}
+
+pub fn chord_at(b: f64) -> Chord {
+    let all = chords();
+    let mut now = all[0];
+    for c in all {
+        if c.from <= b + 1e-6 {
+            now = c;
+        }
+    }
+    now
+}
+
+/// How loud everybody plays: softly at first, and with all they have at the end.
+pub fn force(b: f64) -> f64 {
+    let points = [(-4.0, 0.42), (0.0, 0.48), (14.0, 0.52), (18.0, 0.62), (30.0, 0.70), (34.0, 0.74), (44.0, 0.92), (47.5, 0.96), (48.5, 0.88), (56.0, 1.0), (62.0, 1.12), (64.0, 0.95), (72.0, 0.5)];
+    for w in points.windows(2) {
+        if b < w[1].0 {
+            let x = ((b - w[0].0) / (w[1].0 - w[0].0)).max(0.0);
+            return w[0].1 + (w[1].1 - w[0].1) * x;
+        }
+    }
+    0.5
+}
+
+/// The harp breaks the chords, in quavers at first and twice as fast at the end, and runs up the scale where a line begins.
+pub fn harp() -> Vec<Note> {
+    let mut out = Vec::new();
+    let mut run = |from: f64, to: f64, low: i32, high: i32, scale: &[i32], level: f64| {
+        let keys: Vec<i32> = (low..=high).filter(|k| scale.contains(&(k % 12))).collect();
+        for (i, k) in keys.iter().enumerate() {
+            let x = i as f64 / keys.len() as f64;
+            out.push((from + (to - from) * x.powf(0.90), 1.0, *k as f64, level * (0.45 + 0.55 * x)));
+        }
+    };
+    run(-1.7, -0.08, 48, 84, &[0, 2, 4, 7, 9], 0.34);
+    run(17.0, 17.95, 55, 91, &[0, 2, 4, 5, 7, 9, 11], 0.36);
+    run(46.6, 47.95, 45, 88, &[9, 11, 1, 2, 4, 6, 7], 0.52);
+    run(60.9, 61.95, 50, 93, &[2, 4, 6, 7, 9, 11, 1], 0.62);
+    let mut b = 0.0;
+    while b < 60.5 {
+        let c = chord_at(b);
+        let f = force(b);
+        let fast = b >= 48.0;
+        let step = if fast { 0.25 } else { 0.5 };
+        let i = (b / step) as usize;
+        let beat = b.fract() == 0.0;
+        if beat && (b as usize) % 2 == 0 || c.from == b {
+            out.push((b, 2.0, c.root, 0.72 * f));
+        }
+        let order: [usize; 8] = if fast { [0, 1, 2, 3, 2, 3, 2, 1] } else { [0, 2, 1, 3, 2, 3, 1, 2] };
+        // It stays below the tune.
+        out.push((b, 1.0, c.tones[order[i % 8]], (if beat { 0.42 } else { 0.32 }) * f * if fast { 0.80 } else { 1.0 }));
+        b += step;
+    }
+    for (i, k) in [38.0, 50.0, 57.0, 62.0, 66.0, 69.0, 74.0, 78.0, 81.0, 86.0f64].into_iter().enumerate() {
+        out.push((62.0 + i as f64 * 0.035, 6.0, k, 0.72));
+    }
+    out
+}
+
+/// The strings: basses with the cellos, violas, second and first violins.
+pub fn voices() -> [Vec<Held>; 4] {
+    let held = |notes: &[(f64, f64, f64)], level: f64| -> Vec<Held> {
+        notes.iter().map(|(a, b, k)| Held { from: story::beat_at(*a), to: story::beat_at(*b), key: *k, level }).collect()
+    };
+    let end = 66.5;
+    let bass = [
+        (16.0, 19.0, 48.0), (19.0, 20.0, 47.0), (20.0, 22.0, 45.0), (22.0, 24.0, 52.0), (24.0, 26.0, 41.0), (26.0, 28.0, 43.0), (28.0, 29.0, 41.0), (29.0, 30.0, 43.0), (30.0, 32.0, 48.0),
+        (32.0, 34.0, 43.0), (34.0, 36.0, 47.0), (36.0, 38.0, 48.0), (38.0, 40.0, 47.0), (40.0, 42.0, 40.0), (42.0, 43.0, 45.0), (43.0, 44.0, 42.0), (44.0, 45.0, 50.0), (45.0, 46.0, 38.0), (46.0, 47.0, 43.0), (47.0, 48.0, 45.0),
+        (48.0, 51.0, 50.0), (51.0, 52.0, 49.0), (52.0, 54.0, 47.0), (54.0, 56.0, 42.0), (56.0, 58.0, 43.0), (58.0, 60.0, 45.0), (60.0, 61.0, 47.0), (61.0, 62.0, 45.0), (62.0, end, 38.0),
+    ];
+    let viola = [
+        (8.0, 10.0, 57.0), (10.0, 12.0, 55.0), (12.0, 13.0, 57.0), (13.0, 14.0, 55.0), (14.0, 16.0, 52.0),
+        (16.0, 20.0, 55.0), (20.0, 22.0, 57.0), (22.0, 24.0, 55.0), (24.0, 26.0, 57.0), (26.0, 28.0, 55.0), (28.0, 29.0, 57.0), (29.0, 30.0, 55.0), (30.0, 32.0, 52.0),
+        (32.0, 40.0, 55.0), (40.0, 42.0, 59.0), (42.0, 44.0, 60.0), (44.0, 45.0, 59.0), (45.0, 46.0, 60.0), (46.0, 47.0, 59.0), (47.0, 48.0, 61.0),
+        (48.0, 52.0, 57.0), (52.0, 54.0, 59.0), (54.0, 56.0, 57.0), (56.0, 58.0, 59.0), (58.0, 60.0, 57.0), (60.0, 61.0, 59.0), (61.0, 62.0, 55.0), (62.0, end, 57.0),
+    ];
+    let second = [
+        (8.0, 10.0, 65.0), (10.0, 11.5, 64.0), (11.5, 12.0, 62.0), (12.0, 14.0, 65.0), (14.0, 16.0, 64.0),
+        (16.0, 19.0, 64.0), (19.0, 20.0, 62.0), (20.0, 22.0, 64.0), (22.0, 24.0, 67.0), (24.0, 26.0, 65.0), (26.0, 27.5, 64.0), (27.5, 28.0, 62.0), (28.0, 30.0, 65.0), (30.0, 32.0, 64.0),
+        (32.0, 34.0, 65.0), (34.0, 36.0, 62.0), (36.0, 38.0, 64.0), (38.0, 40.0, 62.0), (40.0, 42.0, 67.0), (42.0, 43.0, 64.0), (43.0, 44.0, 66.0), (44.0, 45.0, 67.0), (45.0, 46.0, 66.0), (46.0, 48.0, 67.0),
+        (48.0, 51.0, 66.0), (51.0, 52.0, 64.0), (52.0, 54.0, 66.0), (54.0, 56.0, 69.0), (56.0, 58.0, 67.0), (58.0, 59.5, 66.0), (59.5, 60.0, 64.0), (60.0, 61.0, 66.0), (61.0, 62.0, 64.0), (62.0, end, 66.0),
+    ];
+    let mut first = Vec::new();
+    for (b, long, key, _) in tune().into_iter().filter(|n| n.0 >= 32.0) {
+        first.push(Held { from: story::beat_at(b), to: story::beat_at((b + long).min(end)), key, level: 1.0 });
+    }
+    // The bows come in with the third line; until then these players pluck.
+    let bowed = |v: Vec<Held>| -> Vec<Held> { v.into_iter().filter(|n| n.from > story::beat_at(31.9)).collect() };
+    // The middle voices and the basses take a new bow on every beat: a chord that is held sounds like a choir.
+    let strokes = |notes: &[(f64, f64, f64)]| -> Vec<(f64, f64, f64)> {
+        let mut out = Vec::new();
+        for (a, b, k) in notes {
+            let mut from = *a;
+            while *a >= 32.0 && *a < 62.0 && *b - from > 1.4 {
+                out.push((from, from + 1.0, *k));
+                from += 1.0;
+            }
+            out.push((from, *b, *k));
+        }
+        out
+    };
+    [bowed(held(&strokes(&bass), 1.0)), bowed(held(&strokes(&viola), 0.88)), bowed(held(&strokes(&second), 0.88)), bowed(first)]
+}
+
+/// Plucked strings in the second verse: the low ones on one and three, the others on two and four, as for a dance.
+pub fn plucked() -> Vec<Note> {
+    let mut out = Vec::new();
+    for i in 0..18i32 {
+        let b = 14.0 + i as f64;
+        let c = chord_at(b);
+        let f = if b < 16.0 { 0.6 } else { 1.0 };
+        if i % 2 == 0 {
+            out.push((b, 1.0, c.root, 0.80 * f));
+            out.push((b, 1.0, c.root + 12.0, 0.36 * f));
+        } else {
+            for k in &c.tones[1..] {
+                out.push((b, 0.6, *k, 0.40 * f));
+            }
+        }
+    }
+    out
+}
+
+/// The sleigh bells: their beats and how hard they are shaken.
+pub fn sleigh() -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut b = 24.0;
+    while b < 61.8 {
+        let within = b % 1.0;
+        let full = b >= 32.0;
+        let level = if within == 0.0 { [0.50, 0.92, 0.62, 0.80][(b as usize) % 4] } else { [0.26, 0.40, 0.22, 0.46][(b as usize) % 4] };
+        if within == 0.0 || full {
+            out.push((b, level * force(b) * if b >= 48.0 { 0.50 } else { 0.60 }));
+        }
+        b += 0.5;
+    }
+    out.push((62.0, 1.15));
+    out
+}
+
+pub fn drum() -> Vec<Note> {
+    let mut out = Vec::new();
+    for (b, k, l) in [(32.0, 43.0, 0.40), (36.0, 48.0, 0.42), (40.0, 40.0, 0.44), (44.0, 38.0, 0.50), (48.0, 38.0, 0.85), (52.0, 47.0, 0.55), (54.0, 42.0, 0.50), (56.0, 43.0, 0.70), (58.0, 45.0, 0.62), (60.0, 47.0, 0.62), (61.0, 45.0, 0.68)] {
+        out.push((b, 1.0, k, l));
+    }
+    // It rolls into the last part, and into the last chord.
+    let mut dice = Dice::new(3);
+    for (from, to, key, most) in [(46.0, 47.95, 45.0, 0.40), (61.0, 61.95, 45.0, 0.55)] {
+        let mut b: f64 = from;
+        while b < to {
+            let x = (b - from) / (to - from);
+            out.push((b, 0.3, key, most * (0.18 + 0.82 * x * x) * (0.85 + 0.3 * dice.unit() as f64)));
+            b += 0.125;
+        }
+    }
+    out.push((62.0, 6.0, 38.0, 1.15));
+    out
+}

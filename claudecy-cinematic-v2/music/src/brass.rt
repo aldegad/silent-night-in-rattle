@@ -1,0 +1,225 @@
+//! Breath that sounds: horns, trumpets, trombones, and a choir without words. A lip or a throat gives all the harmonics
+//! at once; the tube or the mouth lets some of them out better than others; and the harder one blows, or the wider one
+//! sings, the more of the high ones there are.
+
+use crate::filter::{Drift, Hiss};
+use crate::ring::pitch;
+use crate::strings::Held;
+use crate::{db, rise, silence, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+const STEP: usize = 32;
+const MOST: usize = 60;
+
+/// What the opening lets out: how fast the harmonics fall, where they fall off for good and how steeply, and the tones
+/// it likes best (hertz, width, decibels), beside a floor that everything gets through.
+pub struct Mouth {
+    pub slope: f64,
+    pub roof: f64,
+    pub steep: f64,
+    pub floor: f64,
+    pub likes: &'static [(f64, f64, f64)],
+}
+
+pub struct Kind {
+    pub soft: Mouth,
+    pub open: Mouth,
+    /// Seconds to speak, to stop, and how far the tone sinks between two joined notes.
+    pub speak: f64,
+    pub stop: f64,
+    pub sink: f64,
+    /// Seconds to go from one pitch to the next.
+    pub slide: f64,
+    /// How far the pitch swings, in hundredths of a semitone, and when it begins to.
+    pub shake: f64,
+    pub later: f64,
+    /// How much brighter the start of a note is.
+    pub blare: f64,
+    /// How much air there is in the tone.
+    pub air: f64,
+    /// How far apart the players are, in hundredths of a semitone and in seconds.
+    pub loose: f64,
+    pub late: f64,
+}
+
+pub const HORN: Kind = Kind {
+    soft: Mouth { slope: 0.55, roof: 480.0, steep: 2.0, floor: 1.0, likes: &[(420.0, 240.0, 3.0)] },
+    open: Mouth { slope: 0.26, roof: 1_750.0, steep: 1.7, floor: 1.0, likes: &[(480.0, 260.0, 4.0), (1_000.0, 350.0, 2.0)] },
+    speak: 0.075, stop: 0.32, sink: 0.50, slide: 0.026, shake: 8.0, later: 0.25, blare: 0.12, air: 0.030, loose: 10.0, late: 0.022,
+};
+
+pub const TRUMPET: Kind = Kind {
+    soft: Mouth { slope: 0.30, roof: 1_300.0, steep: 1.6, floor: 1.0, likes: &[(1_200.0, 500.0, 3.0)] },
+    open: Mouth { slope: 0.18, roof: 2_300.0, steep: 1.5, floor: 1.0, likes: &[(1_250.0, 500.0, 4.0), (2_300.0, 700.0, 2.0)] },
+    speak: 0.028, stop: 0.26, sink: 0.62, slide: 0.012, shake: 11.0, later: 0.20, blare: 0.22, air: 0.022, loose: 8.0, late: 0.014,
+};
+
+pub const TROMBONE: Kind = Kind {
+    soft: Mouth { slope: 0.42, roof: 560.0, steep: 1.9, floor: 1.0, likes: &[(520.0, 260.0, 3.0)] },
+    open: Mouth { slope: 0.22, roof: 1_500.0, steep: 1.6, floor: 1.0, likes: &[(560.0, 280.0, 4.0), (1_450.0, 500.0, 2.0)] },
+    speak: 0.040, stop: 0.30, sink: 0.55, slide: 0.018, shake: 6.0, later: 0.35, blare: 0.28, air: 0.022, loose: 9.0, late: 0.018,
+};
+
+/// Women and men, from a round vowel to an open one.
+pub const HIGH_VOICE: Kind = Kind {
+    soft: Mouth { slope: 1.10, roof: 3_200.0, steep: 1.5, floor: 0.030, likes: &[(430.0, 120.0, 0.0), (900.0, 120.0, -6.0), (2_800.0, 200.0, -20.0)] },
+    open: Mouth { slope: 0.80, roof: 5_600.0, steep: 1.5, floor: 0.022, likes: &[(860.0, 130.0, 0.0), (1_260.0, 130.0, -3.0), (2_950.0, 210.0, -9.0), (3_900.0, 260.0, -13.0)] },
+    speak: 0.15, stop: 0.42, sink: 0.42, slide: 0.045, shake: 42.0, later: 0.12, blare: 0.0, air: 0.070, loose: 19.0, late: 0.062,
+};
+
+pub const LOW_VOICE: Kind = Kind {
+    soft: Mouth { slope: 1.00, roof: 2_900.0, steep: 1.5, floor: 0.030, likes: &[(400.0, 100.0, 0.0), (800.0, 110.0, -6.0), (2_500.0, 190.0, -20.0)] },
+    open: Mouth { slope: 0.72, roof: 5_000.0, steep: 1.5, floor: 0.020, likes: &[(690.0, 100.0, 0.0), (1_110.0, 110.0, -3.0), (2_600.0, 190.0, -7.0), (3_050.0, 200.0, -8.0)] },
+    speak: 0.15, stop: 0.42, sink: 0.42, slide: 0.045, shake: 36.0, later: 0.12, blare: 0.0, air: 0.060, loose: 18.0, late: 0.062,
+};
+
+/// The heights of the harmonics of `f`, scaled so that together they are as strong as one sine.
+fn heights(m: &Mouth, f: f64, count: usize, out: &mut [f64; MOST]) {
+    let mut sum = 0.0f64;
+    for (n, o) in out.iter_mut().enumerate().take(count) {
+        let k = (n + 1) as f64;
+        let g = f * k;
+        let mut lets = m.floor;
+        for (at, wide, gain) in m.likes {
+            let u = (g - at) / wide;
+            let peak = db(*gain) / (1.0 + u * u);
+            lets += if m.floor >= 1.0 { peak - 1.0 / (1.0 + u * u) } else { peak };
+        }
+        let r = g / m.roof;
+        let a = lets * k.powf(-m.slope) * (1.0 + r * r).powf(-m.steep);
+        *o = a;
+        sum += a * a;
+    }
+    let s = 1.0 / sum.max(1e-12).sqrt();
+    for o in out.iter_mut().take(count) {
+        *o *= s;
+    }
+}
+
+/// One player, or one singer. `press` says how hard they blow, from moment to moment.
+fn one(line: &[Held], kind: &Kind, seed: u64, press: &dyn Fn(f64) -> f64, out: &mut [f32]) {
+    if line.is_empty() {
+        return;
+    }
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(seed);
+    let late = kind.late;
+    let starts: Vec<f64> = line.iter().map(|n| (n.from + dice.between(-0.35, 1.0) as f64 * late).max(0.0)).collect();
+    let stops: Vec<f64> = line.iter().map(|n| n.to + dice.between(-0.6, 1.0) as f64 * late).collect();
+    let own = kind.loose * 0.01 * dice.off(1.0) as f64;
+    let rate = dice.between(4.9, 5.9) as f64;
+    let deep = kind.shake * dice.between(0.7, 1.2) as f64;
+    let mut wander = Drift::new(dice.bits() as u64, 0.7);
+    let mut unsteady = Drift::new(dice.bits() as u64, 9.0);
+    let mut swell = Drift::new(dice.bits() as u64, 1.7);
+    let mut colour = Drift::new(dice.bits() as u64, 2.6);
+    let mut hiss = Hiss::new(dice.bits() as u64);
+    let mut shake = dice.unit() as f64;
+    // By how many swings the string is behind, see `score::bend`.
+    let mut owed = 0.0f64;
+    let (mut soft, mut open) = ([0.0f64; MOST], [0.0f64; MOST]);
+    let (mut tuned, mut count) = (0.0f64, 1usize);
+    let (mut zs, mut zc) = (0.0f64, 1.0f64);
+    let (mut e0, mut b0) = (0.0f64, 0.0f64);
+    let (mut l1, mut l2) = (0.0f64, 0.0f64);
+    let mut now = 0;
+    let ends = (((stops[line.len() - 1] + kind.stop) * speed) as usize).min(out.len());
+    let mut i = (starts[0] * speed) as usize;
+    while i < ends {
+        let t = i as f64 / speed;
+        while now + 1 < line.len() && t >= starts[now + 1] {
+            now += 1;
+        }
+        let since = starts[now];
+        let joined = now > 0 && line[now].from < line[now - 1].to + 0.02;
+        let was = if joined { line[now - 1].key } else { line[now].key };
+        let key = was + (line[now].key - was) * rise(0.0, kind.slide, t - since);
+        shake += rate * STEP as f64 / speed;
+        let warm = rise(kind.later, kind.later + 0.35, t - since);
+        let off = deep * warm * (shake * TAU).sin() + 5.0 * wander.next(STEP) + 2.5 * unsteady.next(STEP) - if kind.blare > 0.0 { 11.0 * (-(t - since) / 0.035).exp() } else { 0.0 };
+        let f = pitch(key + own + off * 0.01);
+        let bend = crate::score::bend(t);
+        if bend > 0.0 {
+            owed += (pitch(key + own + off * 0.01 + bend) - f) * STEP as f64 / speed;
+        } else if owed > 0.0 {
+            let (s, c) = (owed.fract() * TAU).sin_cos();
+            (zc, zs) = (zc * c - zs * s, zs * c + zc * s);
+            (owed, tuned) = (0.0, 0.0);
+        }
+        if (f / tuned.max(1.0) - 1.0).abs() > 0.003 {
+            tuned = f;
+            count = ((8_800.0 / f) as usize).max(2).min(MOST);
+            heights(&kind.soft, f, count, &mut soft);
+            heights(&kind.open, f, count, &mut open);
+        }
+        let hard = press(t) * line[now].level;
+        let up = rise(0.0, kind.speak, t - since);
+        let mut e = if joined { 1.0 - kind.sink * (1.0 - up) * (1.0 - rise(-0.030, 0.0, since - t)) } else { up };
+        // It sinks a little ahead of the next note, too, and dies away before a rest.
+        let next = if now + 1 < line.len() { Some(starts[now + 1]) } else { None };
+        let rests = match next {
+            Some(_) => line[now + 1].from > line[now].to + 0.02,
+            None => true,
+        };
+        if rests {
+            e *= 1.0 - rise(stops[now], stops[now] + kind.stop, t);
+        } else if let Some(n) = next {
+            e *= 1.0 - kind.sink * rise(n - 0.030, n, t);
+        }
+        // A long note is spoken, eased, and grows again: nobody holds it like an organ.
+        let wide = line[now].to - line[now].from;
+        if wide > 0.45 {
+            let x = ((t - since) / wide).max(0.0).min(1.0);
+            e *= 1.0 + 0.20 * (-(t - since) / 0.09).exp() - 0.15 * (x * 0.9 * TAU * 0.5).sin() + 0.12 * x;
+        }
+        e *= hard * (1.0 + 0.10 * swell.next(STEP));
+        // The tone opens after the note has begun, and closes a little as it is held.
+        let bloom = 0.62 + 0.46 * rise(0.0, 0.17, t - since) - 0.12 * rise(0.25, 0.9, t - since);
+        let bright = (hard * (0.85 * bloom * (1.0 + 0.16 * colour.next(STEP)) + kind.blare * (-(t - since) / 0.05).exp())).max(0.0).min(1.25);
+        let (ds, dc) = (TAU * f / speed).sin_cos();
+        let to = (i + STEP).min(ends);
+        for (k, o) in out[i..to].iter_mut().enumerate() {
+            let x = k as f64 / STEP as f64;
+            let (e, b) = (e0 + (e - e0) * x, b0 + (bright - b0) * x);
+            (zc, zs) = (zc * dc - zs * ds, zs * dc + zc * ds);
+            let twice = 2.0 * zc;
+            let (mut was, mut is) = (0.0f64, zs);
+            let (mut p, mut q) = (0.0f64, 0.0f64);
+            for n in 0..count {
+                p += soft[n] * is;
+                q += open[n] * is;
+                (was, is) = (is, twice * is - was);
+            }
+            // The air goes through the same opening, more or less: a soft noise about the tone's own height.
+            let raw = hiss.next();
+            l1 += (raw - l1) * 0.30;
+            l2 += (l1 - l2) * 0.05;
+            *o += ((p + (q - p) * b + (l1 - l2) * kind.air) * e) as f32;
+        }
+        e0 = e;
+        b0 = bright;
+        let r = 1.0 / (zc * zc + zs * zs).sqrt();
+        zc *= r;
+        zs *= r;
+        i = to;
+    }
+}
+
+/// Some players with a line each, `twins` of them to a line, sitting from `left` to `right`.
+pub fn row(lines: &[Vec<Held>], kind: &Kind, twins: usize, left: f64, right: f64, seed: u64, press: &dyn Fn(f64) -> f64) -> Track {
+    let mut out = silence();
+    let all = lines.len() * twins;
+    for k in 0..all {
+        let mut own = vec![0.0f32; out.len()];
+        one(&lines[k % lines.len()], kind, seed * 977 + k as u64 * 13, press, &mut own);
+        let x = if all > 1 { k as f64 / (all - 1) as f64 } else { 0.5 };
+        let a = (left + (right - left) * x + 1.0) * TAU * 0.125;
+        let (l, r) = (a.cos() as f32, a.sin() as f32);
+        for (o, s) in out.iter_mut().zip(&own) {
+            o[0] += s * l;
+            o[1] += s * r;
+        }
+    }
+    out
+}

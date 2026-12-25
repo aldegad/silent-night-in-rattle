@@ -1,0 +1,36 @@
+//! Noise in space, for wood, bark, stone, snow and the swirl of the flakes.
+
+use crate::vec3::{v3, V3};
+
+/// Perlin's gradient noise, about -1 to 1.
+#[inline]
+pub fn noise3(p: V3) -> f32 {
+    crate::simd::noise3([p.x, p.y, p.z])
+}
+
+/// Noise summed over octaves, each half as strong and twice as fine.
+pub fn fbm(p: V3, octaves: u32) -> f32 {
+    let mut q = p;
+    let mut sum = 0.0;
+    let mut a = 0.5;
+    for _ in 0..octaves {
+        sum += a * noise3(q);
+        q = v3(q.x * 2.03 + 17.1, q.y * 2.01 - 5.3, q.z * 1.99 + 9.7);
+        a *= 0.5;
+    }
+    sum
+}
+
+/// Noise folded into sharp ridges, from 0 to about 1.
+pub fn ridged(p: V3, octaves: u32) -> f32 {
+    let mut q = p;
+    let mut sum = 0.0;
+    let mut a = 0.5;
+    for _ in 0..octaves {
+        let n = 1.0 - noise3(q).abs();
+        sum += a * n * n;
+        q = v3(q.x * 2.07 + 3.7, q.y * 2.03 + 11.9, q.z * 2.05 - 8.1);
+        a *= 0.5;
+    }
+    sum
+}

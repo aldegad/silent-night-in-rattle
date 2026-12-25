@@ -1,0 +1,325 @@
+//! One picture of the film, from its time to its colours.
+
+use crate::eye::{eye, Eye, NEAR};
+use crate::lens::{self, Flare};
+use crate::paint::{cast, draw, paint, Dot, Well};
+use crate::trace::{moving, Shot, Sink, Wave, FRONTS};
+use crate::her;
+use accel::World;
+use figure::Her;
+use maths::{sat, step, v3, V3};
+use post::tone::Grade;
+use world::code::Wire;
+use world::mesh::Mesh;
+use world::sky::Dome;
+use world::{code, glow, gold, Kit, Now};
+
+/// The shutter stays open for half of a picture's time.
+pub const OPEN: f32 = 0.5 / story::RATE as f32;
+
+pub struct Set {
+    pub kit: &'static Kit,
+    pub world: World<'static>,
+    pub her: Her,
+}
+
+/// The wave of the first second.
+fn wave(kit: &Kit, t: f32) -> Option<Wave> {
+    if t > 1.35 && t < story::CLOSES as f32 {
+        return None;
+    }
+    let at = if kit.stage.tall { v3(0.0, 88.0, -30.0) } else { v3(13.0, 69.0, -30.0) };
+    let wide = |t: f32| (if kit.stage.tall { 164.0f32 } else { 155.0 }) * ((t - story::WAVE as f32) / (story::PASSED - story::WAVE) as f32).powf(0.36) + 900.0 * (t - 0.98).max(0.0);
+    let r = if t < 2.0 { wide(t) } else {
+        // At the very end it is back where it was in the first picture.
+        let u = sat((story::LENGTH as f32 - t) / (story::LENGTH - story::CLOSES) as f32);
+        wide(0.0) + 220.0 * u * u
+    };
+    Some(Wave { at, r, glow: 1.0 })
+}
+
+/// What hangs in the air of the drawn world: the writing as it was designed, and pieces of the source.
+fn drawn(kit: &Kit, t: f32) -> Vec<Wire> {
+    let mut out = Vec::new();
+    if t > 1.3 && t < story::CLOSES as f32 {
+        return out;
+    }
+    let shown = 40.0;
+    if kit.stage.tall {
+        code::board(&code::LEFT[..11], v3(-86.0, 258.0, 10.0), v3(0.985, 0.0, 0.17), V3::UP, 5.3, shown, &mut out);
+        // At the end the credit stands where the lower one was.
+        let shown = if t < 2.0 { shown } else { 0.0 };
+        code::board(&code::RIGHT[..12], v3(-48.0, 5.0, 92.0), v3(0.985, 0.0, -0.17), V3::UP, 2.9, shown, &mut out);
+    } else {
+        code::board(&code::LEFT, v3(-152.0, 131.0, 10.0), v3(0.93, 0.0, 0.37).unit(), V3::UP, 3.35, shown, &mut out);
+        code::board(&code::RIGHT, v3(102.0, 126.0, 36.0), v3(0.93, 0.0, -0.37).unit(), V3::UP, 3.0, shown, &mut out);
+    }
+    out
+}
+
+/// Up to when the pen's writing is shown. In the first second it stands there whole, as a vision, and then runs back.
+fn written(t: f32) -> f32 {
+    if t > 4.0 {
+        return t;
+    }
+    let u = sat((t - 0.80) / 0.95);
+    if u >= 1.0 { 0.0 } else { 13.0 - (13.0 - 4.13) * u * u * (3.0 - 2.0 * u) }
+}
+
+/// Where the light was on its flight about the words, from left to right, and how long ago.
+fn comet(kit: &Kit, t: f32) -> Vec<(f32, f32)> {
+    let (from, to) = (story::DONE as f32, story::SHOWN as f32 - 0.5);
+    (0..80).filter_map(|k| {
+        let a = k as f32 * 0.016;
+        if t - a < from || t - a > to { None } else { world::now::spark(kit, t - a).map(|(p, _)| (p.x, a)) }
+    }).collect()
+}
+
+/// How long ago the metal at a place glowed as if new: it does so where the light flies past, and all of it when that rests.
+fn warm(past: &[(f32, f32)], t: f32, x: f32) -> f32 {
+    let mut age = 1e3f32;
+    for (at, a) in past {
+        let d = (x - at) * (1.0 / 9.0);
+        age = age.min(a + 0.13 + 0.22 * d * d);
+    }
+    // With each bar of the ending a wave of light runs from her finger through the words.
+    for bar in [36.0f32, 37.0, 38.0, 41.0, 42.0, 43.0, 44.0] {
+        let a = t - bar - (90.0 - x).max(0.0) / 330.0;
+        if a >= 0.0 { age = age.min(a + 0.16 + 0.10 * step(41.5, 45.0, t)) }
+    }
+    let whole = t - story::SHOWN as f32;
+    if whole >= 0.0 { age.min(whole + 0.07) } else { age }
+}
+
+/// The writing's design: its middle line and both its edges, bright in either world.
+fn design(kit: &Kit, t: f32) -> Vec<Wire> {
+    let mut out = Vec::new();
+    let gone = step(0.95, 0.70, t).max(0.22 * step(story::CLOSES as f32 + 0.1, story::CLOSES as f32 + 0.8, t));
+    if gone <= 0.0 {
+        return out;
+    }
+    let page = &kit.stage.page;
+    let marks = &kit.ink.marks;
+    const STEP: usize = 5;
+    let mut i = 0;
+    while i + STEP < marks.len() {
+        let (a, b) = (&marks[i], &marks[i + STEP]);
+        i += STEP;
+        if a.limb != b.limb {
+            continue;
+        }
+        for side in [-1.0f32, 1.0] {
+            let p = |m: &pen::Mark| {
+                let r = gold::half(m.r) * side;
+                page.at(m.x - m.ty * r, m.y + m.tx * r, gold::lift(m.s))
+            };
+            out.push(Wire { a: p(a), b: p(b), glow: v3(1.0, 0.70, 0.28) * (1.1 * gone), wide: 1.0 });
+        }
+    }
+    out
+}
+
+impl Set {
+    pub fn new(tall: bool) -> Set {
+        // The kit lives as long as the program.
+        let kit: &'static Kit = Box::leak(Box::new(Kit::new(tall)));
+        let painting = std::fs::read(std::env::var("HER").unwrap_or("ref/winter_pointing.cut2.png".to_string())).unwrap();
+        Set { kit, world: kit.world(), her: Her::new(&painting, 8) }
+    }
+
+    /// How far the picture moves while the shutter is open, in pixels of a picture 1080 high.
+    fn haste(&self, a: &Eye, b: &Eye) -> f32 {
+        let mut most = 0.0f32;
+        for far in [40.0f32, 300.0] {
+            let p = a.at + a.ahead * far;
+            let (x, y, z) = b.place(p, 1080, 1080);
+            if z > 1.0 {
+                most = most.max(((x - 540.0) * (x - 540.0) + (y - 540.0) * (y - 540.0)).sqrt());
+            }
+        }
+        most
+    }
+
+    pub fn frame(&self, t: f32, w: usize, h: usize, looks: usize, threads: usize) -> Vec<V3> {
+        let kit = self.kit;
+        let unit = w.min(h) as f32 / 1080.0;
+        let now = Now::new(kit, t);
+        let (first, last) = (eye(kit, t), eye(kit, t + OPEN));
+        let here = t >= story::ENTERS as f32;
+        // Behind her all is equally far out of focus, so that is done to the finished picture.
+        let eyes: Vec<Eye> = (0..24).map(|k| {
+            let e = eye(kit, t + OPEN * (k as f32 + 0.5) / 24.0);
+            if here { Eye { open: 0.0, ..e } } else { e }
+        }).collect();
+        let haste = self.haste(&first, &last);
+        let looks = looks + (looks as f32 * sat(haste / 90.0) * 1.5) as usize;
+        let mut mesh = Mesh::new();
+        let past = comet(kit, t);
+        gold::ribbon(&kit.ink.marks, &kit.stage.page, written(t), &|x| warm(&past, t, x), &mut mesh);
+        kit.road.build(t, &mut mesh);
+        if t > gold::LANDS {
+            gold::ribbon(&kit.swash, &kit.stage.page, t, &|_| 1e3, &mut mesh);
+        }
+        let ribbon = mesh.done();
+        let axis = (kit.stage.tree + V3::UP * 420.0 - v3(0.0, 40.0, 180.0)).unit();
+        let dome = Dome::new((w.max(h) / 2).max(480).min(1152), t, now.north, now.wind, axis, threads);
+        let north = dome.mean();
+        let mut glows = glow::all(kit, &now, OPEN, first.at, first.ahead, last.at);
+
+        // She stands before the lens at the end.
+        let pose = her::pose(t, w, h);
+        let tip = if here { self.her.shows(figure::TIP, &pose) } else { (0.0, 0.0) };
+        if here {
+            let world = first.at + first.way(tip.0, tip.1, w, h) * NEAR;
+            glow::finale(kit, t, OPEN, world, first.at, [first.right, first.up, first.ahead], (last.at, [last.right, last.up, last.ahead]), kit.stage.tall, &mut glows);
+        }
+
+        let star = now.star;
+        let tree = now.tree;
+        // Her picture comes first: what she hides needs no light.
+        let layer = if here { self.her.draw(&pose, &her::light(t, north), w, h, threads) } else { Vec::new() };
+        let soft = if here { first.pixels(w, h) * first.open * (1.0 / first.focus - 1.0 / 190.0) } else { 0.0 };
+        let hidden = if here { buried(&layer, w, h, (soft * 1.5 + 3.0) as usize) } else { Vec::new() };
+        // Where all is out of focus a few looks do.
+        let looks = if soft > 3.0 { (looks / 2).max(2) } else { looks };
+        let most = if soft > 3.0 { looks } else { looks * 3 };
+        // The star swallows the light before it falls.
+        let pull = world::now::pull(t);
+        let hush = 1.0 - 0.72 * pull;
+        let sink = world::now::spark(kit, t + 0.5 * OPEN).filter(|_| pull > 0.02).map(|(at, _)| Sink { at, ring: 40.0 * pull * (1.0 + 0.03 * (t * 47.0).sin()), force: pull, t });
+        let well = sink.map(|s| {
+            let (x, y, z) = first.place(s.at, w, h);
+            Well { x, y, ring: first.pixels(w, h) * s.ring / z.max(1.0), z }
+        });
+        let shot = Shot { sink, hush, kit, still: &self.world, moving: moving(kit, &now, &ribbon, first.at), ribbon: &ribbon, now, dome, north, eyes, w, h, looks: looks.max(1), most, hidden, wave: wave(kit, t) };
+        let pic = shot.take(threads);
+        let (front, dots): (Vec<Dot>, Vec<Dot>) = cast(&glows, &first, &last, w, h, false, well).into_iter().partition(|d| here && d.z < NEAR);
+        let small = paint(&dots, w, h, threads, Some(&pic.far));
+        let below = cast(&glows, &first, &last, w, h, true, None);
+        let mirrored = paint(&below, w, h, threads, Some(&pic.under));
+        let lines = paint(&draw(&drawn(kit, t), &first, w, h), w, h, threads, None);
+        let words = paint(&draw(&design(kit, t), &first, w, h), w, h, threads, None);
+        let mut light = pic.light;
+        if here {
+            light = post::soft(&light, w, h, soft, threads);
+        }
+        for i in 0..w * h {
+            let real = pic.real[i];
+            light[i] += (small[i] + mirrored[i] * pic.ice[i]) * (real * hush) + lines[i] * (1.0 - real) + words[i];
+        }
+
+        // Which strong lights the lens sees.
+        let mut flares: Vec<Flare> = Vec::new();
+        let gold = v3(1.0, 0.80, 0.50);
+        let mut add = |p: V3, power: f32, turn: f32| {
+            let (x, y, z) = first.place(p, w, h);
+            if z < 1.0 || power < 0.01 {
+                return;
+            }
+            // It fades as its light goes behind something or out of the picture.
+            let (mut open, mut n) = (0.0f32, 0.0f32);
+            for j in -2i32..=2 {
+                for i in -2i32..=2 {
+                    let (a, b) = ((x + i as f32 * 3.0 * unit) as i32, (y + j as f32 * 3.0 * unit) as i32);
+                    n += 1.0;
+                    if a >= 0 && b >= 0 && a < w as i32 && b < h as i32 {
+                        let k = b as usize * w + a as usize;
+                        if pic.far[k] > z - 3.5 { open += pic.real[k] }
+                    }
+                }
+            }
+            if open > 0.0 {
+                flares.push(Flare { x, y, power: power * open / n, turn, tint: gold });
+            }
+        };
+        if let Some((p, k)) = world::now::spark(kit, t) {
+            add(p, 0.26 * k, 0.3 + t * 0.25);
+        }
+        let hit = t - story::STRIKE as f32;
+        if (0.0..1.2).contains(&hit) {
+            add(kit.stage.tree + V3::UP * 3.0, 2.2 * (-hit / 0.22).exp(), 0.2);
+        }
+        if tree > 0.5 && !here {
+            add(kit.stage.tree + V3::UP * (kit.stage.high * tree * 1.012), 0.42 * star, 0.52 + 0.05 * (t * 0.8).sin());
+        }
+        if here {
+            let front: Vec<Dot> = front.into_iter().map(|d| {
+                let k = her::clear(0.5 * (d.x0 + d.x1), 0.5 * (d.y0 + d.y1), &pose);
+                Dot { light: d.light * k, ..d }
+            }).filter(|d| d.light.most() > 1e-5).collect();
+            let fore = paint(&front, w, h, threads, None);
+            for i in 0..w * h {
+                let c = layer[i];
+                light[i] = light[i] * (1.0 - c[3]) + v3(c[0], c[1], c[2]) + fore[i];
+            }
+            let s = her::star(t);
+            flares.push(Flare { x: tip.0, y: tip.1, power: 0.62 * s, turn: 0.52 + 0.12 * (t * 0.7).sin(), tint: gold });
+        }
+        // The great light between the valley and her.
+        let white = step(29.36, 29.64, t) * step(30.04, 29.68, t);
+        if white > 0.0 {
+            let c = v3(1.0, 0.90, 0.72) * (2.0 * white * white);
+            for l in light.iter_mut() {
+                *l = l.lerp(c, 0.96 * white) + c * (0.25 * white);
+            }
+        }
+        lens::flares(&flares, &mut light, w, h, threads);
+        let light = post::bloom::bloom(&light, w, h, threads, 0.90, 0.46);
+        let grade = Grade { exposure: 1.25, vignette: 0.30, grain: 0.012, snap: 0.42 - 0.18 * step(story::ENTERS as f32, story::ENTERS as f32 + 0.4, t) };
+        let mut out = post::tone::develop(&light, w, h, threads, &grade, (t * 30.0) as u32);
+        self.write(&mut out, w, h, t, unit);
+        out
+    }
+
+    /// The few words over the picture: what each layer is when it is taken apart, and the credit.
+    fn write(&self, pic: &mut [V3], w: usize, h: usize, t: f32, unit: f32) {
+        let names = ["wireframe", "depth", "normals", "light", "beauty"];
+        for (k, (start, _)) in FRONTS.iter().enumerate() {
+            let until = if k + 1 < FRONTS.len() { FRONTS[k + 1].0 + 0.035 } else { 26.5 };
+            let from = start + 0.06;
+            if t >= from && t < until {
+                let (x, y) = if kit_tall(w, h) { (70.0, h as f32 / unit - 330.0) } else { (70.0, h as f32 / unit - 74.0) };
+                let shown = if k + 1 == FRONTS.len() { step(26.5, 26.2, t) } else { 1.0 };
+                lens::text(pic, w, h, names[k], x * unit, y * unit, 40.0 * unit, false, 1.15, V3::ONE, shown);
+            }
+        }
+        let shown = step(story::CREDIT as f32, story::CREDIT as f32 + 0.8, t);
+        if shown > 0.0 {
+            let ink = v3(1.0, 0.965, 0.90);
+            if kit_tall(w, h) {
+                for (k, line) in ["Opus 5.6", "Pure Rattle"].iter().enumerate() {
+                    lens::text(pic, w, h, line, 44.0 * unit, (1502.0 + 47.0 * k as f32) * unit, 26.0 * unit, false, 1.05, ink, 0.95 * shown);
+                }
+            } else {
+                lens::text(pic, w, h, "Opus 5.6 | Pure Rattle", 560.0 * unit, 1010.0 * unit, 25.0 * unit, true, 1.0, ink, 0.95 * shown);
+            }
+        }
+    }
+}
+
+/// Which pixels lie so far within something solid that nothing behind it can reach the picture, `r` pixels at least.
+fn buried(layer: &[[f32; 4]], w: usize, h: usize, r: usize) -> Vec<bool> {
+    // How many solid pixels there are above and to the left of each.
+    let mut sums = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0u32;
+        for x in 0..w {
+            row += (layer[y * w + x][3] > 0.997) as u32;
+            sums[(y + 1) * (w + 1) + x + 1] = sums[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let mut out = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+            let n = sums[y1 * (w + 1) + x1] + sums[y0 * (w + 1) + x0] - sums[y0 * (w + 1) + x1] - sums[y1 * (w + 1) + x0];
+            out[y * w + x] = n as usize == (x1 - x0) * (y1 - y0);
+        }
+    }
+    out
+}
+
+fn kit_tall(w: usize, h: usize) -> bool {
+    h > w
+}

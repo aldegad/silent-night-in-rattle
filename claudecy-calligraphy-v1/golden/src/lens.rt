@@ -1,0 +1,174 @@
+//! The camera: it hangs before the page, stays with the pen at first from very near, and draws back until everything is
+//! in the picture.
+
+use maths::{lerp, noise3, step, v3, V3};
+use pen::Ink;
+
+/// The last picture is taken from this far, in its own pixels; there a pixel of the page is a pixel of the picture.
+pub const FAR: f32 = 2000.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Lens {
+    /// What it looks at on the page, and how much larger than in the last picture that is.
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+    pub at: V3,
+    turn: [V3; 3],
+    /// Where it is, and how turned, at the next look.
+    soon: (V3, [V3; 3]),
+    /// How long it is until then.
+    pub rest: f32,
+    /// How wide the lens is open: how fast things blur off the page.
+    pub open: f32,
+}
+
+/// Beat, zoom, how much it follows the pen, how far from the pen it looks, and where it looks when it doesn't follow.
+const KEYS: [[f32; 7]; 17] = [
+    [-4.0, 7.0, 1.0, 10.0, -6.0, 0.0, 0.0],
+    [0.0, 5.2, 1.0, 8.0, -6.0, 0.0, 0.0],
+    [3.0, 3.9, 1.0, 4.0, 0.0, 0.0, 0.0],
+    [7.0, 3.1, 1.0, 20.0, 16.0, 0.0, 0.0],
+    [12.0, 2.75, 1.0, 10.0, 24.0, 0.0, 0.0],
+    [17.0, 2.35, 1.0, 0.0, 34.0, 0.0, 0.0],
+    [20.0, 2.15, 1.0, 40.0, 60.0, 0.0, 0.0],
+    [26.0, 1.95, 1.0, 10.0, 96.0, 0.0, 0.0],
+    [34.0, 1.90, 1.0, -10.0, 112.0, 0.0, 0.0],
+    [41.0, 1.85, 1.0, -60.0, 100.0, 0.0, 0.0],
+    [44.5, 1.85, 1.0, -20.0, 110.0, 0.0, 0.0],
+    [48.5, 1.95, 1.0, 40.0, 16.0, 0.0, 0.0],
+    [52.0, 1.75, 1.0, 50.0, 20.0, 0.0, 0.0],
+    [55.0, 1.50, 0.90, 30.0, 10.0, 960.0, 540.0],
+    [58.5, 1.20, 0.40, 0.0, 0.0, 960.0, 540.0],
+    [62.0, 1.00, 0.0, 0.0, 0.0, 960.0, 540.0],
+    [90.0, 1.00, 0.0, 0.0, 0.0, 960.0, 540.0],
+];
+
+fn keyed(b: f32) -> [f32; 7] {
+    let n = KEYS.len();
+    let mut i = 0;
+    while i + 2 < n && b > KEYS[i + 1][0] {
+        i += 1;
+    }
+    let (p, q) = (KEYS[i], KEYS[i + 1]);
+    let h = q[0] - p[0];
+    let t = maths::clamp((b - p[0]) / h, 0.0, 1.0);
+    let mut out = [0.0; 7];
+    for k in 1..7 {
+        let v = |j: usize| if k == 1 { KEYS[j][k].ln() } else { KEYS[j][k] };
+        // The slope at a key is flat where the values turn back, so nothing overshoots.
+        let slope = |j: usize| -> f32 {
+            if j == 0 || j == n - 1 {
+                return 0.0;
+            }
+            let (a, c) = ((v(j) - v(j - 1)) / (KEYS[j][0] - KEYS[j - 1][0]), (v(j + 1) - v(j)) / (KEYS[j + 1][0] - KEYS[j][0]));
+            if a * c <= 0.0 { 0.0 } else { 2.0 * a * c / (a + c) }
+        };
+        let (t2, t3) = (t * t, t * t * t);
+        let x = v(i) * (2.0 * t3 - 3.0 * t2 + 1.0) + h * slope(i) * (t3 - 2.0 * t2 + t) + v(i + 1) * (3.0 * t2 - 2.0 * t3) + h * slope(i + 1) * (t3 - t2);
+        out[k] = if k == 1 { x.exp() } else { x };
+    }
+    out
+}
+
+/// The beat at a time, turned back from `story::beat_at`.
+pub fn beat_of(t: f32) -> f32 {
+    let (mut lo, mut hi) = (-8.0f64, 90.0f64);
+    for _ in 0..40 {
+        let mid = (lo + hi) * 0.5;
+        if story::beat_at(mid) < t as f64 { lo = mid } else { hi = mid }
+    }
+    lo as f32
+}
+
+impl Lens {
+    pub fn zoom_at(t: f32) -> f32 {
+        keyed(beat_of(t))[1]
+    }
+
+    pub fn new(ink: &Ink, t: f32) -> Lens {
+        let b = beat_of(t);
+        let k = keyed(b);
+        // Where the pen has been and will be, softly: the camera is no fly. The steps are fine, or it would tremble with
+        // each of them that the pen's quick ways go by.
+        let (mut sx, mut sy, mut n, mut m) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in -168i32..=168 {
+            let s = i as f32 * 0.01;
+            let p = ink.pen(t + s + 0.06);
+            let (a, c) = ((-(s / 0.52) * (s / 0.52)).exp(), (-(s / 0.80) * (s / 0.80)).exp());
+            sx += p.x * a;
+            n += a;
+            sy += p.y * c;
+            m += c;
+        }
+        let zoom = k[1];
+        let calm = step(1.0, 3.0, zoom);
+        let sway = |q: f32| noise3(v3(t * 0.31, q, 0.5)) + 0.4 * noise3(v3(t * 0.83, q, 4.5));
+        let x = lerp(k[5], sx / n + k[3], k[2]) + sway(1.0) * lerp(2.0, 5.0, calm);
+        let y = lerp(k[6], sy / m + k[4], k[2]) + sway(2.0) * lerp(1.6, 4.0, calm);
+        // It leans a little to where it goes, and stands straight at the end.
+        let free = k[2];
+        let yaw = free * (0.115 * (b * 0.21 + 0.5).sin() + 0.02 * sway(3.0));
+        let pitch = free * (0.075 * (b * 0.16 + 2.1).sin() + 0.015 * sway(4.0));
+        let roll = free * (0.040 * (b * 0.13 + 1.0).sin()) + 0.0016 * sway(5.0);
+        let spin = |v: V3| v.spin(v3(0.0, 0.0, 1.0), roll).spin(v3(1.0, 0.0, 0.0), pitch).spin(v3(0.0, 1.0, 0.0), yaw);
+        let turn = [spin(v3(1.0, 0.0, 0.0)), spin(v3(0.0, 1.0, 0.0)), spin(v3(0.0, 0.0, 1.0))];
+        let near = FAR / zoom;
+        let at = v3(x, y, 0.0) - turn[2] * near;
+        Lens { x, y, zoom, at, turn, soon: (at, turn), rest: 0.0, open: lerp(4_200.0, 17_000.0, step(1.0, 4.0, zoom)) }
+    }
+
+    /// The way that a point of the picture looks, from its middle, in pixels of a picture 1920 wide.
+    #[inline(always)]
+    pub fn way(&self, x: f32, y: f32) -> V3 {
+        self.turn[0] * x + self.turn[1] * y + self.turn[2] * FAR
+    }
+
+    /// Where that way meets the sheet at a depth, as a place in the last picture.
+    #[inline(always)]
+    pub fn meet(&self, way: V3, deep: f32) -> (f32, f32) {
+        let k = (deep - self.at.z) / way.z;
+        let s = FAR / (FAR + deep);
+        (960.0 + (self.at.x + way.x * k - 960.0) * s, 540.0 + (self.at.y + way.y * k - 540.0) * s)
+    }
+
+    /// Where a point in space shows, from the picture's middle, and how large a pixel of the page is there.
+    pub fn see(&self, p: V3) -> Option<(f32, f32, f32)> {
+        let d = p - self.at;
+        let z = d.dot(self.turn[2]);
+        if z < 30.0 {
+            return None;
+        }
+        let s = FAR / z;
+        Some((d.dot(self.turn[0]) * s, d.dot(self.turn[1]) * s, s))
+    }
+
+    /// The same lens, knowing where it goes next.
+    pub fn before(mut self, next: &Lens, rest: f32) -> Lens {
+        self.soon = (next.at, next.turn);
+        self.rest = rest;
+        self
+    }
+
+    /// How far a point in space goes over the picture until the next look.
+    pub fn slide(&self, p: V3, from: (f32, f32)) -> (f32, f32) {
+        let (at, turn) = &self.soon;
+        let d = p - *at;
+        let s = FAR / d.dot(turn[2]).max(30.0);
+        (d.dot(turn[0]) * s - from.0, d.dot(turn[1]) * s - from.1)
+    }
+
+    /// The point in space that shows at a place of the last picture, on a sheet at a depth.
+    pub fn hang(x: f32, y: f32, deep: f32) -> V3 {
+        let s = (FAR + deep) / FAR;
+        v3(960.0 + (x - 960.0) * s, 540.0 + (y - 540.0) * s, deep)
+    }
+
+    /// How far a point at a depth is smeared, as a radius in the picture.
+    #[inline(always)]
+    pub fn blur(&self, deep: f32) -> f32 {
+        let d = FAR / self.zoom;
+        let z = (d + deep).max(60.0);
+        self.open * deep.abs() / (z * d)
+    }
+}

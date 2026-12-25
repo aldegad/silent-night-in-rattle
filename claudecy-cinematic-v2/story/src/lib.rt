@@ -1,0 +1,183 @@
+//! When everything happens, for the picture and the sound alike. Three beats to a bar, and a bar takes one second, so a
+//! beat is ten pictures long.
+#![dialect(Rust)]
+
+/// Pictures in a second.
+pub const RATE: u32 = 30;
+/// Seconds in all.
+pub const LENGTH: f64 = 46.0;
+pub const FRAMES: usize = 1380;
+pub const BAR: f64 = 1.0;
+pub const BEAT: f64 = BAR / 3.0;
+
+/// The golden wave that turns lines into a world is already on its way in the first picture. It passes the lens here.
+pub const WAVE: f64 = -0.42;
+pub const PASSED: f64 = 1.0;
+/// From the first picture on the pen's light runs ahead of us: out of the drawn world over the ice, where its line becomes
+/// a bridge. Here it comes to the shore, and the line becomes the village's road.
+pub const SPARK: f64 = 2.0;
+/// The road leaves the ground and climbs into the sky, to where the first letter begins.
+pub const RISE: f64 = 10.0 * BEAT;
+/// The last dot is set. The light leaves the page, flies once about the words, and all of them flash up when it rests.
+pub const DONE: f64 = 11.06;
+pub const SHOWN: f64 = 13.0;
+/// It leaps up; from here on it draws in all the light about it, until it is a dark point that bends the sky; it falls;
+/// and it strikes the ice: the great tree goes up.
+pub const LEAP: f64 = 15.0;
+pub const GATHER: f64 = 15.14;
+pub const FALL: f64 = 15.70;
+pub const STRIKE: f64 = 16.0;
+/// The star on its top comes on.
+pub const STAR: f64 = 22.0;
+/// The picture is taken apart into lines, depth, facing and light, and put together again.
+pub const APART: f64 = 24.0;
+pub const WHOLE: f64 = 26.0;
+/// White light, and out of it we dive once more through the valley.
+pub const FLASH: f64 = 29.6;
+pub const HER: f64 = 30.0;
+/// Claudecy springs into the picture.
+pub const ENTERS: f64 = 34.0;
+/// From her fingertip a line of gold goes out under the words.
+pub const DRAW: f64 = 35.0;
+pub const DRAWN: f64 = 37.5;
+pub const WINK: f64 = 38.0;
+/// The last chord, and the star at her fingertip bursts.
+pub const BURST: f64 = 40.0;
+pub const CREDIT: f64 = 42.0;
+/// The ring of the first second closes again, and leaves the world behind her drawn, as it was when it all began.
+pub const CLOSES: f64 = 44.4;
+
+/// The time of a beat, counted from the start.
+pub fn beat_at(b: f64) -> f64 {
+    b * BEAT
+}
+
+/// One stroke of the pen: the beats on which it comes down, presses for the first time, and lifts; and how much of a
+/// beat passes between the marks in the letter's own drawing.
+#[derive(Clone, Copy, Debug)]
+pub struct Stroke {
+    pub start: f64,
+    pub press: f64,
+    pub end: f64,
+    pub pace: f64,
+}
+
+const fn s(start: f64, press: f64, end: f64, pace: f64) -> Stroke {
+    Stroke { start, press, end, pace }
+}
+
+/// M, its curl, e r r y; C h r i s t m a s; the bar of the t and the dot of the i. The pen is quick: it presses on every beat.
+pub const STROKES: [Stroke; 17] = [
+    s(12.4, 13.0, 14.7333, 0.5),
+    s(14.8667, 15.2, 15.5333, 0.6667),
+    s(15.5333, 16.0, 16.6, 0.6667),
+    s(16.6, 17.0, 17.5333, 0.6667),
+    s(17.6, 18.0, 18.6, 0.6667),
+    s(18.6667, 19.0, 20.4, 0.5),
+    s(21.3333, 22.0, 22.6, 0.4),
+    s(22.6, 23.0, 23.6667, 0.3667),
+    s(23.6667, 24.0, 24.6, 0.6667),
+    s(24.6667, 25.0, 25.6, 0.6667),
+    s(25.6667, 26.0, 26.5333, 0.6667),
+    s(26.6, 27.0, 27.6, 0.6667),
+    s(27.6, 28.0, 29.5333, 0.6333),
+    s(29.6, 30.0, 30.8, 0.5),
+    s(30.8667, 31.2, 31.6667, 0.6667),
+    s(31.8, 32.0, 32.2, 0.6667),
+    s(32.9333, 33.0, 33.0667, 0.6667),
+];
+
+/// Every press of the pen: the time, and how heavy it is. Each sends a ring of light over the valley.
+pub const PRESSES: [(f64, f32); 19] = [
+    (4.333333, 1.0),
+    (4.666667, 1.0),
+    (5.333333, 0.7),
+    (5.666667, 0.7),
+    (6.000000, 0.7),
+    (6.333333, 0.9),
+    (7.333333, 1.0),
+    (7.666667, 0.9),
+    (8.000000, 0.7),
+    (8.333333, 0.7),
+    (8.666667, 0.6),
+    (9.000000, 0.8),
+    (9.333333, 0.7),
+    (9.533333, 0.6),
+    (9.733333, 0.6),
+    (10.000000, 0.8),
+    (10.400000, 0.6),
+    (10.666667, 0.8),
+    (11.000000, 0.9),
+];
+
+/// When the light that flies about the words rushes past the lens, how near, and from which side to which.
+pub const PASSES: [(f64, f32, f32, f32); 3] = [(11.26, 1.0, -0.3, 0.9), (11.80, 0.45, 0.8, -0.8), (12.35, 0.9, -0.95, 0.3)];
+
+/// Seconds between two pictures.
+pub const TICK: f64 = 1.0 / RATE as f64;
+
+/// When the lens is thrown from one place to another: the moment at which it is fastest, and how strongly.
+pub const WHIPS: [(f64, f32); 7] = [(0.75, 1.0), (3.60, 0.9), (6.95, 0.9), (11.20, 0.7), (15.84, 0.9), (23.7, 1.0), (29.4, 1.0)];
+
+/// A rocket that bursts: the time, how large, where (metres: to the right, up, and towards us) and its colour, from 0 for
+/// gold over 1 for rose, 2 for blue and 3 for green.
+#[derive(Clone, Copy, Debug)]
+pub struct Rocket {
+    pub t: f64,
+    pub size: f32,
+    pub at: [f32; 3],
+    pub hue: u32,
+}
+
+const fn r(t: f64, size: f32, x: f32, y: f32, z: f32, hue: u32) -> Rocket {
+    Rocket { t, size, at: [x, y, z], hue }
+}
+
+pub const ROCKETS: [Rocket; 46] = [
+    r(17.00, 0.8, -150.0, 150.0, -300.0, 0),
+    r(17.50, 0.7, 165.0, 135.0, -330.0, 1),
+    r(18.00, 0.9, 90.0, 185.0, -380.0, 0),
+    r(18.67, 0.7, -210.0, 175.0, -380.0, 2),
+    r(19.00, 0.9, -95.0, 200.0, -320.0, 0),
+    r(19.50, 0.7, 215.0, 170.0, -300.0, 3),
+    r(20.00, 1.0, 130.0, 215.0, -340.0, 0),
+    r(20.50, 0.8, -170.0, 220.0, -360.0, 1),
+    r(21.00, 0.9, -240.0, 190.0, -300.0, 0),
+    r(21.33, 0.7, 60.0, 240.0, -420.0, 2),
+    r(21.67, 0.8, 230.0, 225.0, -360.0, 0),
+    r(22.00, 1.3, 0.0, 235.0, -330.0, 0),
+    r(22.50, 0.9, -130.0, 215.0, -300.0, 1),
+    r(23.00, 0.9, 160.0, 205.0, -320.0, 0),
+    r(23.33, 0.7, -60.0, 260.0, -400.0, 3),
+    r(24.40, 0.9, 120.0, 190.0, -320.0, 0),
+    r(25.00, 0.9, -140.0, 200.0, -330.0, 1),
+    r(25.50, 0.9, 40.0, 225.0, -360.0, 0),
+    r(26.00, 1.4, -70.0, 215.0, -310.0, 0),
+    r(26.17, 1.1, 150.0, 205.0, -330.0, 1),
+    r(26.33, 1.0, -220.0, 190.0, -330.0, 0),
+    r(26.67, 1.0, 235.0, 215.0, -350.0, 2),
+    r(27.00, 1.2, 60.0, 245.0, -360.0, 0),
+    r(27.50, 1.0, -150.0, 235.0, -340.0, 3),
+    r(28.00, 1.3, 170.0, 230.0, -320.0, 0),
+    r(28.33, 1.0, -40.0, 265.0, -380.0, 1),
+    r(28.67, 1.1, -230.0, 225.0, -340.0, 0),
+    r(29.00, 1.3, 110.0, 250.0, -330.0, 0),
+    r(29.33, 1.2, -110.0, 240.0, -320.0, 0),
+    r(30.67, 1.0, -120.0, 200.0, -380.0, 0),
+    r(31.33, 0.9, 40.0, 215.0, -400.0, 1),
+    r(32.00, 1.0, -190.0, 205.0, -330.0, 0),
+    r(32.67, 1.0, -40.0, 230.0, -360.0, 2),
+    r(33.33, 1.2, 70.0, 240.0, -340.0, 0),
+    r(34.00, 1.1, -110.0, 300.0, -380.0, 0),
+    r(38.00, 0.9, 62.0, 300.0, -380.0, 1),
+    r(39.00, 0.9, -190.0, 330.0, -390.0, 0),
+    r(40.00, 1.4, 62.0, 285.0, -360.0, 0),
+    r(40.17, 1.1, -230.0, 310.0, -380.0, 0),
+    r(40.33, 1.2, -80.0, 335.0, -400.0, 1),
+    r(40.67, 1.0, 40.0, 350.0, -400.0, 2),
+    r(41.00, 1.1, -250.0, 320.0, -380.0, 0),
+    r(41.50, 0.9, -30.0, 345.0, -400.0, 3),
+    r(42.00, 0.9, 95.0, 335.0, -420.0, 0),
+    r(43.00, 0.9, -140.0, 345.0, -400.0, 1),
+    r(44.00, 0.9, 50.0, 340.0, -400.0, 0),
+];

@@ -1,0 +1,213 @@
+//! What the world is like at a moment: which lights burn, where the spark is, how high the tree has grown.
+
+use crate::gold::{nib, Page};
+use crate::kit::Kit;
+use maths::{lerp, sat, step, v3, V3, TAU};
+
+/// A light that shines on everything.
+#[derive(Clone, Copy, Debug)]
+pub struct Beam {
+    pub at: V3,
+    pub glow: V3,
+    /// It has a size, so near places aren't burnt.
+    pub soft: f32,
+    pub casts: bool,
+}
+
+/// A ring of light that runs over the ground.
+#[derive(Clone, Copy, Debug)]
+pub struct Ring {
+    pub at: V3,
+    pub r: f32,
+    pub wide: f32,
+    pub glow: f32,
+}
+
+#[derive(Clone)]
+pub struct Now {
+    pub t: f32,
+    pub spark: Option<(V3, f32)>,
+    pub beams: Vec<Beam>,
+    pub rings: Vec<Ring>,
+    /// How large the great tree is, from 0 to 1, and how far up its lights burn.
+    pub tree: f32,
+    pub lit: f32,
+    pub star: f32,
+    /// How strongly the first wave's vision still burns.
+    pub vision: f32,
+    /// The northern lights: how bright, and how far wound up.
+    pub north: f32,
+    pub wind: f32,
+}
+
+const S: fn(f64) -> f32 = |x| x as f32;
+
+/// How strongly the star draws everything in before it falls: 1 when it is a dark point.
+pub fn pull(t: f32) -> f32 {
+    step(S(story::GATHER), S(story::GATHER) + 0.36, t) * (1.0 - step(S(story::FALL) - 0.02, S(story::FALL) + 0.14, t))
+}
+
+/// The way of the light about the words, once around: before them to the right, behind them to the left, and before them
+/// again up to its place.
+fn about(page: &Page, from: V3, rest: V3, u: f32) -> V3 {
+    let e = 1.0 - (1.0 - u).powf(1.35);
+    let a = -0.21 + (TAU + 0.54) * e;
+    let ring = page.mid + v3(112.0 * a.sin(), lerp(-36.0, 46.0, step(0.05, 0.95, e)) + 9.0 * (a + 0.6).sin(), 8.0 + 50.0 * a.cos());
+    from.lerp(ring, step(0.0, 0.16, e)).lerp(rest, step(0.78, 1.0, e))
+}
+
+/// Where the light of the pen is, all the way from its first spark to the ice, and how strong.
+pub fn spark(kit: &Kit, t: f32) -> Option<(V3, f32)> {
+    let (on, off) = (S(story::beat_at(story::STROKES[0].start)), S(story::STRIKE));
+    if t < -1.2 || t >= off {
+        return None;
+    }
+    let page = &kit.stage.page;
+    if t < on {
+        // It draws the bridge and the road, and flares where it comes to land and where it leaves it.
+        let flare = |at: f64, force: f32| { let a = t - S(at); if a < 0.0 { 0.0 } else { force * (-a / 0.16).exp() } };
+        return Some((kit.road.head(t), 0.62 + flare(story::SPARK, 0.8) + flare(story::RISE, 0.7)));
+    }
+    let last = S(story::DONE);
+    if t < last {
+        let (p, down, _) = nib(&kit.ink, page, t);
+        let kick = story::PRESSES.iter().map(|(a, f)| {
+            let d = t - *a as f32;
+            if d >= 0.0 && d < 0.6 { f * (-d / 0.12).exp() } else { 0.0 }
+        }).fold(0.0f32, |a, b| a + b);
+        return Some((p, if down { 1.0 } else { 0.7 } + 0.8 * kick));
+    }
+    let rest = page.at(760.0, 96.0, 9.0);
+    let over = S(story::SHOWN);
+    if t < over {
+        let from = nib(&kit.ink, page, last - 0.004).0;
+        let u = (t - last) / (over - last);
+        return Some((about(page, from, rest, u), 1.5 - 0.3 * u));
+    }
+    if t < S(story::LEAP) {
+        let a = t - over;
+        let sway = v3((a * 2.1).sin() * 0.9, (a * 3.0).sin() * 1.1, 0.0) * step(0.0, 0.8, a);
+        return Some((rest + sway * step(S(story::LEAP), S(story::LEAP) - 0.3, t), 1.0 + 1.8 * (-a / 0.22).exp()));
+    }
+    // It leaps, hangs while it draws the light in, and falls.
+    let u = t - S(story::LEAP);
+    let foot = kit.stage.tree + v3(0.0, 0.5, 0.0);
+    let top = v3(lerp(rest.x, foot.x, 0.72), rest.y.max(kit.stage.high) + 34.0, lerp(rest.z, foot.z, 0.7));
+    let fall = S(story::FALL - story::LEAP);
+    let p = if u < fall {
+        let k = sat(u / 0.40);
+        let k = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+        rest.lerp(top, k)
+    } else {
+        let k = (u - fall) / (1.0 - fall);
+        top.lerp(foot, k * k)
+    };
+    let dark = step(S(story::GATHER) + 0.04, S(story::GATHER) + 0.34, t) * (1.0 - step(fall + 0.06, fall + 0.14, u));
+    Some((p, (1.3 + 1.6 * u) * (1.0 - 0.97 * dark)))
+}
+
+/// How large the great tree is. It stands in the first wave's vision, and then again when the spark has struck the ice.
+pub fn tree(t: f32) -> f32 {
+    let first = 1.0 - step(1.05, 1.75, t);
+    let k = (t - S(story::STRIKE)) / 1.9;
+    let again = if k <= 0.0 { 0.0 } else if k >= 1.0 { 1.0 } else {
+        // It shoots up, a little too far, and settles.
+        let e = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+        e * (1.0 + 0.07 * (k * 3.141_592).sin() * (1.0 - k * 0.3))
+    };
+    first.max(again)
+}
+
+/// The colour of a rocket.
+pub fn hue(k: u32) -> V3 {
+    [v3(1.0, 0.66, 0.26), v3(1.0, 0.24, 0.34), v3(0.36, 0.56, 1.0), v3(0.30, 1.0, 0.50)][k as usize % 4]
+}
+
+impl Now {
+    pub fn new(kit: &Kit, t: f32) -> Now {
+        let vision = 1.0 - step(1.10, 2.05, t);
+        let mut beams = Vec::new();
+        let spark = spark(kit, t);
+        if let Some((at, k)) = spark {
+            // Down on the snow it would burn all to white.
+            let low = 1.0 - (0.88 + 0.06 * step(2.2, 3.0, t)) * step(30.0, 9.0, at.y);
+            beams.push(Beam { at: at + V3::UP * (8.0 * (1.0 - low)), glow: v3(1.0, 0.60, 0.22) * (2700.0 * k * low), soft: 1100.0, casts: true });
+        }
+        let tree = tree(t);
+        let lit = if t < 3.0 { 1.0 } else { step(S(story::STRIKE) + 0.1, S(story::STAR) - 0.2, t).powf(0.8) };
+        let star = if t < 3.0 { vision } else { step(S(story::STAR) - 0.05, S(story::STAR) + 0.25, t) * (1.0 + 2.2 * (-(t - S(story::STAR)).max(0.0) / 0.5).exp()) };
+        if tree > 0.02 {
+            let own = if t < 3.0 { vision } else { 1.0 };
+            let high = kit.stage.high * tree;
+            for (k, share) in [(0.12f32, 1.0f32), (0.34, 0.85), (0.58, 0.55)] {
+                let on = sat((lit - k + 0.15) * 5.0);
+                if on > 0.0 {
+                    beams.push(Beam { at: kit.stage.tree + V3::UP * (high * k), glow: v3(1.0, 0.56, 0.20) * (1250.0 * share * on * own), soft: 700.0, casts: false });
+                }
+            }
+            if star > 0.0 {
+                beams.push(Beam { at: kit.stage.tree + V3::UP * (high * 1.02), glow: v3(1.0, 0.78, 0.45) * (1100.0 * star), soft: 300.0, casts: false });
+            }
+        }
+        // The spark strikes the ice.
+        let hit = t - S(story::STRIKE);
+        if hit >= 0.0 && hit < 2.5 {
+            beams.push(Beam { at: kit.stage.tree + V3::UP * 9.0, glow: v3(1.0, 0.72, 0.38) * (16_000.0 * (-hit / 0.34).exp()), soft: 900.0, casts: true });
+        }
+        for r in &story::ROCKETS {
+            let a = t - r.t as f32;
+            if a >= 0.0 && a < 2.2 {
+                let k = (-a / 0.42).exp() * (1.0 + 0.25 * (a * 61.0).sin());
+                beams.push(Beam { at: crate::glow::burst(kit.stage.tall, r), glow: hue(r.hue).lerp(V3::ONE, 0.25) * (8_500.0 * r.size * k), soft: 900.0, casts: false });
+            }
+        }
+        let mut rings = Vec::new();
+        for (at, force) in story::PRESSES {
+            let a = t - at as f32;
+            if a > 0.0 && a < 1.7 {
+                rings.push(Ring { at: crate::kit::under(&kit.ink, &kit.stage.page, at as f32), r: 170.0 * a, wide: 5.0 + 9.0 * a, glow: 1.9 * force * (-a / 0.55).exp() });
+            }
+        }
+        for (at, force) in [(story::SPARK, 1.5f32), (story::RISE, 1.2)] {
+            let a = t - at as f32;
+            if a > 0.0 && a < 1.7 {
+                rings.push(Ring { at: kit.road.head(at as f32), r: 150.0 * a, wide: 5.0 + 9.0 * a, glow: force * (-a / 0.5).exp() });
+            }
+        }
+        if hit > 0.0 && hit < 3.0 {
+            rings.push(Ring { at: kit.stage.tree, r: 165.0 * hit, wide: 8.0 + 14.0 * hit, glow: 7.0 * (-hit / 0.75).exp() });
+        }
+        for (at, g) in [(story::STAR, 3.0f32), (story::WHOLE, 3.5), (story::BURST, 2.2)] {
+            let a = t - S(at);
+            if a > 0.0 && a < 3.0 {
+                rings.push(Ring { at: kit.stage.tree, r: 190.0 * a, wide: 10.0 + 14.0 * a, glow: g * (-a / 0.8).exp() });
+            }
+        }
+        let north = 0.75 + 0.35 * step(12.0, 14.0, t) + 1.15 * step(16.0, 21.0, t) + 0.5 * step(25.9, 26.4, t) - 1.1 * step(29.8, 31.0, t) + 0.5 * vision;
+        let wind = 2.6 * step(15.5, 23.5, t) + 0.035 * (t - 16.0).max(0.0);
+        Now { t, spark, beams, rings, tree, lit, star, vision, north, wind }
+    }
+
+    /// How brightly a light burns that wakes at `on`, with a flare at first.
+    #[inline(always)]
+    pub fn burns(&self, on: f32) -> f32 {
+        let a = self.t - on;
+        let own = if a <= 0.0 { 0.0 } else { sat(a / 0.10) * (1.0 + 1.6 * (-a / 0.28).exp()) };
+        own.max(self.vision)
+    }
+
+    /// The light that a ring brings to a place on the ground.
+    #[inline(always)]
+    pub fn sweep(&self, p: V3) -> f32 {
+        let mut s = 0.0;
+        for r in &self.rings {
+            let (dx, dz) = (p.x - r.at.x, p.z - r.at.z);
+            let d = ((dx * dx + dz * dz).sqrt() - r.r) / r.wide;
+            if d > -4.0 && d < 1.5 {
+                // Sharp in front, with a trail.
+                s += r.glow * if d > 0.0 { (-d * d * 4.0).exp() } else { (d * 1.3).exp() };
+            }
+        }
+        s
+    }
+}

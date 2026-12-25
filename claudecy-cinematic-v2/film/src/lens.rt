@@ -1,0 +1,117 @@
+//! What the glass itself adds to strong lights: rays, a long thin streak, rings and ghosts. And the few words that are laid
+//! over the picture.
+
+use maths::{sat, step, v3, V3, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Flare {
+    pub x: f32,
+    pub y: f32,
+    pub power: f32,
+    pub turn: f32,
+    pub tint: V3,
+}
+
+/// Lays the flares over the light of a picture.
+pub fn flares(list: &[Flare], light: &mut Vec<V3>, w: usize, h: usize, threads: usize) {
+    if list.is_empty() {
+        return;
+    }
+    let unit = w.min(h) as f32 / 1080.0;
+    let per = 1.0 / unit;
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+    let sum = Mutex::new(std::mem::take(light));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let y = next.fetch_add(1, Ordering::Relaxed);
+                if y >= h {
+                    break;
+                }
+                let mut row = vec![V3::ZERO; w];
+                for (x, o) in row.iter_mut().enumerate() {
+                    for f in list {
+                        *o += one(f, x as f32 + 0.5, y as f32 + 0.5, cx, cy, per);
+                    }
+                }
+                let mut sum = sum.lock().unwrap();
+                for (a, b) in sum[y * w..(y + 1) * w].iter_mut().zip(&row) {
+                    *a += *b;
+                }
+            });
+        }
+    });
+    *light = sum.into_inner().unwrap();
+}
+
+fn one(f: &Flare, x: f32, y: f32, cx: f32, cy: f32, per: f32) -> V3 {
+    let (dx, dy) = ((x - f.x) * per, (y - f.y) * per);
+    let r2 = dx * dx + dy * dy;
+    let r = r2.sqrt();
+    let reach = 150.0 + 260.0 * f.power.min(2.5);
+    let mut c = V3::ZERO;
+    // Six long rays and six short ones between.
+    if r < reach * 5.0 {
+        let a = dy.atan2(dx) + f.turn;
+        let k = (a * 3.0).cos();
+        let k = k * k;
+        let k4 = k * k * k * k;
+        let k16 = k4 * k4 * k4 * k4;
+        let sharp = k16 * k16 * k16 * k16;
+        let m = (a * 3.0).sin();
+        let m = m * m;
+        let m4 = m * m * m * m;
+        let m16 = m4 * m4 * m4 * m4;
+        let wide = 1.0 / (1.0 + r * 0.030);
+        c += f.tint * ((sharp * (-r / reach).exp() * 1.5 + m16 * m16 * m16 * (-r / (reach * 0.45)).exp() * 0.9) * wide.sqrt());
+        c += f.tint * (1.1 / (1.0 + r2 * 0.0035) + 0.10 * (-r / 170.0).exp());
+    }
+    // The streak.
+    let s = (-dy.abs() * 0.60).exp() * (-dx.abs() / (reach * 1.7)).exp() + 0.16 * (-dy.abs() * 0.11).exp() * (-dx.abs() / (reach * 1.1)).exp();
+    c += v3(0.62, 0.74, 1.0).lerp(f.tint, 0.45) * (0.62 * s);
+    // A ring, its colours a little apart.
+    let ring = |at: f32| { let e = (r - at) / 11.0; (-e * e).exp() };
+    c += v3(ring(300.0), ring(292.0), ring(284.0)) * 0.040;
+    // Ghosts on the line through the middle.
+    let (vx, vy) = (cx - f.x, cy - f.y);
+    for (k, size, g, tint) in [(0.42f32, 34.0f32, 0.050f32, v3(0.5, 0.9, 1.0)), (0.72, 15.0, 0.070, v3(1.0, 0.8, 0.5)), (1.32, 62.0, 0.036, v3(0.6, 1.0, 0.7)), (1.58, 24.0, 0.060, v3(1.0, 0.6, 0.8)), (1.95, 104.0, 0.026, v3(0.7, 0.7, 1.0))] {
+        let (gx, gy) = ((x - f.x - vx * k) * per, (y - f.y - vy * k) * per);
+        let d2 = gx * gx + gy * gy;
+        if d2 < size * size * 1.4 {
+            // The iris has six blades.
+            let a = gy.atan2(gx) + 0.3;
+            let part = TAU / 6.0;
+            let b = a - (a / part).round() * part;
+            let d = d2.sqrt() * b.cos() / 0.93;
+            let edge = sat((size - d) * 0.35);
+            c += tint * (g * edge * (0.45 + 0.75 * (d / size) * (d / size)));
+        }
+    }
+    c * f.power
+}
+
+/// Writes a line of text over a finished picture. `size` is how high its capitals are.
+pub fn text(pic: &mut [V3], w: usize, h: usize, words: &str, x: f32, y: f32, size: f32, middle: bool, weight: f32, colour: V3, shown: f32) {
+    if shown <= 0.0 {
+        return;
+    }
+    let (strokes, wide) = letters::set(words, size, 0.24);
+    let x = if middle { x - wide * 0.5 } else { x };
+    let half = size * 0.052 * weight;
+    let lines: Vec<[f32; 4]> = strokes.iter().map(|s| [x + s[0], y - s[1], x + s[2], y - s[3]]).collect();
+    let soft = size * 0.55;
+    let (x0, x1) = ((x - soft).max(0.0) as usize, ((x + wide + soft) as usize).min(w));
+    let (y0, y1) = ((y - size * 1.2 - soft).max(0.0) as usize, ((y + size * 0.35 + soft) as usize).min(h));
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = letters::off(&lines, px as f32 + 0.5, py as f32 + 0.5);
+            let on = sat(half - d + 0.5);
+            let shade = 0.45 * step(soft, 0.0, d);
+            let p = &mut pic[py * w + px];
+            *p = (*p * (1.0 - shade * shown)).lerp(colour, on * shown);
+        }
+    }
+}

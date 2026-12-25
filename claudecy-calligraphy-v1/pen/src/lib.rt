@@ -1,0 +1,9 @@
+//! The hand that writes. A letter is a path of the pen, thick where it comes down and thin where it goes up; the words
+//! are such paths, one after another, and each point of them has its own time.
+#![dialect(Rust)]
+
+pub mod curve;
+pub mod letters;
+mod script;
+
+pub use script::{Cut, Ink, Mark, Pen, Stroke, WHOLE};

@@ -1,0 +1,83 @@
+//! Firs under snow: tiers of boughs, each a little narrower than the one below.
+
+use crate::sheet::{cell, Cell};
+use maths::{fbm, lerp, noise3, sat, step, v3, V3};
+
+#[derive(Clone, Copy)]
+pub struct Fir {
+    /// Its foot, and its height in pixels.
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+    pub dark: V3,
+    pub snow: V3,
+    pub seed: f32,
+}
+
+const TIERS: usize = 6;
+const TALL: f32 = 0.27;
+
+impl Fir {
+    /// What is there, if it is on the tree.
+    pub fn at(&self, x: f32, y: f32) -> Option<Cell> {
+        let (u, v) = ((x - self.x) / self.h, (self.y - y) / self.h);
+        if u.abs() > 0.30 || v < 0.0 || v > 1.12 {
+            return None;
+        }
+        let q = self.seed;
+        // Fine things are as fine on a small tree as on a big one.
+        let fine = self.h / 160.0;
+        for k in (0..TIERS).rev() {
+            let low = 0.06 + 0.155 * k as f32;
+            let t = (v - low) / TALL;
+            if t > 1.0 || t < -0.16 {
+                continue;
+            }
+            let half = 0.22 * (1.0 - k as f32 / 6.6) + 0.022;
+            let c = (1.0 - t).max(0.0);
+            let s = (1.3 - (1.69 - 1.2 * c.min(1.0)).max(0.0).sqrt()) / 0.6;
+            let ragged = 1.0 + 0.16 * noise3(v3(v * 46.0 * fine.sqrt(), q + k as f32 * 3.0, u.signum() * 4.0)) + 0.07 * noise3(v3(v * 130.0 * fine, q, u.signum() * 9.0));
+            let wide = half * (0.7 * s + 0.3 * s * s) * ragged;
+            let e = u / wide.max(1e-4);
+            if e.abs() > 1.0 {
+                continue;
+            }
+            // The boughs' tips hang below the tier's edge.
+            let a = u / half;
+            let tips = -0.10 + 0.12 * (a * 6.3 + q * 1.7 + k as f32).sin().abs() + 0.08 * noise3(v3(a * 9.0 * fine.sqrt(), q + 7.0, k as f32)) + 0.05 * a * a;
+            if t < tips {
+                continue;
+            }
+            let lump = noise3(v3(a * 2.4 + q, k as f32 * 3.7, q)) * 0.55 + noise3(v3(a * 7.0 * fine.sqrt(), v * 24.0, q + 2.0)) * 0.30;
+            let line = 0.40 + 0.34 * lump - 0.10 * a + if k + 1 == TIERS { 0.24 } else { 0.0 };
+            let edge = 0.03;
+            let mut snow = step(line - edge, line + edge, t);
+            // Some lies on the ends of the lower boughs too.
+            let clump = noise3(v3(a * 5.0 * fine.sqrt() + 3.0, v * 34.0 * fine.sqrt(), q + 5.0));
+            snow = snow.max(step(0.22, 0.34, clump + 0.24 * e.abs() - 0.12) * step(tips + 0.02, tips + 0.10, t));
+            // Under the tier above it is dark.
+            let above = if k + 1 < TIERS { (low + 0.155) - v } else { 1.0 };
+            let shade = lerp(0.45, 1.0, step(-0.02, 0.085, above));
+            let needles = 0.62 + 0.75 * fbm(v3(u * 95.0 * fine.sqrt(), v * 60.0 * fine.sqrt() - u.abs() * 40.0, q), 3) + 0.30 * step(0.4, 0.0, t);
+            let under = 1.0 - 0.42 * step(line - 0.16, line - 0.02, t) * (1.0 - snow);
+            let round = 1.0 - 0.28 * e * e;
+            let dark = self.dark * (needles.max(0.25) * under);
+            let white = self.snow * (0.90 + 0.22 * noise3(v3(u * 30.0 * fine, v * 30.0 * fine, q + 9.0)));
+            let colour = dark.lerp(white, snow) * (shade * round);
+            let nx = 0.80 * e + 0.25 * noise3(v3(u * 40.0 * fine, v * 40.0 * fine, q + 11.0));
+            let ny = lerp(-0.15, -0.55, snow) + 0.2 * noise3(v3(u * 40.0 * fine, v * 40.0 * fine, q + 13.0));
+            return Some(cell(colour, 1.0, nx, ny, snow * 0.8, 1.0));
+        }
+        if u.abs() < 0.024 && v < 0.12 {
+            let bark = 0.7 + 0.6 * noise3(v3(u * 200.0, v * 40.0, q));
+            return Some(cell(v3(0.030, 0.014, 0.022) * bark, 1.0, u * 30.0, 0.0, 0.0, 0.6));
+        }
+        None
+    }
+
+    /// How much of the light from above the snow under it loses.
+    pub fn shadow(&self, x: f32, y: f32) -> f32 {
+        let (u, v) = ((x - self.x) / (self.h * 0.30), (y - self.y) / (self.h * 0.055));
+        0.45 * sat(1.0 - (u * u + v * v).sqrt())
+    }
+}

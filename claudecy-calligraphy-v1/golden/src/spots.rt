@@ -1,0 +1,432 @@
+//! Small things that shine or fly: stars, lamps, snow, sparks from the pen, and the burst at the end. Each is worked out
+//! from the time alone, so any picture can be made without those before it.
+
+use crate::lens::Lens;
+use crate::warmth::Warmth;
+use maths::{hash2, noise3, sat, step, unit_of, v3, Dice, V3};
+use night::lamps::{Kind, Lamp};
+use night::sky::Star;
+use pen::Ink;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape {
+    Disc,
+    /// Bright in the middle, and fading out.
+    Glow,
+    Pane,
+    /// Four long rays.
+    Glint,
+}
+
+/// One such thing in the picture, in pixels of a picture 1920 wide, from its middle.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub shape: Shape,
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    pub tall: f32,
+    /// How soft its edge is.
+    pub soft: f32,
+    pub glow: V3,
+    /// How much of what is behind it it hides.
+    pub hide: f32,
+    /// How far it goes until the next look: it is drawn as long as that, so that a quick one leaves no row of dots.
+    pub go: (f32, f32),
+}
+
+impl Spot {
+    fn new(shape: Shape, x: f32, y: f32, r: f32, soft: f32, glow: V3) -> Spot {
+        Spot { shape, x, y, r, tall: r, soft, glow, hide: 0.0, go: (0.0, 0.0) }
+    }
+
+    /// How far it reaches.
+    pub fn reach(&self) -> f32 {
+        let long = 0.5 * (self.go.0.abs() + self.go.1.abs());
+        match self.shape {
+            Shape::Glow => self.r * 2.6 + long,
+            _ => self.r.max(self.tall) + self.soft + 1.0 + long,
+        }
+    }
+
+    /// How strong it is at a place, given from its middle.
+    #[inline(always)]
+    pub fn at(&self, dx: f32, dy: f32) -> f32 {
+        let (gx, gy) = self.go;
+        let long = gx * gx + gy * gy;
+        let (dx, dy) = if long > 0.04 && self.shape != Shape::Glint {
+            let s = ((dx * gx + dy * gy) / long).clamp(-0.5, 0.5);
+            (dx - gx * s, dy - gy * s)
+        } else {
+            (dx, dy)
+        };
+        match self.shape {
+            Shape::Disc => {
+                let d = (dx * dx + dy * dy).sqrt();
+                step(self.r + self.soft, self.r - self.soft, d)
+            }
+            Shape::Glow => {
+                let q = (dx * dx + dy * dy) / (self.r * self.r);
+                if q > 6.76 { 0.0 } else { (-q * 1.6).exp() * step(6.76, 3.0, q) }
+            }
+            Shape::Pane => {
+                let (a, b) = (dx.abs(), dy.abs());
+                let s = self.soft;
+                let body = step(self.r + s, self.r - s, a) * step(self.tall + s, self.tall - s, b);
+                let thin = self.r * 0.09;
+                let bars = step(thin - s, thin + s, a).min(step(thin - s, thin + s, (dy + self.tall * 0.04).abs()));
+                let shut = 1.0 / (1.0 + s * s / (thin * thin + 0.05) * 0.4);
+                body * (1.0 - shut * (1.0 - bars)) * (1.15 - 0.35 * dy / self.tall.max(0.1))
+            }
+            Shape::Glint => {
+                let (a, b) = (dx.abs(), dy.abs());
+                let l = self.r;
+                if a > l || b > l {
+                    return 0.0;
+                }
+                // A ray that sweeps sideways is the mean over its way, so that one look goes over into the next.
+                let ray = |along: f32, off: f32, sweep: f32| -> f32 {
+                    let k = 1.0 - along / l;
+                    let w = self.soft * (0.25 + k * k) + 0.35;
+                    let across = if sweep.abs() < 0.3 * w {
+                        1.0 / (1.0 + off * off / (w * w))
+                    } else {
+                        (((off + 0.5 * sweep) / w).atan() - ((off - 0.5 * sweep) / w).atan()) * w / sweep
+                    };
+                    k * k * k * across
+                };
+                let q = (dx * dx + dy * dy) / (self.soft * self.soft * 9.0);
+                (ray(a, dy, gy) + ray(b, dx, gx)) * 0.9 + (-q).exp() * 1.4
+            }
+        }
+    }
+}
+
+/// The same for a thing that shines, and so hides nothing.
+fn fire(lens: &Lens, p: V3, r: f32, glow: V3) -> Option<Spot> {
+    let mut s = round(lens, p, r, glow)?;
+    s.hide = 0.0;
+    Some(s)
+}
+
+/// A round thing in space, as the lens shows it: larger and fainter if it is out of focus.
+fn round(lens: &Lens, p: V3, r: f32, glow: V3) -> Option<Spot> {
+    let (x, y, s) = lens.see(p)?;
+    let r = r * s;
+    let wide = lens.blur(p.z);
+    if x.abs() > 1000.0 + wide || y.abs() > 580.0 + wide {
+        return None;
+    }
+    let full = (r * r + wide * wide).sqrt().max(0.75);
+    // What it shines is spread over the way it goes.
+    let go = lens.slide(p, (x, y));
+    let thin = (r * r) / (full * full) / (1.0 + 0.64 * (go.0 * go.0 + go.1 * go.1).sqrt() / full);
+    if wide < 1.6 {
+        let mut s = Spot::new(Shape::Glow, x, y, full * 0.95, 0.0, glow * thin);
+        s.go = go;
+        return Some(s);
+    }
+    let mut s = Spot::new(Shape::Disc, x, y, full, (full * 0.12).max(0.8), glow * thin);
+    s.go = go;
+    s.hide = thin;
+    Some(s)
+}
+
+pub fn stars(all: &[Star], lens: &Lens, t: f32, bright: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for s in all {
+        let Some((x, y, _)) = lens.see(Lens::hang(s.x, s.y, 30_000.0)) else {
+            continue;
+        };
+        if x.abs() > 980.0 || y.abs() > 560.0 {
+            continue;
+        }
+        let twinkle = 0.72 + 0.28 * (t * s.pace + s.phase).sin();
+        let wide = 0.80 + 0.35 * lens.blur(30_000.0).min(4.0);
+        out.push(Spot::new(Shape::Glow, x, y, wide, 0.0, s.glow * (bright * twinkle * 0.75 / (wide * wide))));
+    }
+    out
+}
+
+/// How brightly a lamp burns, by the seconds since it was lit: a flash, and then a flame that isn't quite still.
+pub fn burning(l: &Lamp, t: f32) -> f32 {
+    let age = t - story::beat_at(l.beat as f64) as f32;
+    if age < 0.0 {
+        return 0.0;
+    }
+    let calm = match l.kind {
+        Kind::Window => 0.94 + 0.06 * noise3(v3(t * 2.3, l.seed as f32 * 3.1, 0.0)),
+        Kind::Bulb => 0.72 + 0.42 * (t * 2.1 + l.seed as f32 * 1.9).sin().max(-0.4),
+        Kind::Star => 0.92 + 0.08 * noise3(v3(t * 3.0, 0.0, 9.0)),
+        Kind::Far => 0.85 + 0.25 * noise3(v3(t * 1.3, l.seed as f32 * 2.7, 0.0)),
+    };
+    if l.kind == Kind::Far {
+        return step(0.0, 0.9, age) * calm;
+    }
+    step(0.0, 0.10, age) * (calm + 1.9 * (-age / 0.22).exp())
+}
+
+/// One small lamp: a point of light in focus, a disc out of it, and some of each between the two, for all the lamps of
+/// a sheet come into focus together.
+fn flame(out: &mut Vec<Spot>, x: f32, y: f32, r: f32, wide: f32, least: f32, glow: V3) {
+    let full = (r * r + wide * wide).sqrt();
+    let thin = (r * r / (full * full)).max(least);
+    let near = step(2.4, 1.2, wide);
+    if near > 0.0 {
+        out.push(Spot::new(Shape::Glow, x, y, full, 0.0, glow * near));
+    }
+    if near < 1.0 {
+        out.push(Spot::new(Shape::Disc, x, y, full, (full * 0.10).max(0.8), glow * (thin * (1.0 - near))));
+    }
+}
+
+/// The lamps of one sheet, with the light about them.
+pub fn lamps(all: &[Lamp], sheet: usize, deep: f32, lens: &Lens, t: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for l in all.iter().filter(|l| l.sheet == sheet) {
+        let k = burning(l, t);
+        if k <= 0.0 {
+            continue;
+        }
+        let Some((x, y, s)) = lens.see(Lens::hang(l.x, l.y, deep)) else {
+            continue;
+        };
+        let s = s * (2000.0 + deep) / 2000.0;
+        let wide = lens.blur(deep);
+        let r = l.w * s;
+        match l.kind {
+            Kind::Window => {
+                let mut p = Spot::new(Shape::Pane, x, y, r + wide * 0.4, 0.5 + wide, l.glow * k);
+                p.tall = l.h * s + wide * 0.4;
+                p.glow = p.glow * ((r * l.h * s) / (p.r * p.tall));
+                out.push(p);
+                out.push(Spot::new(Shape::Glow, x, y + 6.0 * s, (70.0 * s).max(wide), 0.0, l.glow * (0.050 * k)));
+                // It falls on the snow before the house.
+                let mut p = Spot::new(Shape::Glow, x, y + l.h * s * 2.3, 34.0 * s, 0.0, l.glow * (0.10 * k));
+                p.tall = 10.0 * s;
+                out.push(p);
+            }
+            Kind::Far => {
+                flame(&mut out, x, y, r, wide, 0.075, l.glow * k);
+                out.push(Spot::new(Shape::Glow, x, y, 9.0 * s + wide * 1.4, 0.0, l.glow * (0.030 * k)));
+            }
+            Kind::Bulb => {
+                flame(&mut out, x, y, r, wide, 0.045, l.glow * k);
+                out.push(Spot::new(Shape::Glow, x, y, 12.0 * s + wide, 0.0, l.glow * (0.055 * k)));
+            }
+            Kind::Star => {
+                out.push(Spot::new(Shape::Glint, x, y, (62.0 * s) * (0.75 + 0.25 * k), 3.6 * s + wide * 0.5, l.glow * (0.85 * k)));
+                out.push(Spot::new(Shape::Glow, x, y, 40.0 * s, 0.0, l.glow * (0.10 * k)));
+            }
+        }
+    }
+    out
+}
+
+const FLAKES: u32 = 2_300;
+
+/// The snow, behind the page and before it.
+pub fn snow(lens: &Lens, t: f32, air: V3, warm: &Warmth, behind: bool, face: f32, calm: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    let (wide, high) = (3_800.0f32, 2_100.0f32);
+    for i in 0..FLAKES {
+        let u = |k: u32| unit_of(hash2(i * 8 + k, 4711));
+        let z = -1_750.0 + 4_300.0 * u(0);
+        if (z > 0.0) != behind {
+            continue;
+        }
+        let r = 1.15 + 2.5 * u(1) * u(1);
+        let pace = 46.0 + 24.0 * r + 24.0 * u(2);
+        let sway = 26.0 * noise3(v3(t * 0.35, i as f32 * 0.71, 0.0)) + 9.0 * noise3(v3(t * 1.1, i as f32 * 0.37, 2.0));
+        let x = u(3) * wide + t * (17.0 + 12.0 * u(4)) + sway;
+        let y = u(5) * high + t * pace;
+        // They fill a box about the lens, and one that leaves it comes in on the other side.
+        let round_to = |v: f32, size: f32, mid: f32| -> f32 {
+            let a = (v - mid) / size + 0.5;
+            mid + (a - a.floor() - 0.5) * size
+        };
+        let p = v3(round_to(x, wide, lens.at.x), round_to(y, high, lens.at.y), z);
+        let Some(mut s) = round(lens, p, r, V3::ONE) else {
+            continue;
+        };
+        let w = warm.look(p.x, p.y);
+        let near = 1.0 / (1.0 + (z / 420.0) * (z / 420.0));
+        let c = air * 0.85 + v3(1.0, 0.62, 0.28) * (0.75 * w[0] * near);
+        let thin = s.glow.x;
+        // Nothing large flies before her face.
+        let hidden = if !behind && s.r > 5.0 {
+            let (a, b) = ((s.x - 555.0) / 230.0, (s.y + 190.0) / 260.0);
+            1.0 - face * step(1.3, 0.7, (a * a + b * b).sqrt())
+        } else {
+            1.0
+        };
+        let faint = if s.r > 6.0 { (6.0 / s.r).powf(1.35) } else { 1.0 };
+        s.soft = s.soft.max(s.r * 0.30 * (1.0 - faint));
+        s.hide = (0.85 * thin.powf(0.72) * hidden * faint).min(0.85) * calm;
+        s.glow = c * s.hide;
+        out.push(s);
+    }
+    out
+}
+
+/// Sparks that the pen throws, and gold dust that sinks from the writing for a while after.
+pub fn sparks(ink: &Ink, lens: &Lens, t: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    let rate = 520.0f32;
+    let first = (((t - 1.5) * rate).max(story::SPARK as f32 * rate)) as u32;
+    let last = (t * rate).max(0.0) as u32;
+    let end = story::burst() as f32;
+    for i in first..last {
+        let born = i as f32 / rate;
+        if born > end {
+            break;
+        }
+        let u = |k: u32| unit_of(hash2(i * 8 + k, 1225));
+        let p = ink.pen(born);
+        if !p.down && u(6) > 0.42 {
+            continue;
+        }
+        let long = 0.22 + 1.15 * u(0) * u(0);
+        let age = t - born;
+        if age > long {
+            continue;
+        }
+        let zoom = crate::lens::Lens::zoom_at(born);
+        let k = 1.0 / zoom.powf(0.72);
+        let way = u(1) * 6.283;
+        let fast = (30.0 + 235.0 * u(2) * u(2)) * k;
+        let drag = 2.6;
+        let go = fast * (1.0 - (-drag * age).exp()) / drag;
+        let drop = 62.0 * k * age * age;
+        let at = v3(p.x + way.cos() * go + (u(3) - 0.5) * p.r, p.y + way.sin() * go * 0.8 + drop, (u(4) - 0.5) * 60.0 * k);
+        let left = 1.0 - age / long;
+        let c = v3(5.2, 2.0 + 1.5 * left, 0.35 + 1.0 * left * left) * (left.powf(0.7) * (0.65 + 0.7 * u(5)));
+        let r = (1.10 + 1.9 * u(7) * u(7)) * k * (0.45 + 0.55 * left);
+        if let Some(s) = fire(lens, at, r.max(0.35), c) {
+            out.push(s);
+        }
+    }
+    let rate = 34.0f32;
+    let first = (((t - 4.2) * rate).max(story::START as f32 * rate)) as u32;
+    for i in first..(t * rate).max(0.0) as u32 {
+        let born = i as f32 / rate;
+        if born > end {
+            break;
+        }
+        let u = |k: u32| unit_of(hash2(i * 8 + k, 777));
+        let p = ink.pen(born);
+        if !p.down {
+            continue;
+        }
+        let (age, long) = (t - born, 1.6 + 2.6 * u(0));
+        if age > long {
+            continue;
+        }
+        let at = v3(
+            p.x + (u(1) - 0.5) * 2.4 * p.r + 9.0 * noise3(v3(age * 0.8, i as f32, 0.0)),
+            p.y + (u(2) - 0.3) * 14.0 + 11.0 * age + 2.0 * age * age,
+            (u(3) - 0.6) * 90.0,
+        );
+        let blink = (age * (5.0 + 7.0 * u(4)) + u(5) * 6.28).sin().max(0.0).powf(3.0);
+        let fade = step(long, long * 0.6, age) * step(0.0, 0.3, age);
+        if let Some(s) = fire(lens, at, 0.75 + 0.5 * u(6), v3(3.4, 2.1, 0.85) * (fade * (0.10 + 1.5 * blink))) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The light bursts from the finger: stars fly out and hang in the air.
+pub fn burst(lens: &Lens, t: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    let age = t - story::burst() as f32;
+    if age <= 0.0 {
+        return out;
+    }
+    let (cx, cy) = night::figure::TIP;
+    let mut dice = Dice::new(1224);
+    for i in 0..560u32 {
+        let way = dice.unit() * 6.283;
+        let fast = 120.0 + 1_500.0 * dice.unit().powf(1.7);
+        let drag = 1.9 + dice.unit() * 0.8;
+        let long = 1.1 + 2.9 * dice.unit();
+        let (big, z, tint, phase, pace) = (dice.unit(), dice.off(160.0), dice.unit(), dice.unit() * 6.28, dice.between(4.0, 11.0));
+        if age > long {
+            continue;
+        }
+        let go = fast * (1.0 - (-drag * age).exp()) / drag;
+        let p = v3(cx + way.cos() * go, cy + way.sin() * go * 0.82 + 13.0 * age * age, z);
+        let left = 1.0 - age / long;
+        let colour = if tint < 0.62 { v3(1.0, 0.64, 0.26) } else if tint < 0.85 { v3(1.0, 0.90, 0.72) } else { v3(1.0, 0.45, 0.55) };
+        let blink = 0.40 + 0.60 * (age * pace + phase).sin().max(0.0);
+        let c = colour * (4.6 * left.powf(0.8) * blink);
+        let r = 0.9 + 2.0 * big * big * big;
+        if let Some(s) = fire(lens, p, r, c) {
+            if big > 0.93 {
+                out.push(Spot::new(Shape::Glint, s.x, s.y, 16.0 + 22.0 * left, 1.1, c * 0.55));
+            }
+            out.push(s);
+        }
+        let _ = i;
+    }
+    out
+}
+
+/// The light at the pen's point, with its rays.
+pub fn point(ink: &Ink, lens: &Lens, t: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    let spark = story::SPARK as f32;
+    if t < spark {
+        return out;
+    }
+    let p = ink.pen(t);
+    let Some((x, y, _)) = lens.see(v3(p.x, p.y, 0.0)) else {
+        return out;
+    };
+    let age = t - spark;
+    let end = t - story::burst() as f32;
+    let wake = step(0.0, 0.35, age) * (1.0 + 2.2 * (-age / 0.30).exp());
+    let after = if end > 0.0 { 2.6 * (-end / 0.42).exp() } else { 0.0 };
+    let work = if p.down { 1.0 } else { 0.62 };
+    let near = 1.0 + 0.55 * step(1.2, 4.5, lens.zoom);
+    let quiver = 0.90 + 0.13 * noise3(v3(t * 9.0, 1.0, 0.0)) + 0.10 * (t * 2.6).sin();
+    let k = wake * quiver * work;
+    let white = v3(1.0, 0.86, 0.60);
+    let gold = v3(1.0, 0.60, 0.22);
+    // When it flies, its rays are drawn out along the way, or each look would leave a tooth of a comb.
+    let q = ink.pen(t + lens.rest);
+    let go = if lens.rest > 0.0 { lens.slide(v3(q.x, q.y, 0.0), (x, y)) } else { (0.0, 0.0) };
+    let soft = 3.4 * near + 5.0 * after;
+    let mut star = Spot::new(Shape::Glint, x, y, (128.0 + 330.0 * after) * near.sqrt() * (0.75 + 0.25 * k), soft, white * (3.3 * k + 2.4 * after));
+    star.go = go;
+    out.push(star);
+    out.push(Spot::new(Shape::Glow, x, y, 7.5 * near, 0.0, v3(1.0, 0.93, 0.80) * (4.5 * k)));
+    out.push(Spot::new(Shape::Glow, x, y, 30.0 * near * (1.0 + after), 0.0, gold * (0.42 * k + 0.5 * after)));
+    out.push(Spot::new(Shape::Glow, x, y, 105.0 * near * (1.0 + 1.6 * after), 0.0, gold * (0.075 * k + 0.22 * after)));
+    out
+}
+
+/// Small glints that wander over the finished gold.
+pub fn glints(ink: &Ink, lens: &Lens, t: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        let u = |k: u32| unit_of(hash2(i * 8 + k, 31));
+        let every = 1.7 + 1.9 * u(0);
+        let turn = ((t + 9.0 * u(1)) / every).floor();
+        let within = (t + 9.0 * u(1)) / every - turn;
+        let at = unit_of(hash2(i, turn as u32 + 40)) * ink.marks.len() as f32;
+        let m = ink.marks[(at as usize).min(ink.marks.len() - 1)];
+        if m.t + 0.8 > t || m.r < 5.0 {
+            continue;
+        }
+        let k = (sat(within * 3.0) * sat((1.0 - within) * 1.6)).powf(2.0) * step(1.0, 0.55, within);
+        if k < 0.02 {
+            continue;
+        }
+        if let Some((x, y, s)) = lens.see(v3(m.x - m.r * 0.35, m.y - m.r * 0.35, 0.0)) {
+            let s = s.powf(0.55);
+            out.push(Spot::new(Shape::Glint, x, y, (15.0 + 25.0 * u(2)) * s * (0.6 + 0.4 * k), 1.25 * s, v3(1.0, 0.90, 0.66) * (1.7 * k)));
+        }
+    }
+    out
+}
