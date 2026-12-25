@@ -1,0 +1,99 @@
+-- What is known of a cylinder's pins, one by one.
+
+mod Turning where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.kernels.specs.Drum use AreSeen
+from Rattle.kernels.types use drum-Pin as Pin
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub noughts : (n k : ℕ) → ◌≡◌ {A = ℕ} (get_or (replicate n 0) k 0) 0
+unfolding replicate
+noughts zero _ = refl
+noughts (suc _) zero = refl
+noughts (suc n) (suc k) = noughts n k
+
+-- One more pin was looked at.
+pub one_more_pin : {teeth turn rest : ℕ} {pins : List Pin} {first last : List ℕ} {now i start : ℕ} {pin : Pin}
+    → AreSeen teeth turn rest pins first last now i
+    → get_elem? pins i ≡ some pin
+    → now ≤ pin.at
+    → pin.at < turn
+    → pin.tooth < teeth
+    → (0 < get_or last pin.tooth 0 → (get_or last pin.tooth 0 + rest ≤ pin.at + 1) × (start ≡ get_or first pin.tooth 0))
+    → (get_or last pin.tooth 0 ≡ 0 → start ≡ pin.at + 1)
+    → pin.at + 1 + rest ≤ start + turn
+    → AreSeen teeth turn rest pins (set first pin.tooth start) (set last pin.tooth (pin.at + 1)) pin.at (i + 1)
+one_more_pin {teeth} {turn} {rest} {pins} {first} {last} {now} {i} {start} {pin} it own later within there known new round =
+    let k = pin.tooth in
+    let time = pin.at + 1 in
+    let is : (a : Pin) → get_elem? pins i ≡ some a → a ≡ pin =
+        λ a found. some-injective a pin (sym found ∙ own) in
+    let my_first : get_or (set first k start) k 0 ≡ start =
+        get_or-set_same first k start 0 (omega (it.firsts)) in
+    let my_last : get_or (set last k time) k 0 ≡ time = get_or-set_same last k time 0 (omega (it.lasts)) in
+    let started : (0 < start) × (start ≤ time) = elim (same_or_not (get_or last k 0) 0) [
+      | inl none ↦ omega (new none)
+      | inr some_time ↦ omega (known omega, it.asked k omega)
+    ] in
+    let older : (p : ℕ) (a : Pin) → p < i → get_elem? pins p ≡ some a → a.tooth ≡ k
+          → (a.at + rest ≤ pin.at) × (start ≤ a.at + 1) =
+        λ p a before found same.
+          let that = rw same at (it.since p a before found) in
+          omega (that, known (omega (that))) in
+    record {
+      firsts = length-set first k start ∙ it.firsts;
+      lasts = length-set last k time ∙ it.lasts;
+      there = λ p a before found. elim (same_or_not p i) [
+        | inl same ↦ rw (is a (rw same at found)) (there, within, omega)
+        | inr apart ↦ let that = it.there p a omega found in (that.0, that.1, omega (that))
+      ];
+      ordered = λ p q a b less before at_p at_q. elim (same_or_not q i) [
+        | inl same ↦ rw (is b (rw same at at_q)) (omega (it.there p a omega at_p))
+        | inr apart ↦ it.ordered p q a b less omega at_p at_q
+      ];
+      rested = λ p q a b less before at_p at_q tooth. elim (same_or_not q i) [
+        | inl same ↦
+            let mine = is b (rw same at at_q) in
+            rw mine (older p a omega at_p (rw mine at tooth)).0
+        | inr apart ↦ it.rested p q a b less omega at_p at_q tooth
+      ];
+      round = λ p q a b before_p before_q at_p at_q tooth. elim (same_or_not p i) [
+        | inl same ↦
+            let mine = is a (rw same at at_p) in
+            elim (same_or_not q i) [
+              | inl both ↦ rw (mine, is b (rw both at at_q)) (omega (started))
+              | inr apart ↦ rw mine (omega (older q b omega at_q (sym (rw mine at tooth))))
+            ]
+        | inr apart ↦ elim (same_or_not q i) [
+          | inl same ↦
+              let mine = is b (rw same at at_q) in
+              rw mine (omega (older p a omega at_p (rw mine at tooth)))
+          | inr both ↦ it.round p q a b omega omega at_p at_q tooth
+        ]
+      ];
+      since = λ p a before found. elim (same_or_not p i) [
+        | inl same ↦ rw (is a (rw same at found), my_first, my_last) (started.0, started.1, omega)
+        | inr apart ↦ elim (same_or_not a.tooth k) [
+          | inl same ↦
+              let that = older p a omega found same in
+              rw (same, my_first, my_last) (started.0, that.1, omega (it.there p a omega found))
+          | inr other ↦
+              rw (get_or-set-ne first k a.tooth start 0 omega, get_or-set-ne last k a.tooth time 0 omega)
+                (it.since p a omega found)
+        ]
+      ];
+      asked = λ t some_time. elim (same_or_not t k) [
+        | inl same ↦ rw (same, my_first, my_last) (started.0, started.1, omega)
+        | inr other ↦
+            let same_first = get_or-set-ne first k t start 0 omega in
+            let same_last = get_or-set-ne last k t time 0 omega in
+            let that = it.asked t (rw same_last at some_time) in
+            rw (same_first, same_last) (that.0, that.1, omega (that))
+      ];
+    }

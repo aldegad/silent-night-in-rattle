@@ -1,0 +1,24 @@
+//! Light on a disk: floats of sixteen bits, three to a pixel, before anything is done to them for a screen. How one
+//! number is packed, and what is proved about that, is in `kernels`.
+
+pub use kernels::half::{pack as half, unpack as whole};
+use maths::{v3, V3};
+
+pub fn pack(picture: &[V3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(picture.len() * 6);
+    for c in picture {
+        for x in [c.x, c.y, c.z] {
+            out.extend_from_slice(&half(x).to_le_bytes());
+        }
+    }
+    out
+}
+
+pub fn unpack(bytes: &[u8]) -> Vec<V3> {
+    let mut out = Vec::with_capacity(bytes.len() / 6);
+    for b in bytes.chunks_exact(6) {
+        let x = |i: usize| whole(u16::from_le_bytes([b[i], b[i + 1]]));
+        out.push(v3(x(0), x(2), x(4)));
+    }
+    out
+}

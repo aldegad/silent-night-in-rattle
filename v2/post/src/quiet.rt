@@ -1,0 +1,818 @@
+//! Takes the noise out of a picture with the help of those before and after it.
+//!
+//! Each pixel knows which thing it shows and where on it. As every thing's way through the scene is known, the same
+//! spot can be looked up in the pictures to either side, up to `REACH` of them each way, and its light averaged. A
+//! picture lends its light only where it shows the same spot, at the same angle, and as bright as here but for noise,
+//! so nothing is smeared when a thing passes in front, a lamp comes on or a shadow moves. What little noise is left is
+//! smoothed over the surface, the less the surer the light is already.
+//!
+//! What a surface scatters, what it mirrors and what shines by itself are each treated in their own way. A thing that
+//! shines far before the plane of focus is a veil, which has nothing finer in it than the discs that the lens makes. It
+//! is smoothed by itself, and laid over the rest at the end.
+
+use crate::by_rows;
+use maths::{sat, Pose, V3};
+use render::film::{Dot, Film};
+use render::walk::SKY;
+use render::Camera;
+
+/// How many pictures to either side are asked.
+pub const REACH: usize = 6;
+
+/// A picture with all that is needed to find its spots again in others.
+pub struct Kept {
+    pub film: Film,
+    pub camera: Camera,
+    /// Where each thing stands, by its key.
+    pub poses: Vec<Pose>,
+    /// Pictures of different shots have nothing to say to each other.
+    pub shot: u32,
+    /// The brightness of the body's light, of the shine and of what shines, smoothed over the surface: a guide to
+    /// whether the light is the same in two pictures. Then how unsure the three are.
+    guide: Vec<[f32; 6]>,
+}
+
+/// The key of a thing in the lens's own world.
+#[inline(always)]
+fn thing(key: u32) -> Option<usize> {
+    if key != SKY && key >> 28 == 4 { Some((key & 0x0fff_ffff) as usize) } else { None }
+}
+
+/// How alike two pixels' surfaces are, from what they show: 0 for not at all, 1 for the same.
+#[inline(always)]
+fn alike(a: &Dot, b: &Dot, foot: f32) -> f32 {
+    if (a.key == SKY) != (b.key == SKY) || b.hidden() {
+        return 0.0;
+    }
+    let n = a.normal.dot(b.normal);
+    let own = a.normal.length2().max(1e-3);
+    let turn = sat((n / own - 0.55) * 2.5);
+    let off = (b.at - a.at).dot(a.normal) * (1.0 / own.sqrt());
+    let flat = 1.0 - sat(off.abs() / (foot * 2.5 + 1e-7) - 0.4);
+    let c = a.colour - b.colour;
+    let hue = 1.0 - sat((c.x.abs() + c.y.abs() + c.z.abs()) * 2.2 - 0.15);
+    if a.key == SKY { 1.0 } else { turn * flat * hue }
+}
+
+/// Changes each pixel by itself and its neighbours, rows shared out among threads.
+fn rows<T: Copy + Send + Sync>(w: usize, h: usize, threads: usize, blank: T, f: impl Fn(usize, &mut [T]) + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let out = Mutex::new(vec![blank; w * h]);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| loop {
+                let first = next.fetch_add(8, Ordering::Relaxed);
+                if first >= h {
+                    break;
+                }
+                let last = (first + 8).min(h);
+                let mut part = vec![blank; (last - first) * w];
+                for y in first..last {
+                    let at = (y - first) * w;
+                    f(y, &mut part[at..at + w]);
+                }
+                out.lock().unwrap()[first * w..last * w].copy_from_slice(&part);
+            });
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// Holds back a pixel that one lucky path has made far brighter than all about it.
+fn calm(film: &mut Film, threads: usize) {
+    let (w, h) = (film.width, film.height);
+    let dots = &film.dots;
+    let held = rows(w, h, threads, (1.0f32, 1.0f32), |y, out| {
+        for x in 0..w {
+            let me = &dots[y * w + x];
+            let (b0, s0) = (me.body.luma(), me.shine.luma());
+            let mut sum = [(0.0f32, 0.0f32, 0.0f32); 2];
+            for j in y.saturating_sub(2)..(y + 3).min(h) {
+                for i in x.saturating_sub(2)..(x + 3).min(w) {
+                    if (i, j) == (x, y) {
+                        continue;
+                    }
+                    let d = &dots[j * w + i];
+                    if (d.key == SKY) != (me.key == SKY) {
+                        continue;
+                    }
+                    for (k, l) in [d.body.luma(), d.shine.luma()].into_iter().enumerate() {
+                        sum[k].0 += l;
+                        sum[k].1 += l * l;
+                        sum[k].2 += 1.0;
+                    }
+                }
+            }
+            let most = |s: (f32, f32, f32)| {
+                if s.2 < 5.0 {
+                    return 1.0e30;
+                }
+                let m = s.0 / s.2;
+                m + 2.6 * (s.1 / s.2 - m * m).max(0.0).sqrt() + 0.02 * m + 1e-6
+            };
+            let (b, s) = (most(sum[0]), most(sum[1]));
+            out[x] = (if b0 > b { b / b0 } else { 1.0 }, if s0 > s { s / s0 } else { 1.0 });
+        }
+    });
+    for (d, (b, s)) in film.dots.iter_mut().zip(held) {
+        d.body = d.body * b;
+        d.shine = d.shine * s;
+        d.doubt[0] *= b * b;
+        d.doubt[1] *= s * s;
+    }
+}
+
+const SPLINE: [f32; 3] = [0.375, 0.25, 0.0625];
+
+/// How long a pixel is on the surface that it shows.
+#[inline(always)]
+fn foot(c: &Camera, d: &Dot, h: usize) -> f32 {
+    d.far * 2.0 * c.tall / h as f32
+}
+
+impl Kept {
+    pub fn new(mut film: Film, camera: Camera, poses: Vec<Pose>, shot: u32, threads: usize) -> Kept {
+        calm(&mut film, threads);
+        let (w, h) = (film.width, film.height);
+        let dots = &film.dots;
+        let mut at: Vec<[f32; 6]> =
+            dots.iter().map(|d| [d.body.luma(), d.shine.luma(), d.bare.luma(), d.doubt[0], d.doubt[1], d.doubt[2]]).collect();
+        for step in [1usize, 2, 4] {
+            let from = &at;
+            at = rows(w, h, threads, [0.0f32; 6], |y, out| {
+                for x in 0..w {
+                    let me = &dots[y * w + x];
+                    let size = foot(&camera, me, h) * step as f32;
+                    let mut sum = [0.0f32; 6];
+                    let mut n = 0.0f32;
+                    for j in -1i32..=1 {
+                        for i in -1i32..=1 {
+                            let (qx, qy) = (x as i32 + i * step as i32, y as i32 + j * step as i32);
+                            if qx < 0 || qy < 0 || qx >= w as i32 || qy >= h as i32 {
+                                continue;
+                            }
+                            let q = qy as usize * w + qx as usize;
+                            let d = &dots[q];
+                            let k = SPLINE[i.unsigned_abs() as usize] * SPLINE[j.unsigned_abs() as usize];
+                            let k = k * if (i, j) == (0, 0) { 1.0 } else { alike(me, d, size) };
+                            let g = &from[q];
+                            sum[0] += g[0] * k;
+                            sum[1] += g[1] * k;
+                            sum[2] += g[2] * k;
+                            sum[3] += g[3] * k * k;
+                            sum[4] += g[4] * k * k;
+                            sum[5] += g[5] * k * k;
+                            n += k;
+                        }
+                    }
+                    let k = 1.0 / n;
+                    out[x] = [sum[0] * k, sum[1] * k, sum[2] * k, sum[3] * k * k, sum[4] * k * k, sum[5] * k * k];
+                }
+            });
+        }
+        Kept { film, camera, poses, shot, guide: at }
+    }
+}
+
+/// A pixel once the pictures about it have been heard.
+#[derive(Clone, Copy)]
+struct Mix {
+    body: V3,
+    shine: V3,
+    bare: V3,
+    colour: V3,
+    /// How unsure the brightness of the first three is.
+    doubt: [f32; 3],
+    /// How much this pixel is a mix of things that the lens blurs into each other, from 0 to 1.
+    mixed: f32,
+    /// On a border between things: all light as it came, a plain mean over the pictures, and how much that counts.
+    plain: V3,
+    border: f32,
+}
+
+const NOTHING: Mix =
+    Mix { body: V3::ZERO, shine: V3::ZERO, bare: V3::ZERO, colour: V3::ZERO, doubt: [0.0; 3], mixed: 0.0, plain: V3::ZERO, border: 0.0 };
+
+/// Whether a pixel lies on a border between two things or on a fold, and if so, how near and how far away the things
+/// are that it may show.
+#[inline]
+fn border(kept: &Kept, x: usize, y: usize) -> Option<(f32, f32)> {
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    let d = &dots[y * w + x];
+    let own = d.normal.length2().max(1e-3);
+    let size = foot(&kept.camera, d, h);
+    let mut on = d.open > 0.02 && d.open < 0.98 || d.key != SKY && (d.soft > 0.04 || own < 0.6);
+    let (mut near, mut far) = (d.far, d.far);
+    for j in y.saturating_sub(1)..(y + 2).min(h) {
+        for i in x.saturating_sub(1)..(x + 2).min(w) {
+            let e = &dots[j * w + i];
+            if e.hidden() {
+                continue;
+            }
+            near = near.min(e.far);
+            far = far.max(e.far);
+            on = on || e.key != d.key || (e.open - d.open).abs() > 0.1;
+            if !on && d.key != SKY {
+                let off = (e.at - d.at).dot(d.normal).abs() * (1.0 / own.sqrt());
+                on = off > size * 2.5 || e.normal.dot(d.normal) < own * 0.7;
+            }
+        }
+    }
+    if on { Some((near, far)) } else { None }
+}
+
+/// The radius in pixels of the disc that the lens makes of a point which is out of focus by `off`.
+#[inline(always)]
+fn disc(camera: &Camera, off: f32, h: usize) -> f32 {
+    camera.lens * off * h as f32 * 0.5 / camera.tall
+}
+
+/// How much a pixel shows several things blurred into each other, so that which of them a sample meets is chance.
+#[inline(always)]
+fn mixed(d: &Dot, camera: &Camera, h: usize) -> f32 {
+    if d.key == SKY && d.open > 0.995 {
+        return 0.0;
+    }
+    let edge = sat((d.soft - 0.03) * 16.0).max(sat((0.72 - d.normal.length2()) * 4.0));
+    let edge = edge.max(sat(d.open.min(1.0 - d.open) * 25.0));
+    // An edge in focus is one pixel wide and is best left as it is.
+    let blur = camera.lens * d.smear * h as f32 / camera.tall;
+    edge * sat(blur * 0.5 - 0.6)
+}
+
+/// How much the light of another picture counts, by how far its brightness is from the one here, given how unsure both
+/// are. `give` is the share by which light may differ without a reason.
+#[inline(always)]
+fn same(a: f32, b: f32, own: f32, other: f32, give: f32) -> f32 {
+    let d = a - b;
+    // A pixel that is sure of its light does not take what another is unsure of.
+    let doubt = own + other.min(own * 3.0);
+    let g = give * (a + b) * 0.5;
+    let x = d * d / (doubt * 5.0 + g * g + 1e-12) - 0.7;
+    if x <= 0.0 { 1.0 } else { (-x * 1.1).exp() }
+}
+
+/// Gathers a pixel's light from all the pictures.
+fn gather(all: &[&Kept], here: usize, x: usize, y: usize) -> Mix {
+    let me = all[here];
+    let (w, h) = (me.film.width, me.film.height);
+    let i = y * w + x;
+    let d = &me.film.dots[i];
+    if d.hidden() {
+        return NOTHING;
+    }
+    let g = &me.guide[i];
+    let n = d.count;
+    let mut mix = Mix {
+        body: d.body * n,
+        shine: d.shine * n,
+        bare: d.bare * n,
+        colour: d.colour * n,
+        doubt: [d.doubt[0] * n * n, d.doubt[1] * n * n, d.doubt[2] * n * n],
+        mixed: mixed(d, &me.camera, h),
+        plain: d.light() * n,
+        border: 0.0,
+    };
+    let (mut nb, mut ns, mut ne, mut np) = (n, n, n, n);
+    let edge = border(me, x, y);
+    if d.key == SKY && d.open > 0.999 && edge.is_none() {
+        // Clear sky has no noise.
+        return Mix { body: d.body, shine: d.shine, bare: d.bare, colour: d.colour, doubt: d.doubt, mixed: 0.0, plain: V3::ZERO, border: 0.0 };
+    }
+    let size = foot(&me.camera, d, h);
+    let whose = thing(d.key);
+    let mine = whose.and_then(|k| me.poses.get(k).copied());
+    let spot = mine.map(|p| p.back(d.at));
+    // Where the lens blurs an edge the pixel shows several things at once, and which of them counts is chance.
+    let soft = d.soft > 0.06 || d.normal.length2() < 0.5 && d.key != SKY || d.open > 0.02 && d.open < 0.98;
+    // What is seen in a flat mirror lies as far behind it as the way from it to the thing.
+    let away = (d.at - me.camera.eye).unit();
+    let deep = if d.reach > 0.0 { d.reach } else { 0.0 };
+    for (j, other) in all.iter().enumerate() {
+        if j == here {
+            continue;
+        }
+        let gap = (j as i32 - here as i32).unsigned_abs() as f32;
+        let there = match (whose, &spot) {
+            (Some(k), Some(p)) => match other.poses.get(k) {
+                Some(q) => q.point(*p),
+                None => continue,
+            },
+            _ => d.at,
+        };
+        let Some((px, py)) = other.camera.pixel(there, w, h) else {
+            continue;
+        };
+        if px < 0.0 || py < 0.0 || px >= w as f32 || py >= h as f32 {
+            continue;
+        }
+        let (qx, qy) = (px as usize, py as usize);
+        let (ox, oy) = (px - qx as f32 - 0.5, py - qy as f32 - 0.5);
+        let q = qy * w + qx;
+        let e = &other.film.dots[q];
+        // Nearer pictures count a little more, and a spot that falls between two pixels a little less.
+        let near = 1.0 - 0.5 * gap / (REACH as f32 + 1.0);
+        let mid = (-(ox * ox + oy * oy) * 1.9).exp();
+        if let Some((close, deep)) = edge {
+            // How much of each thing a pixel on a border shows is chance, and all chances count alike.
+            if e.far > close * 0.85 && e.far < deep * 1.18 {
+                let k = near * mid * e.count;
+                mix.plain += e.light() * k;
+                np += k;
+            }
+        }
+        let k = if soft {
+            // Any of the things that this pixel shows will do, if the picture there is as blurred as here.
+            let c = d.colour - e.colour;
+            let hue = 1.0 - sat((c.x.abs() + c.y.abs() + c.z.abs()) * 2.0 - 0.25);
+            let open = 1.0 - sat((d.open - e.open).abs() * 2.0 - 0.3);
+            let far = sat(1.6 - 2.0 * (d.far - e.far).abs() / (d.far + e.far + 1e-9));
+            hue * open * far
+        } else if d.key == SKY {
+            if e.key == SKY { 1.0 } else { 0.0 }
+        } else if e.key != d.key {
+            0.0
+        } else {
+            let off = (e.at - there).length();
+            let lean = d.normal.dot(away).abs().max(0.15);
+            sat(1.8 - off * lean / (size * 1.6 + 1e-7)) * sat((d.normal.dot(e.normal) / d.normal.length2().max(1e-3) - 0.5) * 3.0)
+        };
+        if k <= 0.0 {
+            continue;
+        }
+        let f = &other.guide[q];
+        let k = k * near * e.count;
+        let kb = k * same(g[0], f[0], g[3], f[3], 0.07) * (0.35 + 0.65 * mid);
+        if kb > 0.0 {
+            mix.body += e.body * kb;
+            mix.doubt[0] += e.doubt[0] * kb * kb;
+            nb += kb;
+        }
+        // The shine is looked up where its mirrored thing would be.
+        let mut mirrored = (e, f, k * (0.35 + 0.65 * mid));
+        if deep > size * 4.0 {
+            mirrored.2 = 0.0;
+            if let Some((sx, sy)) = other.camera.pixel(there + away * deep.min(1.0e3), w, h) {
+                if sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32 {
+                    let r = sy as usize * w + sx as usize;
+                    let m = &other.film.dots[r];
+                    if m.key == d.key {
+                        let c = d.colour - m.colour;
+                        let hue = 1.0 - sat((c.x.abs() + c.y.abs() + c.z.abs()) * 3.0 - 0.1);
+                        mirrored = (m, &other.guide[r], hue * near * m.count);
+                    }
+                }
+            }
+        }
+        let (m, f, k) = mirrored;
+        let ks = k * same(g[1], f[1], g[4], f[4], 0.05);
+        if ks > 0.0 {
+            mix.shine += m.shine * ks;
+            mix.doubt[1] += m.doubt[1] * ks * ks;
+            ns += ks;
+        }
+        // Colours and what shines are sharp already. Only the nearest pictures help to smooth their edges.
+        let f = &other.guide[q];
+        if gap <= 4.0 || soft {
+            let ke = near * e.count * mid * sat(k / (near * e.count + 1e-9) * 4.0) * same(g[2], f[2], g[5], f[5], 0.10);
+            if ke > 0.0 {
+                mix.bare += e.bare * ke;
+                mix.doubt[2] += e.doubt[2] * ke * ke;
+                mix.colour += e.colour * ke;
+                ne += ke;
+            }
+        }
+    }
+    if edge.is_some() {
+        mix.plain = mix.plain * (1.0 / np);
+        mix.border = sat((np / n - 1.0) * 0.5) * (1.0 - mix.mixed);
+    }
+    mix.body = mix.body * (1.0 / nb);
+    mix.shine = mix.shine * (1.0 / ns);
+    mix.bare = mix.bare * (1.0 / ne);
+    mix.colour = mix.colour * (1.0 / ne);
+    mix.doubt = [mix.doubt[0] / (nb * nb), mix.doubt[1] / (ns * ns), mix.doubt[2] / (ne * ne)];
+    mix
+}
+
+/// Smooths the light over each surface, in rounds that each reach twice as far. `ease` is how far light may differ from
+/// the middle one, in how unsure it is.
+fn smooth(kept: &Kept, mut at: Vec<Mix>, threads: usize, rounds: usize, ease: f32) -> Vec<Mix> {
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    for round in 0..rounds {
+        let step = 1usize << round;
+        let from = &at;
+        at = rows(w, h, threads, from[0], |y, out| {
+            for x in 0..w {
+                let i = y * w + x;
+                let (me, a) = (&dots[i], &from[i]);
+                if me.key == SKY && me.open > 0.98 {
+                    out[x] = *a;
+                    continue;
+                }
+                // How unsure this pixel and those about it are: one alone may not know.
+                let (mut vb, mut vs, mut vn) = (0.0f32, 0.0f32, 0.0f32);
+                for q in [i, if x > 0 { i - 1 } else { i }, if x + 1 < w { i + 1 } else { i }, if y > 0 { i - w } else { i }, if y + 1 < h { i + w } else { i }] {
+                    vb += from[q].doubt[0];
+                    vs += from[q].doubt[1];
+                    vn += 1.0;
+                }
+                let (vb, vs) = (vb / vn, vs / vn);
+                let (lb, ls) = (a.body.luma(), a.shine.luma());
+                // Noise that no eye can see is left alone.
+                let kb = 1.0 / (ease * vb.sqrt() + 0.004 * lb + 1e-7);
+                let ks = 1.0 / (ease * 0.8 * vs.sqrt() + 0.004 * ls + 1e-7);
+                let size = foot(&kept.camera, me, h) * step as f32;
+                let mut b = (a.body, a.doubt[0], 1.0f32);
+                let mut s = (a.shine, a.doubt[1], 1.0f32);
+                let whole = SPLINE[0] * SPLINE[0];
+                for j in -2i32..=2 {
+                    for k in -2i32..=2 {
+                        if (j, k) == (0, 0) {
+                            continue;
+                        }
+                        let (qx, qy) = (x as i32 + k * step as i32, y as i32 + j * step as i32);
+                        if qx < 0 || qy < 0 || qx >= w as i32 || qy >= h as i32 {
+                            continue;
+                        }
+                        let q = qy as usize * w + qx as usize;
+                        let c = &from[q];
+                        let g = alike(me, &dots[q], size) * SPLINE[k.unsigned_abs() as usize] * SPLINE[j.unsigned_abs() as usize] / whole;
+                        if g <= 0.001 {
+                            continue;
+                        }
+                        let far = |x: f32| (-x * x * 0.5).exp();
+                        let p = g * far((c.body.luma() - lb) * kb);
+                        b.0 += c.body * p;
+                        b.1 += c.doubt[0] * p * p;
+                        b.2 += p;
+                        if round < 3 {
+                            let p = g * far((c.shine.luma() - ls) * ks);
+                            s.0 += c.shine * p;
+                            s.1 += c.doubt[1] * p * p;
+                            s.2 += p;
+                        }
+                    }
+                }
+                out[x] = Mix {
+                    body: b.0 * (1.0 / b.2),
+                    shine: s.0 * (1.0 / s.2),
+                    doubt: [b.1 / (b.2 * b.2), s.1 / (s.2 * s.2), a.doubt[2]],
+                    ..*a
+                };
+            }
+        });
+    }
+    at
+}
+
+/// The light of the picture at `here` among `all`, which stand in the order of their time and belong to one shot.
+pub fn quiet(all: &[&Kept], here: usize, threads: usize, rounds: usize, ease: f32) -> Vec<V3> {
+    let me = all[here];
+    let (w, h) = (me.film.width, me.film.height);
+    let mixed = rows(w, h, threads, NOTHING, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = gather(all, here, x, y);
+        }
+    });
+    let mixed = spread(me, mixed, threads);
+    let whole = blend(&mixed, w, h, threads);
+    let done = smooth(me, mixed, threads, rounds, ease);
+    let sharp = by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let m = &done[y * w + x];
+            let sharp = m.body * m.colour + m.shine + m.bare;
+            *o = if m.mixed > 0.0 { sharp + (whole[y * w + x].0 - sharp) * m.mixed } else { sharp };
+        }
+    });
+    // Pictures in which a pixel shows the same thing have been heard above all, which makes borders hard. There the
+    // plain mean is taken, held within what is about it.
+    let done = by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let own = sharp[y * w + x];
+            let m = &done[y * w + x];
+            if m.border <= 0.0 {
+                *o = own;
+                continue;
+            }
+            let (mut lo, mut hi) = (own, own);
+            for j in y.saturating_sub(1)..(y + 2).min(h) {
+                for i in x.saturating_sub(1)..(x + 2).min(w) {
+                    lo = lo.min(sharp[j * w + i]);
+                    hi = hi.max(sharp[j * w + i]);
+                }
+            }
+            *o = own + (m.plain.max(lo).min(hi) - own) * m.border;
+        }
+    });
+    let veiled = me.film.dots.iter().any(|d| d.cover > 0.0);
+    let done = if veiled { guess(done, me, threads) } else { done };
+    let done = settle(whole_grain(&done, w, h, threads), me, threads);
+    if veiled { unveil(done, me, threads) } else { done }
+}
+
+/// The weights of a bell of this width, as far as they matter.
+fn bell(size: f32) -> Vec<f32> {
+    (0..=(size * 2.5).ceil() as usize).map(|k| (-0.5 * (k as f32 / size) * (k as f32 / size)).exp()).collect()
+}
+
+/// Sums what `of` says of each pixel over all pixels about each one, weighed by a bell.
+fn about(w: usize, h: usize, threads: usize, size: f32, of: impl Fn(usize) -> [f32; 4] + Sync) -> Vec<[f32; 4]> {
+    let bell = bell(size);
+    let reach = bell.len() - 1;
+    let across = rows(w, h, threads, [0.0f32; 4], |y, out| {
+        let row: Vec<[f32; 4]> = (y * w..(y + 1) * w).map(&of).collect();
+        for (x, o) in out.iter_mut().enumerate() {
+            for i in x.saturating_sub(reach)..(x + reach + 1).min(w) {
+                let k = bell[i.abs_diff(x)];
+                for n in 0..4 {
+                    o[n] += row[i][n] * k;
+                }
+            }
+        }
+    });
+    rows(w, h, threads, [0.0f32; 4], |y, out| {
+        for j in y.saturating_sub(reach)..(y + reach + 1).min(h) {
+            let k = bell[j.abs_diff(y)];
+            for (o, a) in out.iter_mut().zip(&across[j * w..(j + 1) * w]) {
+                for n in 0..4 {
+                    o[n] += a[n] * k;
+                }
+            }
+        }
+    })
+}
+
+/// Where a veil hides everything, what lies behind it can only be guessed from what is seen beside it.
+fn guess(from: Vec<V3>, kept: &Kept, threads: usize) -> Vec<V3> {
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    let mut done = from.clone();
+    let mut left: Vec<bool> = dots.iter().map(|d| d.hidden()).collect();
+    for size in [2.0, 8.0, 32.0] {
+        if !left.iter().any(|l| *l) {
+            break;
+        }
+        let sums = about(w, h, threads, size, |i| if dots[i].hidden() { [0.0; 4] } else { [from[i].x, from[i].y, from[i].z, 1.0] });
+        for i in 0..w * h {
+            if left[i] && sums[i][3] > 0.5 {
+                done[i] = maths::v3(sums[i][0], sums[i][1], sums[i][2]) * (1.0 / sums[i][3]);
+                left[i] = false;
+            }
+        }
+    }
+    done
+}
+
+/// Smooths the veil, each pixel's share of it as widely as its discs allow, and lays it over the picture.
+fn unveil(mut done: Vec<V3>, kept: &Kept, threads: usize) -> Vec<V3> {
+    const FIRST: f32 = 2.0;
+    const LEVELS: usize = 4;
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    let mut veil = vec![[0.0f32; 4]; w * h];
+    for level in 0..LEVELS {
+        // A width between two of the levels is made of both.
+        let share = |d: &Dot| {
+            let l = (0.36 * d.wide / FIRST).max(1.0).log2().min((LEVELS - 1) as f32);
+            sat(1.0 - (l - level as f32).abs())
+        };
+        if !dots.iter().any(|d| d.cover > 0.0 && share(d) > 0.0) {
+            continue;
+        }
+        let size = FIRST * (1u32 << level) as f32;
+        let sums = about(w, h, threads, size, |i| {
+            let d = &dots[i];
+            if d.cover <= 0.0 {
+                return [0.0; 4];
+            }
+            let k = share(d);
+            [d.veil.x * k, d.veil.y * k, d.veil.z * k, d.cover * k]
+        });
+        // Beyond the picture's edge there is nothing to sum up.
+        let bell = bell(size);
+        let whole = |at: usize, n: usize| (0..n).map(|i| bell.get(i.abs_diff(at)).copied().unwrap_or(0.0)).sum::<f32>();
+        let across: Vec<f32> = (0..w).map(|x| 1.0 / whole(x, w)).collect();
+        for y in 0..h {
+            let down = 1.0 / whole(y, h);
+            for x in 0..w {
+                let (v, s) = (&mut veil[y * w + x], &sums[y * w + x]);
+                for n in 0..4 {
+                    v[n] += s[n] * across[x] * down;
+                }
+            }
+        }
+    }
+    for (o, v) in done.iter_mut().zip(&veil) {
+        *o = *o * (1.0 - v[3].min(1.0)) + maths::v3(v[0], v[1], v[2]);
+    }
+    done
+}
+
+/// Where a thing before the plane of focus is blurred over what lies behind it, some pixels have met it by chance and
+/// those beside them have not. They all are such a mix.
+fn spread(kept: &Kept, from: Vec<Mix>, threads: usize) -> Vec<Mix> {
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    let near: Vec<f32> = dots.iter().zip(&from).map(|(d, m)| m.mixed * sat(disc(&kept.camera, d.front, h) * 0.5 - 0.7)).collect();
+    rows(w, h, threads, from[0], |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = from[y * w + x];
+            if o.mixed >= 1.0 || dots[y * w + x].hidden() {
+                continue;
+            }
+            let mut m = 0.0f32;
+            for j in y.saturating_sub(3)..(y + 4).min(h) {
+                for k in &near[j * w + x.saturating_sub(3)..j * w + (x + 4).min(w)] {
+                    m = m.max(*k);
+                }
+            }
+            if m > o.mixed {
+                o.mixed = m;
+                o.border *= 1.0 - m;
+            }
+        }
+    })
+}
+
+/// Where all that a pixel and those beside it show is out of focus, there is nothing finer than the disc that the lens
+/// makes of a point. What is finer can only be noise, and is smoothed away, the wider the larger that disc is.
+fn settle(from: Vec<V3>, kept: &Kept, threads: usize) -> Vec<V3> {
+    const FIRST: f32 = 0.8;
+    const NEAR: usize = 18;
+    let (w, h) = (kept.film.width, kept.film.height);
+    let dots = &kept.film.dots;
+    // How far what is blurred before the sky or the backdrop reaches over each pixel: as far as its discs are wide, less
+    // the way to it.
+    let over = rows(w, h, threads, 0.0f32, |y, out| {
+        let row: Vec<f32> = dots[y * w..(y + 1) * w]
+            .iter()
+            .map(|d| if d.open < 0.995 { disc(&kept.camera, d.front.max(d.least), h).min(NEAR as f32) } else { 0.0 })
+            .collect();
+        for (x, o) in out.iter_mut().enumerate() {
+            for i in x.saturating_sub(NEAR)..(x + NEAR + 1).min(w) {
+                *o = o.max(row[i] - i.abs_diff(x) as f32);
+            }
+        }
+    });
+    let wide = rows(w, h, threads, 0.0f32, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            // A clear backdrop has no noise, and its discs of light have sharp edges, but for where something is blurred
+            // over it.
+            let mut most = 8.0 * FIRST;
+            if dots[y * w + x].key == SKY {
+                let r = (y.saturating_sub(NEAR)..(y + NEAR + 1).min(h)).map(|j| over[j * w + x] - j.abs_diff(y) as f32).fold(0.0, f32::max);
+                most = most.min(0.5 * (r - 2.0));
+                if most <= 0.0 {
+                    continue;
+                }
+            }
+            let mut least = 1.0e30f32;
+            for j in y.saturating_sub(1)..(y + 2).min(h) {
+                for d in &dots[j * w + x.saturating_sub(1)..j * w + (x + 2).min(w)] {
+                    least = least.min(d.least);
+                }
+            }
+            *o = (0.32 * disc(&kept.camera, least, h)).min(most);
+        }
+    });
+    let mut done = from.clone();
+    for level in 0..4 {
+        let size = FIRST * (1u32 << level) as f32;
+        if !wide.iter().any(|s| *s > size * 0.5) {
+            break;
+        }
+        // Each pixel gives its light only as far as it is blurred itself.
+        let share = |i: usize| sat((wide[i] / size - 0.35) * 3.0);
+        let bell = bell(size);
+        let reach = bell.len() - 1;
+        let across = rows(w, h, threads, [0.0f32; 4], |y, out| {
+            for (x, o) in out.iter_mut().enumerate() {
+                for i in x.saturating_sub(reach)..(x + reach + 1).min(w) {
+                    let k = bell[i.abs_diff(x)] * share(y * w + i);
+                    if k > 0.0 {
+                        let c = from[y * w + i];
+                        o[0] += c.x * k;
+                        o[1] += c.y * k;
+                        o[2] += c.z * k;
+                        o[3] += k;
+                    }
+                }
+            }
+        });
+        done = by_rows(w, h, threads, |y, out| {
+            for (x, o) in out.iter_mut().enumerate() {
+                let i = y * w + x;
+                *o = done[i];
+                // From one width to the next it goes over smoothly.
+                let k = sat((wide[i].max(1e-6) / size).log2() + 1.0);
+                if k <= 0.0 {
+                    continue;
+                }
+                let mut sum = [0.0f32; 4];
+                for j in y.saturating_sub(reach)..(y + reach + 1).min(h) {
+                    let (b, a) = (bell[j.abs_diff(y)], &across[j * w + x]);
+                    for n in 0..4 {
+                        sum[n] += a[n] * b;
+                    }
+                }
+                if sum[3] > 1e-4 {
+                    *o = o.lerp(maths::v3(sum[0], sum[1], sum[2]) * (1.0 / sum[3]), k);
+                }
+            }
+        });
+    }
+    done
+}
+
+/// Lifts a pixel that is darker than all but one of those about it to the second darkest of them. A line of dark pixels
+/// stays as it is, as each of its pixels has two others beside it.
+fn whole_grain(from: &[V3], w: usize, h: usize, threads: usize) -> Vec<V3> {
+    by_rows(w, h, threads, |y, out| {
+        out.copy_from_slice(&from[y * w..(y + 1) * w]);
+        if y == 0 || y + 1 >= h {
+            return;
+        }
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            let own = from[i].luma();
+            let (mut first, mut second) = (1.0e30f32, 1.0e30f32);
+            for q in [i - w - 1, i - w, i - w + 1, i - 1, i + 1, i + w - 1, i + w, i + w + 1] {
+                let l = from[q].luma();
+                if l < first {
+                    second = first;
+                    first = l;
+                } else if l < second {
+                    second = l;
+                }
+            }
+            if own < second && second < 1.0e29 {
+                out[x] = if own > second * 0.05 { from[i] * (second / own) } else { V3::all(second) };
+            }
+        }
+    })
+}
+
+/// Where the lens blurs things into each other, no pixel can be told by what it shows. There all light is taken as one
+/// and smoothed over pixels that are blurred alike, as far as its noise explains their difference.
+fn blend(from: &[Mix], w: usize, h: usize, threads: usize) -> Vec<(V3, f32, f32)> {
+    let mut at: Vec<(V3, f32, f32)> = from
+        .iter()
+        .map(|m| {
+            let c = m.colour.luma();
+            (m.body * m.colour + m.shine + m.bare, m.doubt[0] * c * c + m.doubt[1] + m.doubt[2], m.mixed)
+        })
+        .collect();
+    for round in 0..4usize {
+        let step = 1i32 << round;
+        let last = &at;
+        at = rows(w, h, threads, (V3::ZERO, 0.0f32, 0.0f32), |y, out| {
+            for x in 0..w {
+                let i = y * w + x;
+                let a = last[i];
+                out[x] = a;
+                if a.2 <= 0.0 {
+                    continue;
+                }
+                // How unsure it is about here. A few samples may all have missed what the next pixel met.
+                let (mut v, mut n) = (0.0f32, 0.0f32);
+                for j in y.saturating_sub(2)..(y + 3).min(h) {
+                    for k in x.saturating_sub(2)..(x + 3).min(w) {
+                        v += last[j * w + k].1;
+                        n += 1.0;
+                    }
+                }
+                let v = (v / n).max(a.1);
+                let mut sum = (a.0, a.1, 1.0f32);
+                for j in -2i32..=2 {
+                    for k in -2i32..=2 {
+                        if (j, k) == (0, 0) {
+                            continue;
+                        }
+                        let (qx, qy) = (x as i32 + k * step, y as i32 + j * step);
+                        if qx < 0 || qy < 0 || qx >= w as i32 || qy >= h as i32 {
+                            continue;
+                        }
+                        let c = last[qy as usize * w + qx as usize];
+                        if c.2 <= 0.0 {
+                            continue;
+                        }
+                        let g = SPLINE[k.unsigned_abs() as usize] * SPLINE[j.unsigned_abs() as usize] / (SPLINE[0] * SPLINE[0]);
+                        let d = c.0 - a.0;
+                        let p = g * c.2 * (-d.dot(d) * (1.0 / (3.0 * (v + c.1) * 2.2 + 1e-10))).exp();
+                        sum.0 += c.0 * p;
+                        sum.1 += c.1 * p * p;
+                        sum.2 += p;
+                    }
+                }
+                let k = 1.0 / sum.2;
+                out[x] = (sum.0 * k, sum.1 * k * k, a.2);
+            }
+        });
+    }
+    at
+}

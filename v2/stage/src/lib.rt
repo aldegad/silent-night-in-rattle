@@ -1,0 +1,227 @@
+//! A set, lit and in motion: what stands where at each moment that the shutter is open, what shines, and the sky.
+//!
+//! The world is a disc of land under a dome of glass that nobody there can see. In one of its houses, on the sill of
+//! a window, stands a globe of glass, and in the globe is the world, as many times smaller as the globe is. A ray that
+//! goes into the globe goes on in the world itself, so there is no end to it and nothing is built twice.
+#![dialect(Rust)]
+
+pub mod lamps;
+pub mod look;
+pub mod room;
+pub mod saloon;
+pub mod sky;
+pub mod studio;
+
+use accel::top::{Item, Top};
+pub use accel::Meet;
+use accel::Spot;
+use craft::{Lamp, Model};
+use lamps::Lamps;
+use letters::Plate;
+use maths::{Pose, V3};
+use sky::Sky;
+pub use studio::{Eye, Studio};
+
+/// A model, set somewhere.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub model: u32,
+    pub pose: Pose,
+    /// Tells one from another of the same model, for its colours.
+    pub tag: u32,
+    /// Which thing it is, whatever moment it is seen at.
+    pub key: u32,
+    /// The number of its first lamp among all.
+    pub lamp: u32,
+    /// Clear glass, which casts no shadow.
+    pub thin: bool,
+}
+
+/// Everything at one moment.
+pub struct Moment {
+    pub places: Vec<Place>,
+    top: Top,
+}
+
+impl Place {
+    /// The place as the walk of a ray needs it.
+    fn spot(&self) -> Spot {
+        let p = &self.pose;
+        Spot {
+            x: [p.s.x, p.t.x, p.n.x, p.at.x],
+            y: [p.s.y, p.t.y, p.n.y, p.at.y],
+            z: [p.s.z, p.t.z, p.n.z, p.at.z],
+            size: p.size,
+            inverse: 1.0 / p.size,
+            model: self.model,
+            thin: self.thin,
+        }
+    }
+}
+
+impl Moment {
+    pub fn new(models: &[Model], places: Vec<Place>) -> Moment {
+        let mut items = Vec::with_capacity(places.len());
+        for (i, p) in places.iter().enumerate() {
+            let (lo, hi) = models[p.model as usize].tree.bounds();
+            let (mid, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+            let c = p.pose.point(mid);
+            let k = p.pose.size;
+            let reach = |f: fn(V3) -> f32| {
+                (f(p.pose.s).abs() * half.x + f(p.pose.t).abs() * half.y + f(p.pose.n).abs() * half.z) * k
+            };
+            let r = maths::v3(reach(|v| v.x), reach(|v| v.y), reach(|v| v.z));
+            items.push(Item { lo: c - r, hi: c + r, id: i as u32 });
+        }
+        let spots = places.iter().map(|p| p.spot()).collect();
+        Moment { top: Top::new(&mut items, spots, models.len()), places }
+    }
+
+    pub fn size(&self) -> usize {
+        self.top.size()
+    }
+
+    /// The first thing that the ray from `o` along `d`, of length one, meets between `near` and `far`.
+    #[inline]
+    pub fn closest(&self, models: &[Model], o: V3, d: V3, near: f32, far: f32) -> Meet {
+        self.top.closest(models, o, d, near, far)
+    }
+
+    /// How many nodes and packs a ray visits before `far`.
+    pub fn count(&self, models: &[Model], o: V3, d: V3, near: f32, far: f32) -> (usize, usize) {
+        let mut sum = (0usize, 0usize);
+        self.top.each(o, d, near, far, |i, far| {
+            let p = &self.places[i as usize];
+            let c = models[p.model as usize].tree.count(p.pose.back(o), p.pose.back_way(d), far / p.pose.size);
+            sum = (sum.0 + c.0, sum.1 + c.1);
+            far
+        });
+        sum
+    }
+
+    /// How many things' boxes a ray enters before `far`, for judging how well things are laid out.
+    pub fn visits(&self, o: V3, d: V3, near: f32, far: f32, count: &mut usize) {
+        self.top.each(o, d, near, far, |_, far| {
+            *count += 1;
+            far
+        });
+    }
+
+    /// Does the ray meet anything between `near` and `far`?
+    #[inline]
+    pub fn blocked(&self, models: &[Model], o: V3, d: V3, near: f32, far: f32) -> bool {
+        self.top.blocked(models, o, d, near, far)
+    }
+}
+
+/// The globe on the sill, and the dome that it is from within.
+#[derive(Clone, Copy, Debug)]
+pub struct Globe {
+    /// Its middle and radius in the world, and the dome's radius about `heart`, which is the middle seen from inside.
+    pub at: V3,
+    pub r: f32,
+    pub heart: V3,
+    pub dome: f32,
+    /// One sees out through a part of the dome, about the way `touch` from the heart and about as wide as `ring`, in
+    /// radians. The rest of it is the night sky, which is frost on the glass, and melts.
+    pub touch: V3,
+    pub ring: f32,
+    /// A lantern near the glass, and the light that frost throws back one length off it.
+    pub near: V3,
+    pub warm: V3,
+    /// How much the dome mirrors what is under it.
+    pub gleam: f32,
+    /// How much the water in the globe bends light that comes from outside, and how much brighter its world is seen.
+    pub index: f32,
+    pub gain: f32,
+    /// Counted from the world that the lens is in, which is nought, and down into the globe: the first world whose
+    /// dome is glass to the eye. The domes above it are the night sky.
+    pub glassy: i32,
+}
+
+impl Globe {
+    /// How many times smaller the world in the globe is.
+    pub fn scale(&self) -> f32 {
+        self.r / self.dome
+    }
+
+    /// How clear the dome is at `p`, and what the frost there throws back of the lantern's light.
+    pub fn clear(&self, p: V3) -> (f32, V3) {
+        if self.ring >= 4.0 {
+            return (1.0, V3::ZERO);
+        }
+        if self.warm.x <= 0.0 {
+            return (0.0, V3::ZERO);
+        }
+        let n = (p - self.heart).unit();
+        let off = n - self.touch;
+        let r = off.length();
+        if r > 0.16 {
+            return (0.0, V3::ZERO);
+        }
+        // Feathers of frost in feathers of frost.
+        let side = self.touch.cross(V3::UP).unit();
+        let over = side.cross(self.touch);
+        let q = maths::v3(off.dot(side), off.dot(over), 0.0) * 330.0;
+        let bend = maths::v3(maths::noise3(q * 0.55 + V3::all(3.0)), maths::noise3(q * 0.55 + V3::all(11.0)), 0.0) * 0.9;
+        let c = q + bend;
+        let frost = 0.56 * maths::ridged(c, 4) + 0.44 * maths::ridged(c * 3.7 + V3::all(5.0), 4);
+        // The warmth goes out from the lantern, and thick frost holds out longer.
+        let front = (self.ring - r) / (0.30 * self.ring + 0.0016) + 1.5 * (0.45 - frost);
+        let clear = if self.ring > 0.0 { maths::step(-0.25, 0.70, front) } else { 0.0 };
+        let to = self.near - p;
+        let d2 = to.length2().max(1e-9);
+        let slant = (-to.dot(n) / d2.sqrt()).max(0.0);
+        // Crystals that happen to lie right flash.
+        let id = maths::hash3((q.x * 95.0).floor() as i32 as u32, (q.y * 95.0).floor() as i32 as u32, 7);
+        let flash = if id & 127 == 0 { 9.0 * maths::unit_of(maths::hash2(id, 1)) } else { 0.0 };
+        let thick = maths::step(0.40, 0.78, frost) * (0.85 + flash) + 0.05;
+        (clear, self.warm * (slant / d2 * thick * (1.0 - clear)))
+    }
+
+    /// From the world outside into the one in the globe, and back.
+    #[inline]
+    pub fn enter(&self, p: V3) -> V3 {
+        self.heart + (p - self.at) * (1.0 / self.scale())
+    }
+
+    #[inline]
+    pub fn leave(&self, p: V3) -> V3 {
+        self.at + (p - self.heart) * self.scale()
+    }
+}
+
+pub struct Stage<'m> {
+    pub models: &'m [Model],
+    pub moments: Vec<Moment>,
+    pub lamps: Lamps,
+    pub sky: Sky,
+    pub globe: Option<Globe>,
+    /// The room that a set stands in, in place of the sky.
+    pub studio: Option<Studio>,
+    pub sign: &'m Plate,
+    pub time: f32,
+}
+
+/// Numbers the lamps of all places, and gives them where they stand, each times its own power.
+pub fn light(models: &[Model], places: &mut [Place], power: impl Fn(&Place, usize, &Lamp) -> f32) -> Vec<Lamp> {
+    let mut all = Vec::new();
+    for p in places.iter_mut() {
+        p.lamp = all.len() as u32;
+        let model = &models[p.model as usize];
+        for (i, l) in model.lamps.iter().enumerate() {
+            let k = power(p, i, l);
+            all.push(Lamp {
+                at: p.pose.point(l.at),
+                r: l.r * p.pose.size,
+                a: p.pose.way(l.a) * p.pose.size,
+                b: p.pose.way(l.b) * p.pose.size,
+                n: p.pose.way(l.n),
+                glow: l.glow * k,
+                clear: l.clear * p.pose.size,
+                ..*l
+            });
+        }
+    }
+    all
+}

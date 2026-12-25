@@ -1,0 +1,105 @@
+//! Cymbals. A thin plate has its modes evenly spread over all pitches, hundreds and hundreds of them. A blow sets the low
+//! ones going, and they hand it up to the high ones within a few hundredths of a second, which is why a cymbal opens.
+
+use crate::filter::Hiss;
+use crate::ring::{mode, Sound};
+use crate::{db, rise, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+const MODES: usize = 1_150;
+/// The plate is looked at in four parts, from low to high, each of which takes its own time to open.
+const PARTS: [(f64, f64); 4] = [(90.0, 1_100.0), (1_100.0, 3_800.0), (3_800.0, 8_500.0), (8_500.0, 17_000.0)];
+
+/// How strongly one mode answers at a pitch, in decibels. The low ones are few, but each is as strong as any above it:
+/// they are the bronze, and the rest is the hiss.
+fn shape(f: f64) -> f64 {
+    let points = [(90.0, -14.0), (200.0, -7.0), (420.0, -3.5), (850.0, -4.0), (1_600.0, -3.0), (3_000.0, 0.0), (5_600.0, 1.0), (8_000.0, -3.0), (11_000.0, -8.0), (17_000.0, -17.0)];
+    for k in 1..points.len() {
+        let (a, b) = (points[k - 1], points[k]);
+        if f < b.0 {
+            return a.1 + (b.1 - a.1) * (f / a.0).ln() / (b.0 / a.0).ln();
+        }
+    }
+    -21.0
+}
+
+/// What sets the plate going: when, how strongly, and how long the blow lasts.
+#[derive(Clone, Copy)]
+pub struct Blow {
+    pub at: f64,
+    pub force: f64,
+    pub soft: f64,
+}
+
+/// A plate that is struck again and again, on both sides of the listener's middle. `long` is how long it rings.
+pub fn plate(from: f64, to: f64, blows: &[Blow], long: f64, seed: u64) -> [Sound; 2] {
+    let speed = SPEED as f64;
+    let mut out = [Sound::new(from, to - from), Sound::new(from, to - from)];
+    let n = out[0].at.len();
+    let mut dice = Dice::new(seed);
+    // What each part of the plate is given, sample by sample.
+    let mut drive = vec![[0.0f64; 4]; n];
+    for (i, b) in blows.iter().enumerate() {
+        let mut hiss = Hiss::new(seed * 131 + i as u64);
+        let first = ((b.at - from) * speed).max(0.0) as usize;
+        // A soft stick lets it open slowly, and two plates that meet leave it no time.
+        let slow = (b.soft / 0.006).min(1.0).max(0.12);
+        for (k, e) in [0.004, 0.016, 0.034, 0.055].into_iter().enumerate() {
+            let e = e * slow;
+            // The harder the blow, the more of it goes up.
+            // And felt keeps it down.
+            let part = b.force * b.force.max(1e-4).powf(0.28 * k as f64) * (-60.0 * b.soft * k as f64).exp();
+            let wide = (e * (1.0 + 2.0 * b.soft / 0.01).min(2.5) + b.soft) * speed;
+            for j in 0..(wide * 5.0) as usize {
+                if first + j >= n {
+                    break;
+                }
+                let x = j as f64 / wide;
+                drive[first + j][k] += hiss.next() * part * x * (1.0 - x).exp() / wide.sqrt() * 9.0;
+            }
+        }
+    }
+    for m in 0..MODES {
+        // Even in pitch, but a few more below.
+        let u = (m as f64 + dice.unit() as f64) / MODES as f64;
+        let f = 95.0 + 16_600.0 * u.powf(1.30);
+        let part = PARTS.iter().position(|p| f < p.1).unwrap_or(3);
+        let ring = long * (1.0 / (1.0 + (f / 4_600.0).powf(1.35))) * dice.between(0.50, 1.40) as f64 * rise(60.0, 420.0, f).max(0.30);
+        let fall = (-6.907_755_278_982_137 / (ring * speed)).exp();
+        let (ds, dc) = (TAU * f / speed).sin_cos();
+        let (ds, dc) = (ds * fall, dc * fall);
+        // A few of them stand out.
+        let a = db(shape(f)) * (dice.off(1.0) * dice.between(0.5, 1.5)) as f64 * 0.002_6;
+        let side = dice.unit() as f64;
+        let (gl, gr) = (((1.0 - side) * 1.571).sin(), (side * 1.571).sin());
+        let (mut x, mut y) = (0.0f64, 0.0f64);
+        let (left, right) = out.split_at_mut(1);
+        for ((l, r), d) in left[0].at.iter_mut().zip(right[0].at.iter_mut()).zip(&drive) {
+            (x, y) = (x * dc - y * ds + d[part] * a, x * ds + y * dc);
+            *l += y * gl;
+            *r += y * gr;
+        }
+    }
+    // Struck hard, the plate bends so far that all its modes trade with one another, and most of the blow is spent within
+    // a few tenths of a second.
+    for (i, b) in blows.iter().enumerate() {
+        if b.soft > 0.003 {
+            continue;
+        }
+        for (side, s) in out.iter_mut().enumerate() {
+            let seed = seed * 977 + i as u64 * 13 + side as u64;
+            s.burst(b.at, 900.0, 7_500.0, 0.12 * b.force, 0.001_5, 0.40, seed);
+            s.burst(b.at, 5_500.0, 15_000.0, 0.08 * b.force, 0.001_0, 0.30, seed + 1);
+            s.burst(b.at, 160.0, 900.0, 0.11 * b.force, 0.002_0, 0.16, seed + 2);
+        }
+        let blow = [mode(74.0, 0.050 * b.force, 0.16), mode(131.0, 0.060 * b.force, 0.14), mode(219.0, 0.055 * b.force, 0.20), mode(347.0, 0.050 * b.force, 0.30)];
+        for s in out.iter_mut() {
+            s.strike(b.at, &blow, 0.001, &mut dice);
+        }
+    }
+    for s in out.iter_mut() {
+        s.close();
+    }
+    out
+}

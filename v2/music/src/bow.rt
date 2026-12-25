@@ -1,0 +1,250 @@
+//! One string under one bow, worked out from moment to moment, as McIntyre, Schumacher and Woodhouse did it (1983). The
+//! rosin holds the string to the hair and drags it along until it tears loose. Then a kink runs to the bridge and to the
+//! finger and back, and when it comes by again the hair catches the string anew. That goes on once in each swing, and it
+//! is what a violin sings with. Nothing in here says so: it comes about, or fails to, as it does under a real hand.
+
+use crate::filter::Hiss;
+use crate::SPEED;
+
+/// The string is worked out in finer steps than the sound has.
+const FINE: usize = 2;
+const RATE: f64 = (SPEED * FINE) as f64;
+/// How well rosin holds a string that lies still against it, and one that slides far.
+const HOLDS: f64 = 0.80;
+const SLIDES: f64 = 0.32;
+/// The sliding speed, in metres to a second, at which half of the difference is gone.
+const HALF: f64 = 0.16;
+/// Weights that keep every second one of the fine steps without folding the high tones down.
+const KEEP: [f64; 12] = [
+    0.313_9, 0.0, -0.095_3, 0.0, 0.046_3, 0.0, -0.023_3, 0.0, 0.010_8, 0.0, -0.004_1, 0.0,
+];
+
+/// Waves on their way along a stretch of string and back.
+struct Way {
+    at: Vec<f64>,
+    head: usize,
+}
+
+const LONGEST: usize = 8192;
+
+impl Way {
+    fn new() -> Way {
+        Way { at: vec![0.0; LONGEST], head: 0 }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, x: f64) {
+        self.head = (self.head + 1) % LONGEST;
+        self.at[self.head] = x;
+    }
+
+    /// What was put in `back` steps before the last, between the steps by a cubic.
+    #[inline(always)]
+    fn get(&self, back: f64) -> f64 {
+        let i = back as usize;
+        let u = back - i as f64;
+        let p = |k: usize| self.at[(self.head + 2 * LONGEST - i - k) % LONGEST];
+        // The points at -1, 0, 1 and 2.
+        let (a, b, c, d) = (self.at[(self.head + 2 * LONGEST + 1 - i) % LONGEST], p(0), p(1), p(2));
+        let (um, u1, u2) = (u + 1.0, u - 1.0, u - 2.0);
+        -a * u * u1 * u2 / 6.0 + b * um * u1 * u2 * 0.5 - c * um * u * u2 * 0.5 + d * um * u * u1 / 6.0
+    }
+}
+
+/// What the two hands do at a moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Hands {
+    /// The pitch that the finger stops, in hertz.
+    pub f: f64,
+    /// How fast the bow goes, in metres to a second. Below nought it goes the other way.
+    pub speed: f64,
+    /// How hard it presses, told as the fastest that it could throw the string.
+    pub press: f64,
+    /// Where it stands: the part of the string that lies between it and the bridge.
+    pub place: f64,
+    /// How sharp a kink the hair leaves on the string: it moves the pitches at which the ends take the wave away.
+    pub edge: f64,
+}
+
+/// How a string is made and stopped.
+#[derive(Clone, Copy)]
+pub struct Gut {
+    /// Above these pitches the bridge, and the soft tip of the finger, take the wave away.
+    pub bridge: f64,
+    pub finger: f64,
+    /// What is left of a wave after each.
+    pub back: f64,
+    /// How uneven the rosin is.
+    pub rough: f64,
+}
+
+pub struct Cord {
+    gut: Gut,
+    near: Way,
+    far: Way,
+    at_bridge: f64,
+    at_finger: f64,
+    held: bool,
+    hiss: Hiss,
+    grain: f64,
+    fine: [f64; 24],
+    fill: usize,
+    /// How many steps ago the string last tore loose, and how much too long its swings have been of late.
+    since: f64,
+    late: f64,
+    /// The player hears that, and moves the finger.
+    pub tuned: f64,
+    /// How often it tore loose, and how many swings there should have been.
+    pub slips: u64,
+    pub swings: f64,
+}
+
+impl Cord {
+    pub fn new(gut: Gut, seed: u64) -> Cord {
+        Cord {
+            gut,
+            near: Way::new(),
+            far: Way::new(),
+            at_bridge: 0.0,
+            at_finger: 0.0,
+            held: true,
+            hiss: Hiss::new(seed),
+            grain: 0.0,
+            fine: [0.0; 24],
+            fill: 0,
+            since: 0.0,
+            late: 0.0,
+            tuned: 0.0,
+            slips: 0,
+            swings: 0.0,
+        }
+    }
+
+    /// Goes on for as many samples as `out` has, while the hands move from `a` to `b`. Gives the force on the bridge.
+    pub fn go(&mut self, a: &Hands, b: &Hands, out: &mut [f64]) {
+        let n = (out.len() * FINE) as f64;
+        // One pole each. What they hold back makes the way seem longer.
+        let pole = |f: f64| (-6.283_185_307_179_586 * f / RATE).exp();
+        let (pb, pf) = (pole(self.gut.bridge * b.edge), pole(self.gut.finger * b.edge));
+        let hold = |p: f64, f: f64| {
+            let w = 6.283_185_307_179_586 * f / RATE;
+            let (s, c) = w.sin_cos();
+            (p * s).atan2_nearest(1.0 - p * c) / w
+        };
+        let lost = hold(pb, a.f) + hold(pf, a.f) + 2.0;
+        let whole = |h: &Hands, tuned: f64| (RATE / h.f - lost) * (1.0 + tuned);
+        let (la, lb) = (whole(a, self.tuned), whole(b, self.tuned));
+        let period = RATE / a.f;
+        for (i, o) in out.iter_mut().enumerate() {
+            for k in 0..FINE {
+                let x = (i * FINE + k) as f64 / n;
+                let long = la + (lb - la) * x;
+                let place = a.place + (b.place - a.place) * x;
+                let near = (long * place).max(2.0);
+                let far = (long - near).max(2.0);
+                let from_bridge = self.near.get(near);
+                self.at_bridge += (from_bridge - self.at_bridge) * (1.0 - pb);
+                let from_finger = self.far.get(far);
+                self.at_finger += (from_finger - self.at_finger) * (1.0 - pf);
+                let left = -self.at_bridge * self.gut.back;
+                let right = -self.at_finger * self.gut.back;
+                let speed = a.speed + (b.speed - a.speed) * x;
+                self.grain += (self.hiss.next() - self.grain) * 0.55;
+                let press = (a.press + (b.press - a.press) * x) * (1.0 + self.gut.rough * self.grain).max(0.0);
+                // What the string lacks to go along with the hair.
+                let lack = speed - left - right;
+                let size = lack.abs();
+                let mut push = lack;
+                let was = self.held;
+                if press <= 0.0 {
+                    push = 0.0;
+                    self.held = false;
+                } else if self.held && size <= press * HOLDS {
+                    // It holds.
+                } else {
+                    let rest = size - press * SLIDES;
+                    let k = (rest + HALF) * (rest + HALF) - 4.0 * press * (HOLDS - SLIDES) * HALF;
+                    let slide = if k >= 0.0 { 0.5 * (rest - HALF + k.sqrt()) } else { -1.0 };
+                    if slide > 0.0 {
+                        push = (size - slide) * if lack < 0.0 { -1.0 } else { 1.0 };
+                        self.held = false;
+                    } else {
+                        self.held = true;
+                    }
+                }
+                self.near.put(right + push);
+                self.far.put(left + push);
+                self.since += 1.0;
+                if was && !self.held {
+                    let off = self.since / period - 1.0;
+                    if off.abs() < 0.12 {
+                        self.late += (off - self.late) * 0.05;
+                        self.tuned = (self.tuned - self.late * 0.012).max(-0.03).min(0.03);
+                    }
+                    self.slips += 1;
+                    self.since = 0.0;
+                }
+                self.swings += 1.0 / period;
+                self.fill = (self.fill + 1) % 24;
+                self.fine[self.fill] = self.near.get(near * 0.5);
+            }
+            // Every second step, through a filter that lets nothing by that the slower rate can't hold.
+            let c = self.fill + 24 - 12;
+            let mut y = 0.5 * self.fine[c % 24];
+            for (k, w) in KEEP.iter().enumerate() {
+                if *w != 0.0 {
+                    y += w * (self.fine[(c + k + 1) % 24] + self.fine[(c + 24 - k - 1) % 24]);
+                }
+            }
+            *o = y;
+        }
+    }
+}
+
+/// A string that a fingertip pulls aside and lets go: it is held against for a few hundredths of a second, and slips off
+/// within `soft` seconds. Gives the force on the bridge. `ring` is what is left of a wave after each end.
+pub fn pluck(gut: Gut, f: f64, place: f64, soft: f64, ring: f64, long: f64, seed: u64) -> Vec<f64> {
+    let pole = |f: f64| (-6.283_185_307_179_586 * f / RATE).exp();
+    let (pb, pf) = (pole(gut.bridge), pole(gut.finger));
+    let hold = |p: f64, f: f64| {
+        let w = 6.283_185_307_179_586 * f / RATE;
+        let (s, c) = w.sin_cos();
+        (p * s).atan2_nearest(1.0 - p * c) / w
+    };
+    let whole = RATE / f - hold(pb, f) - hold(pf, f) - 2.0;
+    let (near, far) = ((whole * place).max(2.0), (whole * (1.0 - place)).max(2.0));
+    let mut hiss = Hiss::new(seed);
+    let (mut a, mut b) = (Way::new(), Way::new());
+    let (mut at_bridge, mut at_finger) = (0.0f64, 0.0f64);
+    let (hold_on, lets_go) = (0.010 * RATE, soft * RATE);
+    let mut fine = Vec::with_capacity((long * RATE) as usize);
+    for i in 0..(long * RATE) as usize {
+        at_bridge += (a.get(near) - at_bridge) * (1.0 - pb);
+        at_finger += (b.get(far) - at_finger) * (1.0 - pf);
+        let (left, right) = (-at_bridge * ring, -at_finger * ring);
+        let x = i as f64;
+        let push = if x < hold_on {
+            crate::rise(0.0, hold_on, x) * (1.0 + 0.03 * hiss.next())
+        } else {
+            1.0 - crate::rise(hold_on, hold_on + lets_go, x)
+        };
+        a.put(right + push);
+        b.put(left + push);
+        fine.push(a.get(near * 0.5));
+    }
+    let mut out = Vec::with_capacity(fine.len() / 2);
+    let mut i = 0;
+    while i < fine.len() {
+        let g = |k: isize| {
+            let j = i as isize + k;
+            if j >= 0 && (j as usize) < fine.len() { fine[j as usize] } else { 0.0 }
+        };
+        let mut y = 0.5 * g(0);
+        for (k, w) in KEEP.iter().enumerate() {
+            y += w * (g(k as isize + 1) + g(-(k as isize) - 1));
+        }
+        out.push(y);
+        i += 2;
+    }
+    out
+}

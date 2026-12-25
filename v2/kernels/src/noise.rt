@@ -1,0 +1,53 @@
+//! Perlin's gradient noise, with the eight corners of a cell side by side.
+
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+/// `dice::hash`, in every lane.
+#[inline(always)]
+fn hash(x: u32x8) -> u32x8 {
+    let x = x * u32x8::splat(0x9e37_79b1);
+    let x = (x ^ (x >> u32x8::splat(15))) * u32x8::splat(0x85eb_ca77);
+    let x = (x ^ (x >> u32x8::splat(13))) * u32x8::splat(0xc2b2_ae3d);
+    x ^ (x >> u32x8::splat(16))
+}
+
+/// The value at a point, from about -1 to 1: for each corner of its cell a direction, one of twelve, times the way
+/// from there, mixed by how near the corners are. The same number as if each corner were worked out by itself.
+#[inline]
+pub fn noise3(p: [f32; 3]) -> f32 {
+    let p = f32x4::from_array([p[0], p[1], p[2], 0.0]);
+    let cell = p.floor();
+    let at = cell.cast::<i32>().cast_unsigned();
+    let t = p - cell;
+    let mix = t * t * t * (t * (t * f32x4::splat(6.0) - f32x4::splat(15.0)) + f32x4::splat(10.0));
+
+    // Lane by lane: x is the slowest to change, then y, then z.
+    let kx = u32x8::from_array([0, 0, 0, 0, 1, 1, 1, 1]);
+    let ky = u32x8::from_array([0, 0, 1, 1, 0, 0, 1, 1]);
+    let kz = u32x8::from_array([0, 1, 0, 1, 0, 1, 0, 1]);
+    let more = u32x8::splat(0x9e37_79b9);
+    let h = hash(at.swizzle([2, 2, 2, 2, 2, 2, 2, 2]) + kz + more);
+    let h = hash((at.swizzle([1, 1, 1, 1, 1, 1, 1, 1]) + ky) ^ h);
+    let h = hash((at.swizzle([0, 0, 0, 0, 0, 0, 0, 0]) + kx) ^ hash(h + more));
+
+    let x = t.swizzle([0, 0, 0, 0, 0, 0, 0, 0]) - f32x8::from_array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    let y = t.swizzle([1, 1, 1, 1, 1, 1, 1, 1]) - f32x8::from_array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+    let z = t.swizzle([2, 2, 2, 2, 2, 2, 2, 2]) - f32x8::from_array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+
+    let zero = u32x8::splat(0);
+    let u = (h & u32x8::splat(8)).simd_eq(zero).select(x, y);
+    let v = (h & u32x8::splat(12)).simd_eq(zero).select(
+        y,
+        (h & u32x8::splat(13)).simd_eq(u32x8::splat(12)).select(x, z),
+    );
+    let u = (h & u32x8::splat(1)).simd_eq(zero).select(u, -u);
+    let v = (h & u32x8::splat(2)).simd_eq(zero).select(v, -v);
+    let g = u + v;
+
+    let (a, b) = (g.extract::<0, 4>(), g.extract::<4, 4>());
+    let g = a + (b - a) * mix.swizzle([0, 0, 0, 0]);
+    let g = g + (g.swizzle([2, 3, 2, 3]) - g) * mix.swizzle([1, 1, 1, 1]);
+    let g = g + (g.swizzle([1, 1, 1, 1]) - g) * mix.swizzle([2, 2, 2, 2]);
+    g.to_array()[0]
+}

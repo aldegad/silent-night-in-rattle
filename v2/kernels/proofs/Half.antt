@@ -1,0 +1,99 @@
+-- Light in sixteen bits: the bits of a float, there and back.
+
+mod Half where
+
+from Prim.Native.Nat use log2, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use LeadingZeros, to_f32
+from Rattle.kernels.specs.Half use IsFinite, IsFiniteHalf, StandsFor, bits_of, packed, packed_size
+from RattleIeee.Float use binary32
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Decide use dec_le
+from native.Nat use div-lt_iff_lt-mul, mul-div_cancel, mul-le-mul_right, pow-add, pow-suc
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- The bits of a float that was made of bits are those bits.
+pub back_to_bits : (b : ℕ) → b < 4294967296 → bits_of (to_f32 b) ≡ b
+back_to_bits b within = to_bits-of_bits binary32 b within
+
+-- Thirteen places down or more, 24 digits are 11 at most.
+pub few_left : (x k : ℕ) → x < 16777216 → 13 ≤ k → x / 2 ^ k < 2048
+few_left x k small far =
+    (div-lt_iff_lt-mul (two-pow-pos k)).1 (omega (two-pow-le-two-pow 13 k far))
+
+abbrev pub IsPlaced : (size up : ℕ) → Type 0
+IsPlaced size up = (14 ≤ up) × (up ≤ 23) × (8388608 ≤ size * 2 ^ up) × (size * 2 ^ up < 16777216)
+
+-- Moved up by its leading noughts less eight, a number below 1024 has its first digit in the 24th place.
+pub placed : (size count up : ℕ) → ¬ (size ≡ 0) → size < 1024 → LeadingZeros 32 size count → up ≡ count - 8
+    → (22 ≤ count) × IsPlaced size up
+placed size count up some small it is =
+    let top = log2 size in
+    let sum : top + 1 + count ≡ 32 = it.above_one omega in
+    let low : 2 ^ top ≤ size = log2_self-le size omega in
+    let high : size < 2 ^ suc top = lt-log2_self size in
+    let few : top < 10 = elim (dec_le 10 top) [
+      | yes far ↦ absurd (omega (two-pow-le-two-pow 10 top far))
+      | no near ↦ omega
+    ] in
+    let all : top + up ≡ 23 = omega in
+    let whole : 2 ^ top * 2 ^ up ≡ 8388608 = sym (pow-add 2 top up) ∙ ap (λ (n : ℕ). 2 ^ n) all in
+    let least : 2 ^ top * 2 ^ up ≤ size * 2 ^ up = mul-le-mul_right (2 ^ up) low in
+    let most : suc size * 2 ^ up ≤ 2 ^ suc top * 2 ^ up = mul-le-mul_right (2 ^ up) high in
+    let some_place : 0 < 2 ^ up = two-pow-pos up in
+    let twice : 2 ^ suc top * 2 ^ up ≡ 16777216 = rw (pow-suc 2 top) (grind_qf (whole)) in
+    let one_more : suc size * 2 ^ up ≡ size * 2 ^ up + 2 ^ up = grind_qf in
+    (omega, (omega, omega, omega only (whole, least), omega only (twice, most, some_place, one_more)))
+
+-- The even steps below 2^-14.
+tiny : (b : ℕ) → 102 ≤ b / 8388608 → b < 947912704
+    → packed_size b ≡ ((b % 8388608 + 8388608) / 2 ^ (125 - b / 8388608) + 1) / 2
+tiny b some small = grind_qf
+
+-- What a small pattern stands for packs into that pattern.
+small_again : (size up b : ℕ) → IsPlaced size up → b ≡ size * 2 ^ up + (125 - up) * 8388608 → packed_size b ≡ size
+small_again size up b (least, most, low, high) is =
+    let shift : 125 - b / 8388608 ≡ up - 1 = omega in
+    let digits : b % 8388608 + 8388608 ≡ size * 2 ^ up = omega in
+    let power : 102 ≤ b / 8388608 = omega in
+    let below : b < 947912704 = omega in
+    let next : up ≡ suc (up - 1) = omega in
+    let split : 2 ^ up ≡ 2 ^ (up - 1) * 2 = ap (λ (n : ℕ). 2 ^ n) next ∙ pow-suc 2 (up - 1) in
+    let double : size * 2 ^ up ≡ size * 2 * 2 ^ (up - 1) = grind_qf (split) in
+    let twice : size * 2 ^ up / 2 ^ (up - 1) ≡ size * 2 =
+        rw double (mul-div_cancel (size * 2) (two-pow-pos (up - 1))) in
+    rw (tiny b power below, shift, digits, twice) omega
+
+large_again : (size b : ℕ) → 1024 ≤ size → size < 31744 → b ≡ size * 8192 + 939524096 → packed_size b ≡ size
+large_again size b least most is = grind_qf
+
+with_sign : (half b : ℕ) → b % 2147483648 ≤ 2139095040 → b / 2147483648 ≡ half / 32768
+    → packed_size (b % 2147483648) ≡ half % 32768 → packed b ≡ half
+with_sign half b finite sign size = grind_qf
+
+-- What a finite pattern stands for packs into that pattern.
+pub same_again : (half b : ℕ) → IsFiniteHalf half → StandsFor half b → packed b ≡ half
+same_again half b (_, finite) it = elim (dec_le 1024 (half % 32768)) [
+  | yes large ↦
+      let is = it.large large in
+      with_sign half b (omega (is)) it.sign (large_again (half % 32768) (b % 2147483648) large finite is)
+  | no less ↦ elim (dec_le 1 (half % 32768)) [
+    | yes some ↦
+        let (up, own) = it.small some omega in
+        with_sign half b (omega (own)) it.sign
+          (small_again (half % 32768) up (b % 2147483648) (own.0, own.1, own.2, own.3) own.4)
+    | no none ↦
+        let is = it.nought omega in
+        with_sign half b (omega (is)) it.sign (rw is omega)
+  ]
+]
+
+-- No pattern stands for an infinity, or for what isn't a number.
+pub never_endless : (half b : ℕ) → StandsFor half b → IsFinite b
+never_endless half b it = elim (dec_le 1024 (half % 32768)) [
+  | yes large ↦ omega (it.large large)
+  | no less ↦ elim (dec_le 1 (half % 32768)) [
+    | yes some ↦ let (up, own) = it.small some omega in omega (own)
+    | no none ↦ omega (it.nought omega)
+  ]
+]

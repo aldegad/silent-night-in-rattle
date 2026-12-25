@@ -1,0 +1,68 @@
+//! The pins of a music box's cylinder, looked over once before it turns.
+
+/// A pin lets one tooth of the comb go, so many ticks after the turn began.
+#[derive(Clone, Copy)]
+pub struct Pin {
+    pub at: u32,
+    pub tooth: u32,
+}
+
+/// Pins in the order in which they come, each for a tooth that is there. Whenever a tooth is asked it has rested since
+/// it was last asked, in this turn or the one before.
+#[derive(Drop)]
+pub struct Drum {
+    pins: Vec<Pin>,
+    teeth: usize,
+    /// How many ticks a turn takes, and for how many a tooth has to rest.
+    turn: u32,
+    rest: u32,
+    ghost there: { specs.AreThere teeth turn pins },
+    ghost ordered: { specs.AreOrdered pins },
+    ghost rested: { specs.AreRested rest pins },
+    ghost round: { specs.AreRestedRound turn rest pins },
+}
+
+impl Drum {
+    /// Looks at every pin once. It gives nothing if one comes before the pin ahead of it or after the turn's end, asks
+    /// a tooth that isn't there, or asks one again too soon.
+    pub fn seal(pins: Vec<Pin>, teeth: usize, turn: u32, rest: u32) -> Option<Drum>
+        ensures {
+            (it : _) → result ≡ Some it
+            → (it.pins ≡ pins) × (it.teeth ≡ teeth) × (it.turn ≡ turn) × (it.rest ≡ rest)
+        }
+    {
+        // For each tooth one more than the time it was first asked and last asked, or nought.
+        let mut first = vec![0u64; teeth];
+        let mut last = vec![0u64; teeth];
+        let mut now = 0u32;
+        let mut i = 0;
+        'pins: while i < pins.len() {
+            let Pin { at, tooth } = pins[i];
+            let k = tooth as usize;
+            if at < now || at >= turn || k >= teeth {
+                return None;
+            }
+            let time = at as u64 + 1;
+            let before = last[k];
+            if before != 0 && time < before + rest as u64 {
+                return None;
+            }
+            // The cylinder comes round to the first pin of this tooth again.
+            let start = if before == 0 { time } else { first[k] };
+            if time + rest as u64 > start + turn as u64 {
+                return None;
+            }
+            first[k] = start;
+            last[k] = time;
+            now = at;
+            i += 1;
+        }
+        Some(Drum { pins, teeth, turn, rest })
+    }
+
+    pub fn pins(&self) -> &[Pin]
+        ensures { result.now ≡ self.now.pins }
+    {
+        &self.pins
+    }
+}

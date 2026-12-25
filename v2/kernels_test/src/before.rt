@@ -1,0 +1,299 @@
+//! A tree of boxes, eight to a node, over triangles and balls, and the two questions that a path asks of it:
+//! what does this ray meet first, and does anything stand between two points.
+mod build;
+
+use maths::{v3, V3};
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+/// A child that is a pack of primitives has this bit, and a pack of balls the next one too.
+pub const LEAF: u32 = 1 << 31;
+pub const BALLS: u32 = 1 << 30;
+pub const INDEX: u32 = BALLS - 1;
+pub const NOTHING: u32 = u32::MAX;
+/// No path from the root is longer than this, so that a stack of `STACK` holds all that a ray puts off.
+pub const DEEPEST: usize = 18;
+pub const STACK: usize = 7 * DEEPEST + 8;
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub lo: [f32x8; 3],
+    pub hi: [f32x8; 3],
+    pub child: [u32; 8],
+}
+
+/// Eight triangles: a corner and the two edges from it.
+#[derive(Clone, Copy)]
+pub struct Tris {
+    pub at: [f32x8; 3],
+    pub e1: [f32x8; 3],
+    pub e2: [f32x8; 3],
+    pub id: [u32; 8],
+}
+
+#[derive(Clone, Copy)]
+pub struct Balls {
+    pub at: [f32x8; 3],
+    pub r: f32x8,
+    pub id: [u32; 8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ball {
+    pub at: V3,
+    pub r: f32,
+}
+
+/// Where a ray meets a primitive. `id` numbers the triangles first and then the balls, and is `NOTHING` for a miss.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+    pub id: u32,
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub tris: Vec<Tris>,
+    pub balls: Vec<Balls>,
+    pub root: u32,
+    /// How many primitives are triangles.
+    pub first_ball: u32,
+    pub depth: usize,
+}
+
+#[inline(always)]
+fn lesser(a: f32x8, b: f32x8) -> f32x8 {
+    a.simd_lt(b).select(a, b)
+}
+
+#[inline(always)]
+fn greater(a: f32x8, b: f32x8) -> f32x8 {
+    b.simd_lt(a).select(a, b)
+}
+
+#[inline(always)]
+fn away_from_zero(x: f32) -> f32 {
+    if x.abs() > 1e-9 {
+        x
+    } else if x < 0.0 {
+        -1e-9
+    } else {
+        1e-9
+    }
+}
+
+/// A ray as eight-wide copies of what the tests need.
+struct Wide {
+    o: [f32x8; 3],
+    d: [f32x8; 3],
+    inv: [f32x8; 3],
+    /// Minus the origin times `inv`.
+    org: [f32x8; 3],
+}
+
+impl Wide {
+    #[inline(always)]
+    fn new(o: V3, d: V3) -> Wide {
+        let i = v3(1.0 / away_from_zero(d.x), 1.0 / away_from_zero(d.y), 1.0 / away_from_zero(d.z));
+        Wide {
+            o: [f32x8::splat(o.x), f32x8::splat(o.y), f32x8::splat(o.z)],
+            d: [f32x8::splat(d.x), f32x8::splat(d.y), f32x8::splat(d.z)],
+            inv: [f32x8::splat(i.x), f32x8::splat(i.y), f32x8::splat(i.z)],
+            org: [f32x8::splat(-o.x * i.x), f32x8::splat(-o.y * i.y), f32x8::splat(-o.z * i.z)],
+        }
+    }
+
+    /// Which of a node's boxes the ray passes through before `far`, and where it enters each.
+    #[inline(always)]
+    fn boxes(&self, n: &Node, far: f32x8) -> (u32, f32x8) {
+        let ax = n.lo[0].mul_add(self.inv[0], self.org[0]);
+        let bx = n.hi[0].mul_add(self.inv[0], self.org[0]);
+        let ay = n.lo[1].mul_add(self.inv[1], self.org[1]);
+        let by = n.hi[1].mul_add(self.inv[1], self.org[1]);
+        let az = n.lo[2].mul_add(self.inv[2], self.org[2]);
+        let bz = n.hi[2].mul_add(self.inv[2], self.org[2]);
+        let enter = greater(greater(lesser(ax, bx), lesser(ay, by)), greater(lesser(az, bz), f32x8::splat(0.0)));
+        let leave = lesser(lesser(greater(ax, bx), greater(ay, by)), lesser(greater(az, bz), far));
+        (enter.simd_le(leave * f32x8::splat(1.000_000_5)).to_bitmask() as u32, enter)
+    }
+
+    /// Möller and Trumbore's test, on eight triangles.
+    #[inline(always)]
+    fn triangles(&self, p: &Tris, near: f32x8, far: f32x8) -> (u32, f32x8, f32x8, f32x8) {
+        let (d, e1, e2) = (&self.d, &p.e1, &p.e2);
+        let px = d[1].mul_add(e2[2], -(d[2] * e2[1]));
+        let py = d[2].mul_add(e2[0], -(d[0] * e2[2]));
+        let pz = d[0].mul_add(e2[1], -(d[1] * e2[0]));
+        let det = e1[0].mul_add(px, e1[1].mul_add(py, e1[2] * pz));
+        let inv = f32x8::splat(1.0) / det;
+        let sx = self.o[0] - p.at[0];
+        let sy = self.o[1] - p.at[1];
+        let sz = self.o[2] - p.at[2];
+        let u = sx.mul_add(px, sy.mul_add(py, sz * pz)) * inv;
+        let qx = sy.mul_add(e1[2], -(sz * e1[1]));
+        let qy = sz.mul_add(e1[0], -(sx * e1[2]));
+        let qz = sx.mul_add(e1[1], -(sy * e1[0]));
+        let v = d[0].mul_add(qx, d[1].mul_add(qy, d[2] * qz)) * inv;
+        let t = e2[0].mul_add(qx, e2[1].mul_add(qy, e2[2] * qz)) * inv;
+        let zero = f32x8::splat(0.0);
+        let ok = u.simd_ge(zero) & v.simd_ge(zero) & (u + v).simd_le(f32x8::splat(1.0)) & t.simd_gt(near) & t.simd_lt(far);
+        (ok.to_bitmask() as u32, t, u, v)
+    }
+
+    #[inline(always)]
+    fn balls(&self, p: &Balls, near: f32x8, far: f32x8) -> (u32, f32x8) {
+        let cx = p.at[0] - self.o[0];
+        let cy = p.at[1] - self.o[1];
+        let cz = p.at[2] - self.o[2];
+        let along = cx.mul_add(self.d[0], cy.mul_add(self.d[1], cz * self.d[2]));
+        let lx = cx - self.d[0] * along;
+        let ly = cy - self.d[1] * along;
+        let lz = cz - self.d[2] * along;
+        let rest = p.r * p.r - lx.mul_add(lx, ly.mul_add(ly, lz * lz));
+        let half = greater(rest, f32x8::splat(0.0)).sqrt();
+        let first = along - half;
+        let t = first.simd_gt(near).select(first, along + half);
+        let ok = rest.simd_gt(f32x8::splat(0.0)) & t.simd_gt(near) & t.simd_lt(far);
+        (ok.to_bitmask() as u32, t)
+    }
+}
+
+impl Tree {
+    /// Builds a tree over triangles, given by their corners, and balls.
+    pub fn new(tris: &[[V3; 3]], balls: &[Ball]) -> Tree {
+        build::build(tris, balls)
+    }
+
+    pub fn empty() -> Tree {
+        build::build(&[], &[])
+    }
+
+    /// The first primitive that the ray from `o` along `d`, of length one, meets before `far`.
+    #[inline(never)]
+    pub fn closest(&self, o: V3, d: V3, near: f32, far: f32) -> Hit {
+        let w = Wide::new(o, d);
+        let mut hit = Hit { t: far, u: 0.0, v: 0.0, id: NOTHING };
+        if self.root == NOTHING {
+            return hit;
+        }
+        let nears = f32x8::splat(near);
+        let mut fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut reach = [0.0f32; STACK];
+        let mut top = 0usize;
+        let mut at = self.root;
+        loop {
+            if at & LEAF == 0 {
+                let node = &self.nodes[at as usize];
+                let (mut mask, enter) = w.boxes(node, fars);
+                if mask != 0 {
+                    let i = mask.trailing_zeros() as usize & 7;
+                    mask &= mask - 1;
+                    at = node.child[i];
+                    if mask == 0 {
+                        continue;
+                    }
+                    let enter = enter.to_array();
+                    let mut d0 = enter[i];
+                    while mask != 0 {
+                        let j = mask.trailing_zeros() as usize & 7;
+                        mask &= mask - 1;
+                        let (c, dj) = (node.child[j], enter[j]);
+                        if dj < d0 {
+                            stack[top] = at;
+                            reach[top] = d0;
+                            at = c;
+                            d0 = dj;
+                        } else {
+                            stack[top] = c;
+                            reach[top] = dj;
+                        }
+                        top += 1;
+                    }
+                    continue;
+                }
+            } else if at & BALLS == 0 {
+                let pack = &self.tris[(at & INDEX) as usize];
+                let (mut mask, t, u, v) = w.triangles(pack, nears, fars);
+                if mask != 0 {
+                    let (t, u, v) = (t.to_array(), u.to_array(), v.to_array());
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize & 7;
+                        mask &= mask - 1;
+                        if t[i] < hit.t {
+                            hit = Hit { t: t[i], u: u[i], v: v[i], id: pack.id[i] };
+                        }
+                    }
+                    fars = f32x8::splat(hit.t);
+                }
+            } else {
+                let pack = &self.balls[(at & INDEX) as usize];
+                let (mut mask, t) = w.balls(pack, nears, fars);
+                if mask != 0 {
+                    let t = t.to_array();
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize & 7;
+                        mask &= mask - 1;
+                        if t[i] < hit.t {
+                            hit = Hit { t: t[i], u: 0.0, v: 0.0, id: pack.id[i] };
+                        }
+                    }
+                    fars = f32x8::splat(hit.t);
+                }
+            }
+            loop {
+                if top == 0 {
+                    return hit;
+                }
+                top -= 1;
+                if reach[top] < hit.t {
+                    at = stack[top];
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Does the ray meet anything between `near` and `far`?
+    #[inline(never)]
+    pub fn blocked(&self, o: V3, d: V3, near: f32, far: f32) -> bool {
+        let w = Wide::new(o, d);
+        if self.root == NOTHING {
+            return false;
+        }
+        let nears = f32x8::splat(near);
+        let fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut top = 0usize;
+        let mut at = self.root;
+        loop {
+            if at & LEAF == 0 {
+                let node = &self.nodes[at as usize];
+                let (mut mask, _) = w.boxes(node, fars);
+                if mask != 0 {
+                    at = node.child[mask.trailing_zeros() as usize & 7];
+                    mask &= mask - 1;
+                    while mask != 0 {
+                        stack[top] = node.child[mask.trailing_zeros() as usize & 7];
+                        mask &= mask - 1;
+                        top += 1;
+                    }
+                    continue;
+                }
+            } else if at & BALLS == 0 {
+                if w.triangles(&self.tris[(at & INDEX) as usize], nears, fars).0 != 0 {
+                    return true;
+                }
+            } else if w.balls(&self.balls[(at & INDEX) as usize], nears, fars).0 != 0 {
+                return true;
+            }
+            if top == 0 {
+                return false;
+            }
+            top -= 1;
+            at = stack[top];
+        }
+    }
+}

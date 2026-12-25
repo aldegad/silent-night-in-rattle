@@ -1,0 +1,533 @@
+//! The valley, which is the set of all but the first act: the land with all that stands on it, and what moves there.
+//!
+//! Its measures are the village's own, with the middle of the square as the origin. The world that the rays go through
+//! has its origin in the globe on the window's sill, as numbers are finest about nought, and that is where the lens
+//! comes closest to things.
+
+use crate::cast::{self, Flight, Models, Who};
+use crate::land;
+use crate::thread::Thread;
+use crate::{build, Act, View};
+use air::Air;
+use craft::kinds::role;
+use craft::{Lamp, Mesh, Model};
+use maths::{lerp, sat, step, v3, Pose, PI, V3};
+use props::{cabin, fir, folk, home, railway, town, train, trim};
+use stage::sky::Weather;
+use stage::{Globe, Place};
+use story::when;
+
+/// The way to the moon, how large it is, and its light.
+pub const MOON: V3 = v3(-0.6506, 0.5150, -0.5580);
+const MOON_SIZE: f32 = 0.015;
+const MOON_LIGHT: V3 = v3(0.74, 0.86, 1.0);
+
+/// The radius of the globe on the sill, and how many times smaller the world in it is.
+pub const GLOBE_R: f32 = 0.012;
+pub const SCALE: f32 = GLOBE_R / land::DOME;
+
+/// A thing that stays where it is, and the bar in which its lights come on.
+#[derive(Clone, Copy)]
+struct Still {
+    model: u32,
+    pose: Pose,
+    on: f32,
+    thin: bool,
+}
+
+pub struct Valley {
+    models: Vec<Model>,
+    still: Vec<Still>,
+    first: First,
+    /// The middle of the globe, in the village's measures.
+    pub origin: V3,
+    count: cast::Count,
+    pub flights: Vec<Flight>,
+    pub stars: Vec<(V3, f32, V3)>,
+    /// The line of light, and the number of the model of its first piece.
+    pub lines: Vec<Thread>,
+    line: u32,
+}
+
+/// Which model is which.
+#[derive(Clone, Copy, Default)]
+struct First {
+    fir: u32,
+    far: u32,
+    cabin: u32,
+    house: u32,
+    stall: u32,
+    church: u32,
+    bell: u32,
+    clapper: u32,
+    post: u32,
+    tree: u32,
+    gift: u32,
+    track: u32,
+    mouth: u32,
+    station: u32,
+    home: u32,
+    sill: u32,
+    brazier: u32,
+    moving: Models,
+}
+
+type Made = (Mesh, Vec<Lamp>);
+/// Something that builds one model or several.
+type Job = Box<dyn Fn() -> Vec<Made> + Send + Sync + 'static>;
+
+/// The builders in the order of their models.
+#[derive(Default)]
+struct Jobs {
+    all: Vec<Job>,
+    count: u32,
+}
+
+impl Jobs {
+    /// Adds a builder of `n` models, and says which number the first of them has.
+    fn add(&mut self, n: u32, f: Job) -> u32 {
+        self.all.push(f);
+        self.count += n;
+        self.count - n
+    }
+}
+
+fn one(f: fn(&mut Mesh, &mut Vec<Lamp>)) -> Job {
+    Box::new(move || {
+        let mut m = Mesh::new();
+        let mut l = Vec::new();
+        f(&mut m, &mut l);
+        vec![(m, l)]
+    })
+}
+
+fn wood(k: u64, near: bool) -> Made {
+    let mut m = Mesh::new();
+    let f = fir::Fir {
+        foot: V3::ZERO,
+        height: 0.80 + 0.09 * k as f32,
+        reach: 0.225 + 0.020 * k as f32,
+        tiers: if near { 9 } else { 7 },
+        boughs: if near { 9 } else { 7 },
+        needle: if near { 0.0165 } else { 0.0230 },
+        thick: if near { 2.0 } else { 4.6 },
+        dense: if near { 0.24 } else { 0.060 },
+        snow: if near { 0.80 } else { 1.0 },
+        fine: if near { 0.12 } else { 0.0 },
+        seed: 40 + k,
+    };
+    fir::grow(&mut m, &f);
+    (m, Vec::new())
+}
+
+/// The great tree in the square.
+fn great() -> Made {
+    let mut m = Mesh::new();
+    let mut l = Vec::new();
+    let f = fir::Fir {
+        foot: V3::ZERO,
+        height: 1.86,
+        reach: 0.74,
+        tiers: 17,
+        boughs: 15,
+        needle: 0.0220,
+        thick: 1.9,
+        dense: 0.30,
+        snow: 0.40,
+        fine: 0.15,
+        seed: 12,
+    };
+    let tips = fir::grow(&mut m, &f);
+    trim::bulbs(&mut m, &mut l, &f, &tips);
+    trim::baubles(&mut m, &tips, &l);
+    trim::garland(&mut m, &f, &tips);
+    trim::star(&mut m, &mut l, v3(0.0, 1.915, 0.0), 0.088, 0.0);
+    (m, l)
+}
+
+/// The line from one place to another.
+fn path(from: f32, to: f32) -> Vec<(V3, V3)> {
+    let n = ((to - from) / 0.05).ceil() as usize;
+    (0..=n).map(|i| land::rail(lerp(from, to, i as f32 / n as f32))).collect()
+}
+
+/// A length of the line.
+fn track(from: f32, to: f32, cell: f32) -> Made {
+    let mut m = Mesh::new();
+    railway::track_of(&mut m, &path(from, to), cell);
+    (m, Vec::new())
+}
+
+impl Valley {
+    pub fn new() -> Valley {
+        let mut first = First::default();
+        let mut jobs = Jobs::default();
+        jobs.add(3, Box::new(|| land::meshes().into_iter().map(|m| (m, Vec::new())).collect()));
+        for k in 0..4u64 {
+            let at = jobs.add(1, Box::new(move || vec![wood(k, true)]));
+            if k == 0 {
+                first.fir = at;
+            }
+        }
+        for k in 0..4u64 {
+            let at = jobs.add(1, Box::new(move || vec![wood(k, false)]));
+            if k == 0 {
+                first.far = at;
+            }
+        }
+        first.cabin = jobs.add(1, one(|m, l| cabin::cabin(m, l, V3::ZERO, 0.0)));
+        for k in 0..4usize {
+            let at = jobs.add(1, Box::new(move || {
+                let mut m = Mesh::new();
+                let mut l = Vec::new();
+                town::house(&mut m, &mut l, &town::PLANS[k]);
+                vec![(m, l)]
+            }));
+            if k == 0 {
+                first.house = at;
+            }
+        }
+        first.stall = jobs.add(2, Box::new(|| {
+            (0..2)
+                .map(|k| {
+                    let mut m = Mesh::new();
+                    let mut l = Vec::new();
+                    town::stall(&mut m, &mut l, k);
+                    (m, l)
+                })
+                .collect()
+        }));
+        first.church = jobs.add(1, one(town::church));
+        first.bell = jobs.add(1, one(|m, _| town::bell(m)));
+        first.clapper = jobs.add(1, one(|m, _| town::clapper(m)));
+        first.post = jobs.add(1, one(trim::lamp_post));
+        first.tree = jobs.add(1, Box::new(|| vec![great()]));
+        first.brazier = jobs.add(1, one(trim::brazier));
+        first.gift = jobs.add(7, Box::new(|| {
+            (0..7)
+                .map(|k| {
+                    let mut m = Mesh::new();
+                    trim::gift(&mut m, k);
+                    (m, Vec::new())
+                })
+                .collect()
+        }));
+        first.moving.bear = jobs.add(cast::PARTS as u32, Box::new(folk::bear_meshes));
+        first.moving.toy = jobs.add(cast::PARTS as u32, Box::new(folk::toy_meshes));
+        first.moving.lantern = jobs.add(1, one(folk::sky_lantern));
+        jobs.add(1, one(folk::sky_lantern_far));
+        for k in 0..6usize {
+            let at = jobs.add(1, Box::new(move || vec![folk::skater_lit(k)]));
+            if k == 0 {
+                first.moving.skater = at;
+            }
+        }
+        // Fine where the lens comes near, and coarse on the far side.
+        first.track = jobs.add(1, Box::new(|| vec![track(-4.2, land::VIADUCT.0, 0.0045)]));
+        jobs.add(1, Box::new(|| vec![track(land::VIADUCT.1, 10.6, 0.0045)]));
+        jobs.add(1, Box::new(|| vec![track(10.6, land::ROUND - 7.0, 0.012)]));
+        // It has its own track.
+        jobs.add(1, one(|m, l| railway::viaduct(m, l, &path(land::VIADUCT.0, land::VIADUCT.1), &|x, z| land::height(x, z).max(land::ICE))));
+        // The tunnel's mouth, of which there are two, and its lining.
+        first.mouth = jobs.add(1, one(railway::portal));
+        // Only behind the mouths: further in, the lens rides beside the wheels where the wall would be.
+        jobs.add(1, one(|m, _| {
+            railway::bore(m, &path(-0.60, 0.0));
+            railway::bore(m, &path(-land::TUNNEL, 0.60 - land::TUNNEL));
+        }));
+        // The station, whose steps go down to the lane, which begins at 8.544, and its signals with their arm.
+        first.station = jobs.add(1, one(|m, l| railway::platform(m, l, &path(8.544 - railway::GATE, 10.044 - railway::GATE), -1.0)));
+        jobs.add(1, one(|m, l| railway::signal(m, l, true)));
+        jobs.add(1, one(|m, l| railway::signal(m, l, false)));
+        jobs.add(1, one(|m, _| railway::arm(m)));
+        first.moving.train = jobs.add(20, Box::new(train::meshes));
+        first.home = jobs.add(3, Box::new(|| home::meshes().into_iter().map(|(m, l, _)| (m, l)).collect()));
+        first.sill = jobs.add(1, Box::new(|| vec![home::sill()]));
+        first.moving.flame = jobs.add(4, Box::new(home::flame_meshes));
+        let mut meshes: Vec<Made> = Vec::new();
+        std::thread::scope(|scope| {
+            let made: Vec<_> = jobs.all.iter().map(|f| scope.spawn(move || f())).collect();
+            for j in made {
+                meshes.extend(j.join().expect("the set can be built"));
+            }
+        });
+        let models = crate::build(meshes);
+
+        // What stands where.
+        let origin = land::HOME + v3(0.0, 0.112, -0.022);
+        let mut still = Vec::new();
+        for k in 0..3 {
+            // The window's panes come last, and cast no shadow.
+            still.push(Still { model: first.home + k, pose: Pose::at(land::HOME - origin), on: 18.5, thin: k == 2 });
+        }
+        still.push(Still { model: first.sill, pose: Pose::at(land::HOME - origin).of(&home::sill_at()), on: 18.5, thin: false });
+        let mut put = |model: u32, pose: Pose, on: f32| still.push(Still { model, pose: pose.moved(-origin), on, thin: false });
+        for k in 0..4 {
+            put(first.track + k, Pose::HERE, 0.0);
+        }
+        for (s, way) in [(0.0, 1.0), (-land::TUNNEL, -1.0)] {
+            let (p, d) = land::rail(s);
+            put(first.mouth, Pose::facing(p, v3(d.x, 0.0, d.z).unit() * way, V3::UP), 0.0);
+        }
+        put(first.mouth + 1, Pose::HERE, 0.0);
+        put(first.station, Pose::HERE, 0.0);
+        // One signal is clear for the train, and the one for trains from the other side stands at danger.
+        for (k, s, way) in [(1, 7.30, 1.0), (2, 8.22, -1.0)] {
+            let (p, d) = land::rail(s);
+            let post = Pose::facing(p + V3::UP.cross(d).unit() * 0.196, v3(d.x, 0.0, d.z).unit() * way, V3::UP);
+            put(first.station + k, post, 0.0);
+            put(first.station + 3, post.of(&railway::raised(if k == 1 { 1.0 } else { 0.0 })), 0.0);
+        }
+        for k in 0..3 {
+            put(k, Pose::HERE, 0.0);
+        }
+        for f in land::firs() {
+            if crate::shots::before_lens(f.at) {
+                continue;
+            }
+            let model = if f.kind < 4 { first.fir + f.kind } else { first.far + f.kind - 4 };
+            put(model, Pose::turned(f.at, f.turn).sized(f.size), 0.0);
+        }
+        let eighth = |k: f32| k / 6.0;
+        for (i, h) in land::houses().into_iter().enumerate() {
+            let model = if h.kind == 0 { first.cabin } else { first.house + h.kind - 1 };
+            // Along the lane, a house to every third eighth. Then a wave from the lane's end over the rest.
+            let on = if i < 6 {
+                13.0 + eighth(3.0 * i as f32)
+            } else {
+                let d = (h.at - v3(0.5, 0.0, 0.9)).length();
+                18.0 + eighth((d * 4.6).round() * 0.5 * 2.0).min(2.7)
+            };
+            put(model, Pose::turned(h.at, h.turn), on);
+        }
+        for (i, p) in land::posts().into_iter().enumerate() {
+            let on = if i == 0 { story::FIRST_LAMP } else if i < 7 { 13.0 + eighth(3.0 * i as f32 - 2.0) } else { 18.0 + eighth(1.0 + 1.6 * (i - 7) as f32) };
+            put(first.post, Pose::turned(p.at, p.turn), on);
+        }
+        // About the lake they come on one after another, an eighth apart.
+        for (i, a) in [235.0f32, 262.0, 290.0, 318.0, 346.0, 14.0, 42.0, 206.0, 178.0, 150.0].into_iter().enumerate() {
+            let a = a * PI / 180.0;
+            let q = v3(4.35 + a.sin() * 1.90, 0.0, -0.10 - a.cos() * 1.90);
+            put(first.post, Pose::turned(v3(q.x, land::height(q.x, q.z) - 0.004, q.z), a), 16.0 + eighth(i as f32));
+        }
+        for (i, (a, r)) in [(205.0f32, 0.78f32), (250.0, 0.80), (318.0, 0.82), (52.0, 0.86)].into_iter().enumerate() {
+            let a = a * PI / 180.0;
+            let q = v3(a.sin() * r, 0.0, -a.cos() * r);
+            put(first.stall + i as u32 % 2, Pose::turned(q, land::towards(q, V3::ZERO) + PI), 19.5 + eighth(i as f32));
+        }
+        for p in cast::FIRES {
+            put(first.brazier, Pose::at(p), 5.0);
+        }
+        put(first.church, Pose::at(land::CHURCH - v3(0.0, 0.012, 0.0)), 23.5);
+        put(first.tree, Pose::at(v3(0.0, -0.020, 0.0)), 21.0);
+        for i in 0..16u32 {
+            let a = i as f32 * 0.42 + 0.3;
+            let r = 0.36 + 0.09 * ((i * 7 % 5) as f32 / 5.0);
+            put(first.gift + i % 7, Pose::turned(v3(a.sin() * r, 0.001, -a.cos() * r), a * 2.3).sized(1.5), 0.0);
+        }
+        let line = models.len() as u32;
+        let mut set = Valley {
+            models,
+            still,
+            first,
+            origin,
+            count: cast::Count::new(),
+            flights: cast::flights(),
+            stars: cast::stars(),
+            lines: Vec::new(),
+            line,
+        };
+        // The line goes where the lens will see it, so it is told last.
+        set.lines = crate::pen::lines(&set);
+        set.models.extend(build(set.lines.iter().map(|l| (l.mesh(), Vec::new())).collect()));
+        set
+    }
+
+    /// The lens at `t`.
+    pub fn view_at(&self, t: f32) -> View {
+        crate::shots::view(self, t)
+    }
+
+    /// The railway's line, in the world's measures.
+    pub fn rail(&self, s: f32) -> (V3, V3) {
+        let (p, d) = land::rail(s);
+        (p - self.origin, d)
+    }
+
+    /// From the village's measures to the world's.
+    pub fn at(&self, p: V3) -> V3 {
+        p - self.origin
+    }
+
+    pub fn count(&self) -> usize {
+        self.models.iter().map(|m| m.count()).sum()
+    }
+
+}
+
+/// How far the bell leans at `t`, and how far its clapper does, in radians.
+pub fn swing(t: f32) -> (f32, f32) {
+    let x = story::place(t);
+    let grow = step(story::SWING, story::SWING + 2.0, x) * (1.0 - 0.85 * step(33.0, 36.0, x));
+    let a = (x - story::STROKES[0]) * PI;
+    // The clapper flies ahead and lies against the wall when the bell turns.
+    let lean = 0.95 * grow * a.cos();
+    (lean, lean * 0.55 + 0.16 * grow * (a + 0.4).cos())
+}
+
+/// Where the bell hangs.
+pub const PIN: V3 = v3(land::CHURCH.x + town::TOWER.x, land::CHURCH.y + town::PIN - 0.012, land::CHURCH.z + town::TOWER.z);
+
+/// How a lamp comes on: with a leap, a flicker, and then steadily.
+fn lit(t: f32, on: f32) -> f32 {
+    let a = t - on;
+    if a <= 0.0 {
+        return 0.0;
+    }
+    let up = 1.0 - (-a * 16.0).exp();
+    up * (1.0 + 0.55 * (-a * 4.5).exp() * (0.6 + 0.4 * (a * 60.0).cos()))
+}
+
+impl Act for Valley {
+    fn models(&self) -> &[Model] {
+        &self.models
+    }
+
+    fn places(&self, t: f32) -> Vec<Place> {
+        let mut out: Vec<Place> = Vec::with_capacity(self.still.len() + 900);
+        let mut put = |model: u32, pose: Pose, thin: bool| {
+            let key = out.len() as u32;
+            out.push(Place { model, pose, tag: key, key, lamp: 0, thin });
+        };
+        for s in &self.still {
+            put(s.model, s.pose, s.thin);
+        }
+        let pin = self.at(PIN);
+        let (bell, clapper) = swing(t);
+        let x = v3(1.0, 0.0, 0.0);
+        let hung = Pose::about(x, bell).moved(pin);
+        put(self.first.bell, hung, false);
+        put(self.first.clapper, Pose::about(x, bell + clapper).moved(hung.point(v3(0.0, -town::CLAPPER, 0.0))), false);
+        cast::places(self, t, self.first.moving, &mut put);
+        // The bell is told how far light has run into its ornaments.
+        out[self.still.len()].tag = (crate::pen::poured(t) * 1e6) as u32;
+        let first = out.len() as u32;
+        for (i, l) in self.lines.iter().enumerate() {
+            if l.on(t) {
+                out.push(Place { model: self.line + i as u32, pose: l.pose(t), tag: l.ink(t).tag(), key: first + i as u32, lamp: 0, thin: true });
+            }
+        }
+        out
+    }
+
+    fn power(&self, place: &Place, _number: usize, lamp: &Lamp, t: f32) -> f32 {
+        let k = place.key as usize;
+        let Some(s) = self.still.get(k) else {
+            // After what stands still come the bell and its clapper, and then those that move about.
+            let flicker = 1.0 + 0.07 * (t * 9.1).sin() * (t * 5.3).sin();
+            let x = story::place(t);
+            return match self.count.who(k - self.still.len()) {
+                Who::Lantern(i) => cast::burns(self, i, t),
+                Who::Flame => lit(t, when(18.5)),
+                Who::Fire => lit(t, when(5.0)) * 1.6,
+                Who::Wall => if x < 7.0 { 2.2 } else { 0.0 },
+                Who::Train => match lamp.role {
+                    role::FIRE => 1.0 + 0.35 * maths::noise3(v3(t * 7.0, 1.0, 0.0)) + 0.20 * maths::noise3(v3(t * 17.0, 5.0, 0.0)),
+                    train::MOTION => if x < 6.5 { 1.0 } else { 0.35 },
+                    _ => 1.0,
+                },
+                _ => flicker,
+            };
+        };
+        let breath = 1.0 + 0.05 * (t * 7.3 + k as f32 * 1.7).sin() * (t * 4.1 + k as f32).sin();
+        match lamp.role {
+            role::BULB => {
+                let on = when(story::TREE_FROM + (story::STAR - story::TREE_FROM - 0.05) * lamp.way);
+                let twinkle = 1.0 + 0.16 * (t * 2.1 + lamp.way * 71.0).sin();
+                lit(t, on) * twinkle * 0.9
+            }
+            role::STAR => lit(t, when(story::STAR)) * 1.15,
+            role::BELFRY => lit(t, when(if s.on > 23.0 { 24.0 } else { s.on })),
+            role::TOY => {
+                // From within the globe it is seen against the fire.
+                let x = story::place(t);
+                breath * if x < crate::shots::GLASS { 0.0 } else if x < crate::shots::OUT { 1.7 } else { 1.0 }
+            }
+            role::WINDOW => {
+                // The windows of a house, one after another.
+                let late = maths::unit_of(maths::hash2(k as u32, _number as u32));
+                lit(t, when(s.on) + 0.22 * late * late)
+            }
+            _ => lit(t, when(s.on)) * breath,
+        }
+    }
+
+    fn beyond(&self, t: f32) -> Vec<Lamp> {
+        let mut out = vec![Lamp::ball(MOON * 4000.0, 4000.0 * MOON_SIZE * 0.8, MOON_LIGHT * 260.0, 0.0, role::MOON)];
+        for l in &self.lines {
+            l.lamps(t, &mut out);
+        }
+        out
+    }
+
+    fn lit(&self, t: f32) -> f32 {
+        // The lamps move, and so the crowds that they are asked in part and join. In three pictures of the room they fall
+        // out unlike in all those about them, and the fire's shine on the wood would go out for just that long. Those have
+        // the lamps of the next one.
+        const ODD: [u32; 3] = [3187, 3228, 3292];
+        let rate = story::RATE as f32;
+        if ODD.contains(&((t * rate + 0.01) as u32)) { t + 1.0 / rate } else { t }
+    }
+
+    fn weather(&self, t: f32) -> Weather {
+        let x = story::place(t);
+        let first = story::STROKES[0];
+        Weather {
+            time: t,
+            aurora: sat((x - first) * 1.6) * 1.05 * story::STROKES.iter().map(|s| t - when(*s)).filter(|a| *a >= 0.0).fold(1.0, |k, a| k + 0.45 * (-a * 1.9).exp()),
+            // Over the last words it stands lower than over the lake.
+            from: if x < crate::shots::OUT { v3(0.05, 0.62, -0.78).unit() } else { v3(0.05, 0.42, -0.90).unit() },
+            spread: 0.10 + 2.6 * step(first, first + 3.4, x),
+            rim: v3(0.030, 0.056, 0.096),
+            top: v3(0.0070, 0.0165, 0.0460),
+            moon: MOON,
+            moon_size: 0.034,
+            moon_glow: MOON_LIGHT * 170.0,
+            cloud: 0.55,
+            turn: if x >= crate::shots::GLASS && x < crate::shots::OUT { 1.8 } else { 0.0 },
+        }
+    }
+
+    fn globe(&self, t: f32) -> Option<Globe> {
+        Some(crate::cast::glass(t, story::place(t), self.at(land::HEART)))
+    }
+
+    fn view(&self, t: f32) -> View {
+        crate::shots::view(self, t)
+    }
+
+    fn air(&self, t: f32, view: &View, lamps: &[Lamp]) -> Air {
+        crate::shots::air(self, t, view, lamps)
+    }
+
+    fn bounds(&self, _t: f32) -> (V3, V3, f32) {
+        (self.at(v3(-9.7, -0.7, -9.7)), self.at(v3(9.7, 6.0, 9.7)), 0.35)
+    }
+
+    fn close(&self, t: f32) -> Vec<(V3, V3, f32, bool)> {
+        // In the village's cells a lamp of a far street is asked as often as the lantern in the bear's paws, which leaves
+        // its wool dark and rough. So about the bear, and the toy that is the same bear, they are smaller than it is.
+        let about = |at: Pose| {
+            let (mid, half) = (at.point(V3::UP * (0.5 * folk::TALL)), V3::ONE * (0.62 * folk::TALL * at.size));
+            (mid - half, mid + half, 0.15 * folk::TALL * at.size, true)
+        };
+        let mut out: Vec<_> = cast::bear(t).map(|(at, _)| about(at.moved(-self.origin))).into_iter().collect();
+        if story::place(t) >= crate::shots::GLASS {
+            // The room with the globe on its sill.
+            let room = land::HOME - self.origin;
+            out.push(about(home::toy().0.moved(room)));
+            out.push((room + v3(-0.27, 0.03, -0.47), room + v3(0.27, 0.25, 0.10), 0.025, false));
+        }
+        out
+    }
+}

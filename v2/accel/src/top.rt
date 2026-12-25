@@ -1,0 +1,282 @@
+//! The upper tree: boxes about whole things, each of which has a tree of its own. It is built anew for every moment
+//! that the shutter is open, so that things can move, and a thing that stands in a hundred places is in memory once.
+//! It is built here. The walk of a ray through it, with what is proved about that, is in `kernels`.
+
+use crate::three;
+use kernels::tree::{Node, LEAF};
+use kernels::upper::{Meet, Shape, Spot, Upper};
+use maths::{v3, V3};
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+const BINS: usize = 12;
+/// No path from the root has more nodes than this.
+const DEEPEST: usize = 14;
+const STACK: usize = 7 * DEEPEST + 1;
+const NONE: u32 = u32::MAX;
+
+/// The low corner and the high one of a box, and the number of the thing in it.
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub lo: V3,
+    pub hi: V3,
+    pub id: u32,
+}
+
+pub struct Top {
+    sealed: Upper,
+}
+
+#[inline(always)]
+fn half_area(lo: V3, hi: V3) -> f32 {
+    let d = hi - lo;
+    if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+}
+
+const FAR: V3 = v3(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+
+fn bounds(items: &[Item]) -> (V3, V3) {
+    let (mut lo, mut hi) = (FAR, -FAR);
+    for it in items {
+        lo = lo.min(it.lo);
+        hi = hi.max(it.hi);
+    }
+    (lo, hi)
+}
+
+/// Moves the items of the first half to the front, where the split costs least, and says how many they are.
+fn split(items: &mut [Item], even: bool) -> usize {
+    let n = items.len();
+    let (mut lo, mut hi) = (FAR, -FAR);
+    for it in items.iter() {
+        let m = it.lo + it.hi;
+        lo = lo.min(m);
+        hi = hi.max(m);
+    }
+    let mut best = (f32::INFINITY, 0usize, 0usize);
+    if !even {
+        for axis in 0..3 {
+            let wide = hi.part(axis) - lo.part(axis);
+            if !(wide > 1e-9) {
+                continue;
+            }
+            let scale = BINS as f32 / wide;
+            let mut boxes = [(FAR, -FAR); BINS];
+            let mut counts = [0usize; BINS];
+            for it in items.iter() {
+                let b = (((it.lo.part(axis) + it.hi.part(axis) - lo.part(axis)) * scale) as usize).min(BINS - 1);
+                boxes[b] = (boxes[b].0.min(it.lo), boxes[b].1.max(it.hi));
+                counts[b] += 1;
+            }
+            let mut right = [0.0f32; BINS];
+            let (mut b, mut c) = ((FAR, -FAR), 0usize);
+            for i in (1..BINS).rev() {
+                b = (b.0.min(boxes[i].0), b.1.max(boxes[i].1));
+                c += counts[i];
+                right[i] = half_area(b.0, b.1) * c as f32;
+            }
+            let (mut b, mut c) = ((FAR, -FAR), 0usize);
+            for i in 1..BINS {
+                b = (b.0.min(boxes[i - 1].0), b.1.max(boxes[i - 1].1));
+                c += counts[i - 1];
+                if c == 0 || c == n {
+                    continue;
+                }
+                let cost = half_area(b.0, b.1) * c as f32 + right[i];
+                if cost < best.0 {
+                    best = (cost, axis, i);
+                }
+            }
+        }
+    }
+    let mut k = 0;
+    if best.0 < f32::INFINITY {
+        let (_, axis, at) = best;
+        let scale = BINS as f32 / (hi.part(axis) - lo.part(axis));
+        for i in 0..n {
+            let it = items[i];
+            let b = (((it.lo.part(axis) + it.hi.part(axis) - lo.part(axis)) * scale) as usize).min(BINS - 1);
+            if b < at {
+                items.swap(i, k);
+                k += 1;
+            }
+        }
+    }
+    if k == 0 || k == n { n / 2 } else { k }
+}
+
+fn node(nodes: &mut Vec<Node>, items: &mut [Item], depth: usize) -> u32 {
+    if items.len() == 1 {
+        return LEAF | items[0].id;
+    }
+    // The groups, as stretches of `items`.
+    let mut groups: Vec<(usize, usize, f32)> = vec![(0, items.len(), 1.0)];
+    while groups.len() < 8 {
+        let mut pick = usize::MAX;
+        let mut most = -1.0f32;
+        for (i, g) in groups.iter().enumerate() {
+            if g.1 - g.0 > 1 && g.2 > most {
+                most = g.2;
+                pick = i;
+            }
+        }
+        if pick == usize::MAX {
+            break;
+        }
+        let (a, b, _) = groups[pick];
+        let even = depth + 5 > DEEPEST;
+        let mid = a + split(&mut items[a..b], even);
+        let cost = |items: &[Item], a: usize, b: usize| {
+            let (lo, hi) = bounds(&items[a..b]);
+            half_area(lo, hi) * (b - a) as f32
+        };
+        let (x, y) = (cost(items, a, mid), cost(items, mid, b));
+        groups[pick] = (a, mid, x);
+        groups.push((mid, b, y));
+    }
+    let at = nodes.len();
+    let far = 1e30f32;
+    let mut lo = [[far; 8]; 3];
+    let mut hi = [[far; 8]; 3];
+    let mut child = [NONE; 8];
+    nodes.push(Node { lo: [f32x8::splat(far); 3], hi: [f32x8::splat(far); 3], child });
+    for (k, g) in groups.iter().enumerate() {
+        let part = &mut items[g.0..g.1];
+        let (l, h) = bounds(part);
+        child[k] = node(nodes, part, depth + 1);
+        for axis in 0..3 {
+            let (l, h) = (l.part(axis), h.part(axis));
+            let room = 1e-6 * (1.0 + l.abs().max(h.abs()));
+            lo[axis][k] = l - room;
+            hi[axis][k] = h + room;
+        }
+    }
+    // A lane with no thing is a point that no ray gets to. It leads to the first thing, which is there.
+    for k in groups.len()..8 {
+        child[k] = child[0];
+    }
+    nodes[at] = Node {
+        lo: [f32x8::from_array(lo[0]), f32x8::from_array(lo[1]), f32x8::from_array(lo[2])],
+        hi: [f32x8::from_array(hi[0]), f32x8::from_array(hi[1]), f32x8::from_array(hi[2])],
+        child,
+    };
+    at as u32
+}
+
+#[inline(always)]
+fn inverse(x: f32) -> f32 {
+    1.0 / if x > 1e-9 || x < -1e-9 {
+        x
+    } else if x < 0.0 {
+        -1e-9
+    } else {
+        1e-9
+    }
+}
+
+#[inline(always)]
+fn lesser(a: f32x8, b: f32x8) -> f32x8 {
+    a.simd_lt(b).select(a, b)
+}
+
+#[inline(always)]
+fn greater(a: f32x8, b: f32x8) -> f32x8 {
+    b.simd_lt(a).select(a, b)
+}
+
+impl Top {
+    /// A tree over things. `spots[i]` is where the thing with the number `i` stands, and which of `models` models it is.
+    pub fn new(items: &mut [Item], spots: Vec<Spot>, models: usize) -> Top {
+        let mut nodes = Vec::new();
+        let root = if items.is_empty() { NONE } else { node(&mut nodes, items, 0) };
+        // Every reference is looked at once more before any ray follows it.
+        Top { sealed: Upper::seal(nodes, root, spots, models).expect("each thing is there, and so is its model") }
+    }
+
+    pub fn size(&self) -> usize {
+        self.sealed.nodes().len()
+    }
+
+    /// The first thing that the ray from `o` along `d`, of length one, meets between `near` and `far`.
+    #[inline(always)]
+    pub fn closest<M: Shape>(&self, models: &[M], o: V3, d: V3, near: f32, far: f32) -> Meet {
+        self.sealed.closest(models, three(o), three(d), near, far)
+    }
+
+    /// Does the ray meet anything that casts a shadow between `near` and `far`?
+    #[inline(always)]
+    pub fn blocked<M: Shape>(&self, models: &[M], o: V3, d: V3, near: f32, far: f32) -> bool {
+        self.sealed.blocked(models, three(o), three(d), near, far)
+    }
+
+    /// Calls `meet(thing, far)` for each thing whose box the ray passes through between `near` and `far`, the nearest
+    /// first as well as the boxes tell. It gives back how far to look from then on: nothing or less ends the walk.
+    /// This is for counting. The film's rays go through `kernels`.
+    pub fn each(&self, o: V3, d: V3, near: f32, far: f32, mut meet: impl FnMut(u32, f32) -> f32) {
+        let root = self.sealed.root();
+        if root == NONE {
+            return;
+        }
+        let nodes = self.sealed.nodes();
+        let (ix, iy, iz) = (inverse(d.x), inverse(d.y), inverse(d.z));
+        let inv = [f32x8::splat(ix), f32x8::splat(iy), f32x8::splat(iz)];
+        let org = [f32x8::splat(-o.x * ix), f32x8::splat(-o.y * iy), f32x8::splat(-o.z * iz)];
+        let first = f32x8::splat(near);
+        let mut far = far;
+        let mut stack = [(0u32, 0.0f32); STACK];
+        let mut top = 0usize;
+        let mut at = root;
+        loop {
+            if at >= LEAF {
+                far = meet(at & !LEAF, far);
+                if far <= near {
+                    return;
+                }
+            } else {
+                let n = &nodes[at as usize];
+                let ax = n.lo[0].mul_add(inv[0], org[0]);
+                let bx = n.hi[0].mul_add(inv[0], org[0]);
+                let ay = n.lo[1].mul_add(inv[1], org[1]);
+                let by = n.hi[1].mul_add(inv[1], org[1]);
+                let az = n.lo[2].mul_add(inv[2], org[2]);
+                let bz = n.hi[2].mul_add(inv[2], org[2]);
+                let enter = greater(greater(lesser(ax, bx), lesser(ay, by)), greater(lesser(az, bz), first));
+                let leave = lesser(lesser(greater(ax, bx), greater(ay, by)), lesser(greater(az, bz), f32x8::splat(far)));
+                let mut mask = enter.simd_le(leave * f32x8::splat(1.000_000_5)).to_bitmask() as u32;
+                if mask != 0 {
+                    let enter = enter.to_array();
+                    let mut i = mask.trailing_zeros() as usize & 7;
+                    mask &= mask - 1;
+                    let mut next = n.child[i];
+                    let mut nearest = enter[i];
+                    while mask != 0 {
+                        i = mask.trailing_zeros() as usize & 7;
+                        mask &= mask - 1;
+                        let (c, t) = (n.child[i], enter[i]);
+                        if t < nearest {
+                            stack[top] = (next, nearest);
+                            next = c;
+                            nearest = t;
+                        } else {
+                            stack[top] = (c, t);
+                        }
+                        top += 1;
+                    }
+                    at = next;
+                    continue;
+                }
+            }
+            loop {
+                if top == 0 {
+                    return;
+                }
+                top -= 1;
+                let (c, t) = stack[top];
+                if t < far {
+                    at = c;
+                    break;
+                }
+            }
+        }
+    }
+}

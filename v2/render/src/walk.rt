@@ -1,0 +1,598 @@
+//! One path of light, from the lens to its end.
+
+use crate::bsdf::{pane, Sheen, Two, POLISHED};
+use accel::NOTHING;
+use maths::{hash2, hash3, sat, step, unit_of, v3, Sampler, V3};
+use stage::lamps::{beam, chance, sample, Shares};
+use stage::look::{look, Surface, ELSEWHERE};
+use stage::{Globe, Moment, Stage, Studio};
+
+pub const FAR: f32 = 1.0e5;
+/// How many worlds deep a ray goes, each in the globe of the last.
+const DEEPEST: i32 = 2;
+
+/// How far a ray starts from the surface that it leaves, by how finely numbers lie there.
+#[inline(always)]
+fn near(p: V3) -> f32 {
+    1.0e-5 + 3.0e-6 * p.x.abs().max(p.y.abs()).max(p.z.abs())
+}
+
+/// What a path brought, and what it saw first, for the darkroom.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    /// What the body of the first surface scattered, over its colour, and what its mirrors threw back.
+    pub body: V3,
+    pub shine: V3,
+    /// What shines by itself with nothing between but clear glass. It has no noise but that of the lens.
+    pub bare: V3,
+    pub colour: V3,
+    pub normal: V3,
+    /// The way to the first surface, in the measure of the world that the lens is in, and where it is there.
+    pub far: f32,
+    pub at: V3,
+    /// Which thing it is, and how many worlds down.
+    pub key: u32,
+    /// How far beyond the first surface what it mirrors lies.
+    pub reach: f32,
+    /// One if there was no surface at all.
+    pub open: f32,
+}
+
+/// The key of the sky.
+pub const SKY: u32 = u32::MAX;
+
+impl Seen {
+    fn dark(at: V3) -> Seen {
+        Seen {
+            body: V3::ZERO,
+            shine: V3::ZERO,
+            bare: V3::ZERO,
+            colour: V3::ONE,
+            normal: V3::ZERO,
+            far: FAR,
+            at,
+            key: SKY,
+            reach: 0.0,
+            open: 0.0,
+        }
+    }
+
+    /// All its light.
+    #[inline(always)]
+    pub fn light(&self) -> V3 {
+        self.body * self.colour + self.shine + self.bare
+    }
+}
+
+/// The last surface that scattered the light: where it is, how likely it was to send it this way, and whether what
+/// shines now counts in full, because no lamp was asked for.
+struct Last {
+    from: V3,
+    pdf: f32,
+    full: bool,
+}
+
+pub struct Walker<'a> {
+    pub stage: &'a Stage<'a>,
+    /// Which of the shutter's moments things are taken from.
+    pub moment: usize,
+    /// How many times light may scatter, and how many lamps the first surface asks.
+    pub bounces: u32,
+    pub asks: u32,
+    shares: Shares,
+    /// How many rays were asked of the trees.
+    pub rays: u64,
+}
+
+/// The ways to a sphere, in and out.
+#[inline(always)]
+fn sphere(o: V3, d: V3, r: f32) -> Option<(f32, f32)> {
+    let b = o.dot(d);
+    // The nearest point of the line, which is exact where the end points are not.
+    let l = o - d * b;
+    let k = r * r - l.length2();
+    if k <= 0.0 {
+        return None;
+    }
+    let h = k.sqrt();
+    Some((-b - h, -b + h))
+}
+
+/// The way of light into another stuff, `eta` times as dense as this one is against it. None if all is mirrored.
+#[inline]
+fn bent(d: V3, n: V3, eta: f32) -> Option<V3> {
+    let c = d.dot(n).abs();
+    let n = if d.dot(n) < 0.0 { n } else { -n };
+    let k = 1.0 - eta * eta * (1.0 - c * c);
+    if k < 0.0 {
+        return None;
+    }
+    Some((d * eta + n * (eta * c - k.sqrt())).unit())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Never,
+    Dome,
+    Globe,
+}
+
+/// A crystal in the snow, if there is one at `p`: the way that its face lies. The snow is cut into cells of a size,
+/// and one in three holds a crystal, a small disc that lies as it fell.
+#[inline]
+fn crystal(p: V3, n: V3, size: f32) -> Option<V3> {
+    let q = p * (1.0 / size);
+    let (x, y, z) = (q.x.floor(), q.y.floor(), q.z.floor());
+    let id = hash3(x as i32 as u32, y as i32 as u32, z as i32 as u32 ^ (size * 1.0e6) as u32);
+    if id % 3 != 0 {
+        return None;
+    }
+    let at = |k: u32| unit_of(hash2(id, k));
+    let c = v3(x + 0.3 + 0.4 * at(4), y + 0.3 + 0.4 * at(5), z + 0.3 + 0.4 * at(6));
+    let off = q - c;
+    let off = off - n * off.dot(n);
+    if off.length2() > 0.30 * 0.30 {
+        return None;
+    }
+    Some((n + v3(at(1) - 0.5, at(2) - 0.5, at(3) - 0.5) * 1.7).unit())
+}
+
+/// Light from a lamp, by way of the body and the mirrors, the way to it, and how bright it is there.
+struct Lit {
+    two: Two,
+    d: V3,
+    glow: V3,
+}
+
+impl<'a> Walker<'a> {
+    pub fn new(stage: &'a Stage<'a>, bounces: u32) -> Walker<'a> {
+        Walker { stage, moment: 0, bounces, asks: 2, shares: Shares::none(), rays: 0 }
+    }
+
+    /// How far it is to the end of the world, or to the globe in it.
+    #[inline(always)]
+    fn end(&self, g: &Globe, o: V3, d: V3, level: i32) -> (f32, End) {
+        let mut end = (sphere(o - g.heart, d, g.dome).map_or(0.0, |x| x.1.max(0.0)), End::Dome);
+        if level < DEEPEST {
+            if let Some((a, _)) = sphere(o - g.at, d, g.r) {
+                if a > near(o) && a < end.0 {
+                    end = (a, End::Globe);
+                }
+            }
+        }
+        end
+    }
+
+    /// Is the way free from `p` along `d` as far as `far`?
+    #[inline]
+    fn free(&mut self, p: V3, d: V3, far: f32) -> bool {
+        let s = self.stage;
+        let far = match &s.globe {
+            Some(g) => far.min(sphere(p - g.heart, d, g.dome).map_or(0.0, |x| x.1)),
+            None => far.min(FAR),
+        };
+        self.rays += 1;
+        let e = near(p);
+        !s.moments[self.moment].blocked(s.models, p, d, e, far - e)
+    }
+
+    /// Light straight from one of the lamps, picked by what each would give.
+    #[inline]
+    fn ask(&mut self, s: &Surface, sheen: &Sheen, u: f32, v: (f32, f32)) -> Option<Lit> {
+        let lamps = &self.stage.lamps;
+        let both = s.through.most() > 0.0;
+        // Only the paper of a lantern has a lamp's number and lets light through.
+        let paper = both && s.light < ELSEWHERE;
+        lamps.shares(s.p, s.n, both, paper, &mut self.shares);
+        let (i, odds) = lamps.pick(&self.shares, u)?;
+        let ask = sample(&lamps.all[i], s.p, v)?;
+        let (f, pdf) = sheen.eval(ask.d);
+        if !(f.body.most() + f.shine.most() > 0.0) {
+            return None;
+        }
+        let side = if ask.d.dot(s.ng) > 0.0 { s.ng } else { -s.ng };
+        if !self.free(s.p + side * near(s.p), ask.d, ask.far) {
+            return None;
+        }
+        let p = ask.pdf * odds;
+        let k = p / (p * p + pdf * pdf);
+        let light = ask.glow * k;
+        Some(Lit { two: Two { body: f.body * light, shine: f.shine * light }, d: ask.d, glow: ask.glow * (1.0 / p) })
+    }
+
+    /// Light from the studio. Of several ways that the surface might send it, spread evenly over all there are, one is
+    /// picked by how much it would bring, and followed to see if it is free. It stands for them all (Talbot and others,
+    /// "Importance Resampling for Global Illumination", 2005).
+    #[inline]
+    fn open(&mut self, room: &Studio, s: &Surface, sheen: &Sheen, u: (f32, f32), v: (f32, f32), ways: u32) -> Option<Lit> {
+        let part = |x: f32| x - x.floor();
+        let mut sum = 0.0f32;
+        let mut left = u.1;
+        let mut kept: Option<(Two, V3, V3, f32)> = None;
+        for i in 0..ways {
+            let k = i as f32;
+            let pick = part(u.0 + k / ways as f32);
+            let Some(b) = sheen.bounce(pick, (part(v.0 + k * 0.754_877_67), part(v.1 + k * 0.569_840_3))) else {
+                continue;
+            };
+            if b.mirror {
+                continue;
+            }
+            let glow = room.seen(s.p, b.d);
+            let two = Two { body: b.weight.body * glow, shine: b.weight.shine * glow };
+            let t = (two.body + two.shine).luma();
+            if !(t > 0.0) {
+                continue;
+            }
+            sum += t;
+            // Kept by its share of all so far. One number serves for every choice, as what is left of it is as even.
+            let share = t / sum;
+            if left < share {
+                left /= share;
+                kept = Some((two, b.d, glow, t));
+            } else {
+                left = (left - share) / (1.0 - share);
+            }
+        }
+        let (two, d, glow, t) = kept?;
+        let side = if d.dot(s.ng) > 0.0 { s.ng } else { -s.ng };
+        if !self.free(s.p + side * near(s.p), d, FAR) {
+            return None;
+        }
+        let k = sum / (t * ways as f32);
+        Some(Lit { two: Two { body: two.body * k, shine: two.shine * k }, d, glow })
+    }
+
+    /// How much a lamp counts that a bounce came upon, by the balance of the two ways to find it.
+    #[inline]
+    fn weight(&self, lamp: usize, at: V3, last: &Last) -> f32 {
+        if last.full {
+            return 1.0;
+        }
+        let to = at - last.from;
+        let far = to.length();
+        let q = self.stage.lamps.odds(&self.shares, lamp) * chance(&self.stage.lamps.all[lamp], last.from, to * (1.0 / far), far);
+        last.pdf * last.pdf / (last.pdf * last.pdf + q * q)
+    }
+
+    /// What the crystals of the snow at `s` flash to the eye from a lamp. They grow with the way from the lens, so
+    /// that it can always just make them out, and one size fades into the next.
+    fn sparkle(&self, s: &Surface, wo: V3, far: f32, lit: &Lit) -> V3 {
+        let fine = 0.0011f32;
+        let level = (far * 0.00105 / fine).max(1.0).log2();
+        let k = level.floor();
+        let h = (wo + lit.d).unit();
+        let mut sum = 0.0;
+        for (l, w) in [(k, 1.0 - (level - k)), (k + 1.0, level - k)] {
+            if w < 0.02 {
+                continue;
+            }
+            if let Some(m) = crystal(s.p, s.n, fine * l.exp2()) {
+                let c = m.dot(h);
+                // A facet with a little give, about four degrees.
+                if c > 0.9955 {
+                    sum += w * (c - 0.9955) * (1.0 / 0.0045);
+                }
+            }
+        }
+        let glow = lit.glow * (sum * s.glint * 1.6);
+        let m = glow.most();
+        if m > 7.0 { glow * (7.0 / m) } else { glow }
+    }
+
+    /// Follows a path. `limit` is the most that one bounce may bring once the light has scattered. If `split` is set,
+    /// both the mirrored and the straight way are taken at the first glass, and at the first polished coat.
+    pub fn follow(&mut self, o: V3, d: V3, level: i32, dice: &mut Sampler, limit: f32, split: bool) -> Seen {
+        let stage = self.stage;
+        let models = stage.models;
+        let moment: &Moment = &stage.moments[self.moment.min(stage.moments.len() - 1)];
+        let (mut o, mut d, mut level, mut split) = (o, d, level, split);
+        let mut out = Seen::dark(o + d * FAR);
+        // What the straight way lets through, and once the light has scattered, what the first surface makes of it.
+        let mut way = V3::ONE;
+        let mut two: Option<Two> = None;
+        let mut keep = V3::ONE;
+        let mut last = Last { from: o, pdf: 0.0, full: true };
+        let mut bounces = 0u32;
+        let mut gone = 0.0f32;
+        // One length of this world in the measure of the lens's, and how to get back there.
+        let mut unit = 1.0f32;
+        let home = level;
+        let mut from = near(o);
+        // Where the eye's straight way went into the globe on the sill, and which way it came.
+        let mut lens: Option<(V3, V3, f32)> = None;
+        // Set while the path follows a mirror of the first surface: how far it had come there.
+        let mut mirrored = -1.0f32;
+        let add = |out: &mut Seen, two: &Option<Two>, way: V3, keep: V3, light: V3, bounces: u32| match two {
+            None => out.bare += way * light,
+            Some(t) => {
+                let l = keep * light;
+                let m = (t.body + t.shine).most() * l.most();
+                let k = if bounces > 0 && m > limit { limit / m } else { 1.0 };
+                out.body += t.body * l * k;
+                out.shine += t.shine * l * k;
+            }
+        };
+        for _ in 0..40 {
+            let (end, what) = match &stage.globe {
+                Some(g) => self.end(g, o, d, level),
+                None => (FAR, End::Never),
+            };
+            self.rays += 1;
+            let m = moment.closest(models, o, d, from, end);
+            if mirrored >= 0.0 {
+                out.reach = if m.place == NOTHING { FAR } else { gone + m.t * unit - mirrored };
+                mirrored = -1.0;
+            }
+            if m.place == NOTHING {
+                let straight = two.is_none();
+                let plain = !straight && !last.full;
+                if what == End::Never {
+                    let light = match &stage.studio {
+                        // What a rough surface has of it was asked for there.
+                        Some(_) if plain => V3::ZERO,
+                        Some(room) if straight => room.behind(o, d),
+                        Some(room) => room.seen(o, d),
+                        None if plain => stage.sky.light(d),
+                        None => stage.sky.seen(d),
+                    };
+                    add(&mut out, &two, way, keep, light, bounces);
+                    if straight {
+                        out.open = 1.0;
+                    }
+                    break;
+                }
+                let Some(g) = &stage.globe else { break };
+                let p = o + d * end;
+                if what == End::Globe {
+                    let n = (p - g.at).unit();
+                    let f = pane(d.dot(n));
+                    let back = d - n * (2.0 * d.dot(n));
+                    if straight && split {
+                        split = false;
+                        let e = near(p);
+                        let other = self.follow(p + n * e, back, level, dice, limit, false);
+                        out.shine += way * other.light() * f;
+                        out.reach = other.far;
+                        way *= 1.0 - f;
+                    } else if dice.one() < f {
+                        if straight {
+                            two = Some(Two { body: V3::ZERO, shine: way });
+                            out.far = gone + end * unit;
+                        }
+                        (o, d) = (p + n * near(p), back);
+                        from = near(o);
+                        continue;
+                    }
+                    gone += end * unit;
+                    if straight && level == home {
+                        lens = Some((p, d, gone));
+                    }
+                    if straight {
+                        way *= g.gain;
+                    } else {
+                        keep *= g.gain;
+                    }
+                    d = bent(d, n, 1.0 / g.index).unwrap_or(back);
+                    unit *= g.scale();
+                    level += 1;
+                    o = g.enter(p);
+                    from = near(o) * 2.0;
+                    last.from = o;
+                    continue;
+                }
+                // The dome.
+                let glassy = level >= g.glassy;
+                let n = (g.heart - p).unit();
+                if straight && split && g.gleam > 0.0 && glassy {
+                    split = false;
+                    let f = pane(d.dot(n)) * g.gleam;
+                    let e = near(p);
+                    let other = self.follow(p + n * e, d - n * (2.0 * d.dot(n)), level, dice, limit, false);
+                    // The lamps far below are points out of focus here, which a few samples can only show as grit.
+                    out.shine += way * other.light().min(V3::all(limit * 0.3)) * f;
+                    out.reach = other.far;
+                    way *= 1.0 - f;
+                }
+                let (sheer, frost) = if glassy { g.clear(p) } else { (0.0, V3::ZERO) };
+                if straight {
+                    out.bare += way * frost;
+                }
+                let through = if straight { sheer > 0.0 } else { sheer > 0.0 && dice.one() < sheer };
+                if !through || straight && sheer < 1.0 {
+                    let light = if plain { stage.sky.light(d) } else { stage.sky.seen(d) };
+                    add(&mut out, &two, way * if straight { 1.0 - sheer } else { 1.0 }, keep, light, bounces);
+                }
+                if !through || level < home - 1 {
+                    if straight {
+                        out.open = 1.0;
+                    }
+                    break;
+                }
+                if straight {
+                    way *= sheer;
+                }
+                gone += end * unit;
+                if level > home {
+                    // Out of the water, or back into it.
+                    let k = 1.0 / g.gain;
+                    let Some(b) = bent(d, n, g.index) else {
+                        let e = near(p);
+                        (o, d) = (p + n * e, d - n * (2.0 * d.dot(n)));
+                        from = e;
+                        continue;
+                    };
+                    d = b;
+                    if straight {
+                        way *= k;
+                    } else {
+                        keep *= k;
+                    }
+                }
+                unit /= g.scale();
+                level -= 1;
+                o = g.leave(p);
+                from = near(o) * 2.0;
+                last.from = o;
+                continue;
+            }
+            gone += m.t * unit;
+            let place = &moment.places[m.place as usize];
+            let straight = two.is_none();
+            let mut s = look(stage, place, &m, o, d, straight || last.full && bounces <= 1);
+            let e = near(s.p);
+            if s.none {
+                o = s.p - s.ng * e;
+                from = e;
+                continue;
+            }
+            if s.clear.most() > 0.0 {
+                // Frost on a pane scatters as snow does, and the rest of it is clear. A pane that the lens has just come
+                // through would be there from one picture to the next, so it shows itself little by little.
+                let seen = if straight { step(0.0, 0.004, gone) } else { 1.0 };
+                let clear = s.clear * seen + V3::all(1.0 - seen);
+                let frost = s.base.most() * (seen / 0.55);
+                if !(frost > 0.0 && dice.one() < frost) {
+                    let f = pane(d.dot(s.n)) * seen;
+                    let back = d - s.n * (2.0 * d.dot(s.n));
+                    if straight && split {
+                        // What stands behind the pane is split as well, so that the globe looks the same from both sides.
+                        let other = self.follow(s.p + s.ng * e, back, level, dice, limit, false);
+                        out.shine += way * other.light() * f;
+                        out.reach = other.far;
+                        way *= clear * (1.0 - f);
+                    } else if dice.one() < f {
+                        if straight {
+                            two = Some(Two { body: V3::ZERO, shine: way });
+                            out.far = gone;
+                        }
+                        (o, d) = (s.p + s.ng * e, back);
+                        from = e;
+                        continue;
+                    } else if straight {
+                        way *= clear;
+                    } else {
+                        keep *= clear;
+                    }
+                    o = s.p - s.ng * e;
+                    from = e;
+                    continue;
+                }
+                let k = 1.0 / frost;
+                s.base = s.base * k;
+                s.through = s.through * k;
+                s.clear = V3::ZERO;
+            }
+            let wo = -d;
+            if s.glow.most() > 0.0 {
+                let light = if last.full || s.light == NOTHING {
+                    s.glow
+                } else if s.light == ELSEWHERE {
+                    // The lamps in its place have been asked.
+                    V3::ZERO
+                } else {
+                    let l = &stage.lamps.all[s.light as usize];
+                    l.glow * (beam(l, wo) * self.weight(s.light as usize, s.p, &last))
+                };
+                add(&mut out, &two, way, keep, light, bounces);
+            }
+            let mut sheen = Sheen::new(&s, wo);
+            let mut colour = V3::ONE;
+            if straight {
+                colour = (s.base + s.through).max(V3::all(0.02)).min(V3::ONE);
+                out.colour = colour;
+                out.normal = s.n;
+                out.far = gone;
+                out.at = match &stage.globe {
+                    Some(g) if level > home => match lens {
+                        // It is seen where the water lets it seem to be, on the eye's own way.
+                        Some((p, d, before)) => {
+                            let deep = (gone - before).max(1.0e-9);
+                            p + d * (1.0 / (g.index / deep - (g.index - 1.0) / g.r).max(0.02 / g.r))
+                        }
+                        None => g.leave(s.p),
+                    },
+                    Some(g) if level < home => g.enter(s.p),
+                    _ => s.p,
+                };
+                out.key = place.key | ((level - home + 4) as u32) << 28;
+                if split {
+                    split = false;
+                    if let Some((back, f)) = sheen.take_coat() {
+                        let other = self.follow(s.p + s.ng * e, back, level, dice, limit, false);
+                        out.shine += way * other.light() * f;
+                        out.reach = other.far;
+                    }
+                }
+            }
+            if sheen.is_dark() || bounces >= self.bounces {
+                break;
+            }
+            if sheen.asks() {
+                // The first surface asks more lamps than one, each from its own part of the shares.
+                let asks = if straight { self.asks } else { 1 };
+                let part = 1.0 / asks as f32;
+                let u = dice.one();
+                for k in 0..asks {
+                    let v = dice.pair();
+                    // In a studio there are its frames, and lamps only where a line is drawn in the air.
+                    let frames = match &stage.studio {
+                        Some(room) => self.open(room, &s, &sheen, ((u + k as f32) * part, dice.one()), v, if straight { 4 } else { 3 }),
+                        None => None,
+                    };
+                    let lamps = if stage.studio.is_some() && stage.lamps.all.is_empty() {
+                        None
+                    } else {
+                        self.ask(&s, &sheen, (u + k as f32) * part, v)
+                    };
+                    for lit in [frames, lamps].into_iter().flatten() {
+                        match &two {
+                            None => {
+                                out.body += way * crate::over(lit.two.body, colour) * part;
+                                out.shine += way * lit.two.shine * part;
+                                if s.glint > 0.0 {
+                                    out.bare += way * self.sparkle(&s, wo, gone, &lit) * part;
+                                }
+                            }
+                            some => add(&mut out, some, way, keep, lit.two.body + lit.two.shine, 1),
+                        }
+                    }
+                }
+            } else {
+                self.shares = Shares::none();
+            }
+            let (u, v) = (dice.one(), dice.pair());
+            let Some(b) = sheen.bounce(u, v) else {
+                break;
+            };
+            match two {
+                None => two = Some(Two { body: way * crate::over(b.weight.body, colour), shine: way * b.weight.shine }),
+                Some(_) => keep *= b.weight.body + b.weight.shine,
+            }
+            if !(b.mirror && bounces == 0) {
+                bounces += 1;
+            }
+            if bounces > 1 {
+                let q = sat(keep.most() * 1.15).min(0.96);
+                if dice.one() >= q {
+                    break;
+                }
+                keep *= 1.0 / q;
+            }
+            last = Last { from: s.p, pdf: b.pdf, full: b.mirror || !sheen.asks() };
+            let side = if b.d.dot(s.ng) > 0.0 { s.ng } else { -s.ng };
+            o = s.p + side * e;
+            from = e;
+            d = b.d;
+            if straight && s.rough < 0.3 && !(s.base.most() > 0.0) {
+                mirrored = gone;
+            }
+        }
+        for x in [&mut out.body, &mut out.shine, &mut out.bare] {
+            if !x.is_finite() {
+                *x = V3::ZERO;
+            }
+        }
+        out
+    }
+}

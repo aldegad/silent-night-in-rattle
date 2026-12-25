@@ -1,0 +1,329 @@
+//! I. The music box. A key turns three times and the light comes up with its clicks; the click lets go; pins lift the
+//! teeth of the comb, and what they play is what is heard; and along the train of wheels to the last of them, which
+//! turns as the engine's driving wheel does, three times in a bar.
+
+use crate::pen1::{self, EXPOSURE};
+use crate::thread::Thread;
+use crate::view::{ease, Keys, View};
+use crate::{build, Act};
+use air::{Air, Fleck};
+use craft::{Lamp, Mesh, Model};
+use maths::{step, v3, Dice, Pose, TAU, V3};
+use props::movement as watch;
+use props::movement::flake;
+use stage::sky::Weather;
+use stage::{Eye, Place, Studio};
+use story::chime::{plucks, Pluck};
+use story::{bar, CLICKS, FIRST_BAR, LET_GO};
+
+/// The switches of the studio's lights.
+const KEY: u16 = 0;
+const RIM: u16 = 1;
+const FILL: u16 = 2;
+
+/// A frame with cloth over it: where it hangs, what it looks at, half its sides, its light in the middle, and how much
+/// darker its foot is than its top.
+fn soft(at: V3, to: V3, wide: f32, tall: f32, glow: V3, lean: f32, role: u16) -> Lamp {
+    let n = (to - at).unit();
+    let a = V3::UP.cross(n).unit();
+    Lamp::pane(at, a * wide, n.cross(a) * tall, n, glow, role).along(lean)
+}
+
+/// The place that the lens looks at in the middle of a shot, about which snow falls and dust floats: how far to each
+/// side, and how many crystals.
+fn heart(shot: u32) -> (V3, f32, usize) {
+    match shot {
+        1 => (v3(0.2, 2.6, -4.9), 2.4, 26),
+        2 => (v3(0.5, 2.3, 1.7), 1.5, 14),
+        _ => (v3(5.9, 2.0, -1.8), 2.6, 26),
+    }
+}
+
+pub struct Act1 {
+    models: Vec<Model>,
+    plucks: Vec<Pluck>,
+    /// The crystals of snow that lie still.
+    snow: Vec<(usize, Pose)>,
+    lines: Vec<Thread>,
+    /// The model of the first piece of the line.
+    line: u32,
+}
+
+/// Which shot a second belongs to.
+pub fn shot(t: f32) -> u32 {
+    if t < FIRST_BAR { 1 } else if t < bar(2) { 2 } else { 3 }
+}
+
+impl Act1 {
+    pub fn new() -> Act1 {
+        let mut all: Vec<(Mesh, Vec<Lamp>)> = watch::parts().into_iter().map(|m| (m, Vec::new())).collect();
+        all.extend((0..flake::KINDS).map(|k| (flake::crystal(k), Vec::new())));
+        let plucks = plucks();
+        let lines = pen1::lines(&plucks);
+        let line = all.len() as u32;
+        all.extend(lines.iter().map(|l| (l.mesh(), Vec::new())));
+        Act1 { models: build(all), plucks, snow: flake::resting(), lines, line }
+    }
+}
+
+fn lights(shot: u32) -> Vec<Lamp> {
+    let warm = v3(1.0, 0.84, 0.64);
+    let cold = v3(0.58, 0.74, 1.0);
+    let day = v3(0.86, 0.93, 1.0);
+    match shot {
+        1 => vec![
+            soft(v3(8.6, 7.0, -0.6), v3(1.0, 2.2, -4.0), 7.0, 5.0, warm * 4.5, 0.6, KEY),
+            soft(v3(-1.0, 3.6, -13.0), v3(1.0, 2.6, -4.0), 2.2, 6.0, cold * 4.5, 0.0, RIM),
+            soft(v3(-9.0, 5.0, 0.5), v3(1.0, 2.0, -4.0), 2.6, 6.0, warm * 2.6, 0.0, FILL),
+        ],
+        2 => vec![
+            // Behind the cylinder and high, so that it shines in the ground tops of the teeth: daylight.
+            soft(v3(-3.5, 8.5, -6.5), v3(0.4, 2.1, 1.2), 5.0, 3.6, day * 5.5, 0.5, KEY),
+            // Overhead, a band along the cylinder over the comb: candlelight.
+            soft(v3(-0.6, 9.0, 2.9), v3(0.4, 2.2, 0.4), 5.0, 1.7, warm * 5.6, 0.0, FILL),
+            // From the front and the left, for the side of the cylinder that the comb plays on: candlelight again.
+            soft(v3(-8.0, 5.6, 5.0), v3(0.3, 2.2, 1.0), 2.6, 1.9, warm * 3.2, 0.3, FILL),
+            // For the bevels along the teeth, and for the sides that look away from both.
+            soft(v3(5.0, 9.0, -6.0), v3(0.5, 2.1, 1.4), 1.3, 1.3, day * 9.0, 0.0, KEY),
+            soft(v3(8.0, 3.4, 8.0), v3(0.4, 2.0, 1.0), 2.2, 2.2, cold * 2.6, 0.0, RIM),
+            // Beyond the comb's far end and low, so that its bass teeth shine blue against the gold.
+            soft(v3(-9.5, 4.3, -1.4), v3(-1.0, 2.1, 1.5), 3.2, 1.7, cold * 3.0, 0.0, RIM),
+        ],
+        _ => vec![
+            // Over the lens, so that the ground wheels shine above and below their arbors.
+            soft(v3(13.4, 6.6, -2.2), v3(5.0, 2.0, -2.2), 5.0, 2.6, warm * 11.0, 0.4, KEY),
+            // Overhead, for the upper bevels and the cylinder. Daylight from the left, for those that look there, and
+            // cold light from behind on the right.
+            soft(v3(4.6, 11.0, -0.5), v3(4.6, 2.0, -1.0), 3.4, 5.0, warm * 9.0, 0.0, FILL),
+            soft(v3(8.0, 2.6, 11.0), v3(5.0, 2.0, -1.5), 3.6, 3.6, day * 5.0, 0.0, FILL),
+            soft(v3(4.5, 3.2, -12.5), v3(5.0, 2.2, -3.0), 2.6, 6.0, cold * 8.0, 0.0, RIM),
+        ],
+    }
+}
+
+impl Act for Act1 {
+    fn models(&self) -> &[Model] {
+        &self.models
+    }
+
+    fn places(&self, t: f32) -> Vec<Place> {
+        let mut out: Vec<Place> = Vec::with_capacity(160);
+        let mut set = |model: usize, pose: Pose| {
+            let key = out.len() as u32;
+            out.push(Place { model: model as u32, pose, tag: key, key, lamp: 0, thin: false });
+        };
+        for (i, pose) in watch::poses(&self.plucks, t).into_iter().enumerate() {
+            set(i, pose);
+        }
+        let (about, wide, many) = heart(shot(t));
+        for (kind, pose) in self.snow.iter().copied().chain(flake::falling(t, about, wide, many)) {
+            set(watch::COUNT + kind, pose);
+        }
+        let first = out.len() as u32;
+        for (i, l) in self.lines.iter().enumerate() {
+            if l.on(t) {
+                out.push(Place { model: self.line + i as u32, pose: Pose::HERE, tag: l.ink(t).tag(), key: first + i as u32, lamp: 0, thin: true });
+            }
+        }
+        out
+    }
+
+    /// The light that the line throws. All else is lit by the studio.
+    fn beyond(&self, t: f32) -> Vec<Lamp> {
+        let mut out = Vec::new();
+        for l in &self.lines {
+            l.lamps(t, &mut out);
+        }
+        out
+    }
+
+    /// The box stands in a studio. Every click of the key brings its light up by a step.
+    fn studio(&self, t: f32) -> Option<Studio> {
+        let up = |k: usize| step(CLICKS[k] - 0.01, CLICKS[k] + 0.09, t);
+        let by = |a: f32, b: f32, c: f32| a * up(0) + b * up(1) + c * up(2);
+        let k = 1.0 / EXPOSURE;
+        let share = |role: u16| k * match role {
+            KEY => 0.24 + by(0.16, 0.24, 0.36),
+            RIM => 0.45 + by(0.15, 0.20, 0.20),
+            _ => 0.22 + by(0.16, 0.24, 0.38),
+        };
+        let frames = lights(shot(t)).into_iter().map(|l| Lamp { glow: l.glow * share(l.role), ..l }).collect();
+        let room = k * (0.30 + by(0.18, 0.22, 0.30));
+        let v = self.view(t);
+        let ahead = (v.to - v.eye).unit();
+        let right = ahead.cross(V3::UP).unit();
+        let over = right.cross(ahead);
+        let (s, c) = (v.roll.sin(), v.roll.cos());
+        let eye = Eye {
+            pose: Pose { at: v.eye, s: right * c - over * s, t: over * c + right * s, n: ahead, size: 1.0 },
+            focus: v.focus,
+            lens: v.lens,
+            tall: (v.angle.to_radians() * 0.5).tan(),
+            fairy: k * (0.45 + by(0.15, 0.18, 0.22)),
+            time: t,
+        };
+        Some(Studio { frames, room: [v3(0.040, 0.038, 0.044) * room, v3(0.070, 0.050, 0.042) * room, v3(0.030, 0.012, 0.010) * room], eye })
+    }
+
+    fn power(&self, _place: &Place, _number: usize, _lamp: &Lamp, _t: f32) -> f32 {
+        0.0
+    }
+
+    fn weather(&self, t: f32) -> Weather {
+        Weather {
+            time: t,
+            aurora: 0.0,
+            from: V3::UP,
+            spread: 0.0,
+            rim: V3::ZERO,
+            top: V3::ZERO,
+            moon: V3::UP,
+            moon_size: 0.0,
+            moon_glow: V3::ZERO,
+            cloud: 0.0,
+            turn: 0.0,
+        }
+    }
+
+    /// Dust, afloat in the light.
+    fn air(&self, t: f32, view: &View, _lamps: &[Lamp]) -> Air {
+        let ahead = (view.to - view.eye).unit();
+        let half = (view.angle.to_radians() * 0.5).tan();
+        let (about, wide, _) = heart(shot(t));
+        let mut dice = Dice::new(4711 + shot(t) as u64);
+        let lit = (0.40 + 0.60 * watch::clicks(t)) / EXPOSURE;
+        // None over the comb: before dark steel a bright disc looks like a spot on the lens.
+        let many = if shot(t) == 2 { 0 } else { 240 };
+        let mut flecks: Vec<Fleck> = (0..many)
+            .map(|_| {
+                let at = about + v3(dice.off(1.5 * wide), dice.off(wide), dice.off(1.5 * wide));
+                let (a, b, c) = (dice.between(0.15, 0.55), dice.unit() * TAU, dice.unit() * TAU);
+                let r = dice.between(0.0016, 0.0044);
+                let where_ = |t: f32| at + v3(0.10 * (t * a + b).sin(), 0.07 * (t * a * 1.3 + c).sin() - 0.012 * t, 0.10 * (t * a * 0.8 + c).cos());
+                // It turns over, and shines when it lies right.
+                let turn = 0.5 + 0.5 * (t * (1.0 + 4.0 * a) + b).sin();
+                // Where the lens is sharp a fleck would be a hard dot, like a fault in the picture. It is only seen as a
+                // disc: this is the disc's radius over half the picture's height.
+                let far = (where_(t) - view.eye).dot(ahead).max(0.2);
+                let disc = view.lens * (far - view.focus).abs() / (far * view.focus * half);
+                let light = v3(1.0, 0.86, 0.68) * (lit * (0.30 + 2.2 * turn * turn * turn) * step(0.020, 0.060, disc));
+                Fleck { at: where_(t), to: where_(t + 0.5 / story::RATE as f32), r, light, hides: 0.0, since: 0.0 }
+            })
+            .collect();
+        for (i, l) in self.lines.iter().enumerate() {
+            l.shower(t, 0.5 / story::RATE as f32, 40 + i as u32, &mut flecks);
+            l.drop(t, 0.5 / story::RATE as f32, view.eye, &mut flecks);
+        }
+        Air { flecks, ..Air::none() }
+    }
+
+    /// The fly goes round by half a turn while the shutter is open.
+    fn moments(&self) -> usize {
+        16
+    }
+
+    fn view(&self, t: f32) -> View {
+        match shot(t) {
+            1 => first(t),
+            2 => second(t),
+            _ => third(t),
+        }
+    }
+
+    fn bounds(&self, _t: f32) -> (V3, V3, f32) {
+        (v3(-9.0, -1.5, -10.0), v3(10.0, 6.0, 9.0), 1.0)
+    }
+}
+
+fn view(k: [f32; 9], shot: u32) -> View {
+    let (eye, to) = (v3(k[0], k[1], k[2]), v3(k[3], k[4], k[5]));
+    View { eye, to, roll: 0.0, angle: k[6], focus: k[7], lens: k[8], exposure: EXPOSURE, shot }
+}
+
+/// S01. Close to the key as light comes past the lens and winds round it; round the key with that, and away from it;
+/// then the fly behind.
+pub fn first(t: f32) -> View {
+    // How far round the key the lens is, from straight behind it towards x, how far off, how high, and where it looks.
+    let keys = Keys::<6>::new(&[
+        (-0.30, [0.98, 2.9, 3.05, 0.02, 2.98, 50.0]),
+        (0.00, [0.80, 3.1, 3.12, 0.00, 2.98, 49.0]),
+        (0.50, [0.26, 4.0, 3.30, 0.00, 2.92, 44.0]),
+        (0.95, [-0.22, 5.0, 3.42, 0.00, 2.86, 38.0]),
+        (1.70, [-0.74, 5.7, 3.48, -0.05, 2.80, 33.0]),
+        (2.45, [-0.98, 5.95, 3.46, -0.12, 2.76, 30.0]),
+        (3.60, [-1.08, 6.05, 3.42, -0.20, 2.74, 29.0]),
+        (6.00, [-1.02, 6.15, 3.55, -0.05, 2.70, 29.0]),
+    ]);
+    let k = keys.at(t);
+    let hub = v3(watch::BX, 0.0, watch::BZ);
+    let eye = hub + v3(k[0].sin() * k[1], k[2], -k[0].cos() * k[1]);
+    let to = hub + v3(k[3], k[4], 0.0);
+    let ahead = (to - eye).unit();
+    let near = (v3(watch::BX - 0.10, 2.70, watch::BZ - 0.1) - eye).dot(ahead);
+    let fly = (watch::screw() + v3(0.0, 1.2, 0.0) - eye).dot(ahead);
+    let focus = ease(t, LET_GO + 0.10, LET_GO + 0.75, near, fly);
+    view([eye.x, eye.y, eye.z, to.x, to.y, to.z, k[5], focus, ease(t, 0.3, 1.6, 0.050, 0.11)], 1)
+}
+
+/// S02. From low at the end of the comb up and over it: the very notes. The lens finds each tooth of the tune just before
+/// it sounds.
+fn second(t: f32) -> View {
+    let keys = Keys::<6>::new(&[
+        (3.6, [2.70, 2.66, 2.40, 0.14, 2.11, 1.20]),
+        (6.6, [2.50, 2.92, 2.80, 0.17, 2.06, 1.24]),
+        (9.4, [2.20, 3.34, 3.38, 0.24, 2.03, 1.30]),
+        (12.4, [1.82, 3.76, 3.82, 0.30, 2.00, 1.34]),
+    ]);
+    let k = keys.at(t);
+    let (eye, to) = (v3(k[0], k[1], k[2]), v3(k[3], k[4], k[5]));
+    let x = 0.35 + 0.85 * (tune(t) - 0.35);
+    let focus = (v3(x, 2.10, 1.27) - eye).dot((to - eye).unit());
+    view([eye.x, eye.y, eye.z, to.x, to.y, to.z, 17.5, focus, 0.030], 2)
+}
+
+/// Where along the comb the tune is: from each of its teeth to the next in the last quarter of a second before that one
+/// sounds.
+fn tune(t: f32) -> f32 {
+    let mut x = None;
+    for p in plucks().iter().filter(|p| p.weight > 0.9 && p.at < 2.5) {
+        let to = watch::tooth_x(p.tooth as usize);
+        let at = story::when(p.at);
+        x = Some(match x {
+            None => to,
+            Some(from) => ease(t, at - 0.32, at - 0.04, from, to),
+        });
+    }
+    x.unwrap_or(0.4)
+}
+
+/// S03. From the cylinder along the train to the last wheel.
+fn third(t: f32) -> View {
+    let (y3, z3) = watch::c3();
+    let x3 = watch::X3;
+    let keys = Keys::<6>::new(&[
+        (10.0, [7.9, 3.50, 5.1, 4.00, 2.05, 0.60]),
+        (11.6, [8.5, 3.30, 4.2, 4.42, 2.00, 0.12]),
+        (13.4, [9.8, 2.95, 2.2, 4.65, 1.97, -0.45]),
+        (15.2, [11.2, 2.4, -1.2, 5.1, 1.95, -1.9]),
+        (17.18, [x3 + 7.45, y3 + 0.02, z3, x3, y3, z3]),
+        (18.6, [x3 + 7.25, y3 + 0.02, z3, x3, y3, z3]),
+    ]);
+    let k = keys.at(t);
+    let (eye, to) = (v3(k[0], k[1], k[2]), v3(k[3], k[4], k[5]));
+    view([eye.x, eye.y, eye.z, to.x, to.y, to.z, 23.0, sharp(t, eye, to), 0.15], 3)
+}
+
+/// What the lens finds on its way along the train: the great wheel's teeth, the second jewel, the last wheel.
+fn sharp(t: f32, eye: V3, to: V3) -> f32 {
+    let ahead = (to - eye).unit();
+    let (y2, z2) = watch::c2();
+    let (y3, z3) = watch::c3();
+    let far = |p: V3| (p - eye).dot(ahead);
+    let first = far(v3(watch::X1, watch::CY + 0.6, 1.2));
+    let jewel = far(v3(5.06, watch::CY, 0.0));
+    let next = far(v3(5.06, y2, z2));
+    let last = far(v3(watch::X3 + 0.06, y3, z3 + 0.2));
+    let f = ease(t, 12.2, 12.9, first, jewel);
+    let f = ease(t, 13.7, 14.5, f, next);
+    ease(t, 15.0, 15.9, f, last)
+}

@@ -1,0 +1,67 @@
+//! The film's sound, made sample by sample.
+//!
+//! No sound here was ever recorded. A bow drags a string along until it tears loose; lips, reeds and voices send their
+//! pulses down pipes and throats; whatever is struck rings in its own modes until they have died away; and all of it
+//! stands somewhere on the floor of one hall, whose walls send it back.
+#![dialect(Rust)]
+
+mod body;
+mod bow;
+mod filter;
+mod fourier;
+mod hall;
+mod light;
+mod master;
+mod metal;
+mod mix;
+mod notes;
+mod organ;
+mod pen;
+mod ring;
+mod scenes;
+mod score;
+mod strings;
+mod tone;
+mod voice;
+mod wave;
+mod wind;
+
+pub use master::{loudness, true_peak};
+pub use mix::{film, gather, stems, Stems};
+pub use wave::wav;
+
+/// Left and right, sample by sample, from -1 to 1.
+pub type Track = Vec<[f32; 2]>;
+
+/// Samples to a second.
+pub const SPEED: usize = 48_000;
+
+pub fn samples() -> usize {
+    (story::LENGTH as f64 * SPEED as f64) as usize
+}
+
+pub fn silence() -> Track {
+    vec![[0.0; 2]; samples()]
+}
+
+/// From decibels to a factor.
+pub fn db(x: f64) -> f64 {
+    (x * 0.115_129_254_649_702_3).exp()
+}
+
+/// The pitch of a key, counted as MIDI does: 69 is the A of 440 hertz.
+pub fn pitch(key: f64) -> f64 {
+    440.0 * ((key - 69.0) * 0.057_762_265_046_662_11).exp()
+}
+
+/// Zero before `a`, one after `b`, and smooth between.
+pub fn rise(a: f64, b: f64, t: f64) -> f64 {
+    if t <= a {
+        0.0
+    } else if t >= b {
+        1.0
+    } else {
+        let x = (t - a) / (b - a);
+        x * x * (3.0 - 2.0 * x)
+    }
+}

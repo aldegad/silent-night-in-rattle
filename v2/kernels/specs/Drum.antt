@@ -1,0 +1,45 @@
+-- What the pins of a cylinder have to be for it to play.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.kernels.types use drum-Pin as Pin
+from native.List use get_elem?, get_or, length
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Each pin's tooth is one of the comb's, and its time is within the turn.
+abbrev pub AreThere : (teeth turn : ℕ) (pins : List Pin) → Type 0
+AreThere teeth turn pins = (i : ℕ) (a : Pin) → get_elem? pins i ≡ some a → (a.tooth < teeth) × (a.at < turn)
+
+-- No pin comes before one that is ahead of it.
+abbrev pub AreOrdered : (pins : List Pin) → Type 0
+AreOrdered pins = (i j : ℕ) (a b : Pin) → i < j → get_elem? pins i ≡ some a → get_elem? pins j ≡ some b → a.at ≤ b.at
+
+-- From one pin of a tooth to a later one there are at least `rest` ticks.
+abbrev pub AreRested : (rest : ℕ) (pins : List Pin) → Type 0
+AreRested rest pins =
+    (i j : ℕ) (a b : Pin) → i < j → get_elem? pins i ≡ some a → get_elem? pins j ≡ some b
+    → a.tooth ≡ b.tooth → a.at + rest ≤ b.at
+
+-- And so there are from any pin of a tooth to each of them in the next turn, itself included.
+abbrev pub AreRestedRound : (turn rest : ℕ) (pins : List Pin) → Type 0
+AreRestedRound turn rest pins =
+    (i j : ℕ) (a b : Pin) → get_elem? pins i ≡ some a → get_elem? pins j ≡ some b
+    → a.tooth ≡ b.tooth → a.at + rest ≤ b.at + turn
+
+-- What is known once the pins before `i` were looked at. `first` and `last` hold one more than the times at which each
+-- tooth was first and last asked.
+pub record AreSeen (teeth turn rest : ℕ) (pins : List Pin) (first last : List ℕ) (now i : ℕ) : Type 0 where
+  pub firsts : length first ≡ teeth
+  pub lasts : length last ≡ teeth
+  pub there : (p : ℕ) (a : Pin) → p < i → get_elem? pins p ≡ some a → (a.tooth < teeth) × (a.at < turn) × (a.at ≤ now)
+  pub ordered : (p q : ℕ) (a b : Pin) → p < q → q < i → get_elem? pins p ≡ some a → get_elem? pins q ≡ some b
+      → a.at ≤ b.at
+  pub rested : (p q : ℕ) (a b : Pin) → p < q → q < i → get_elem? pins p ≡ some a → get_elem? pins q ≡ some b
+      → a.tooth ≡ b.tooth → a.at + rest ≤ b.at
+  pub round : (p q : ℕ) (a b : Pin) → p < i → q < i → get_elem? pins p ≡ some a → get_elem? pins q ≡ some b
+      → a.tooth ≡ b.tooth → a.at + rest ≤ b.at + turn
+  pub since : (p : ℕ) (a : Pin) → p < i → get_elem? pins p ≡ some a
+      → (0 < get_or first a.tooth 0) × (get_or first a.tooth 0 ≤ a.at + 1) × (a.at + 1 ≤ get_or last a.tooth 0)
+  pub asked : (k : ℕ) → 0 < get_or last k 0
+      → (0 < get_or first k 0) × (get_or first k 0 ≤ get_or last k 0) × (get_or last k 0 ≤ now + 1)

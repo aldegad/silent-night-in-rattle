@@ -1,0 +1,131 @@
+//! What things are made of. `look.rt` in `stage` says how each looks.
+
+pub const SNOW: u16 = 0;
+pub const NEEDLE: u16 = 1;
+pub const TWIG: u16 = 2;
+pub const BARK: u16 = 3;
+pub const LOG: u16 = 4;
+pub const LOG_END: u16 = 5;
+pub const BOARD: u16 = 6;
+/// A window into a lit room. The tag is the number of its lamp in the model.
+pub const PANE: u16 = 7;
+pub const STONE: u16 = 8;
+pub const MORTAR: u16 = 9;
+pub const ICICLE: u16 = 10;
+pub const GOLD: u16 = 11;
+pub const BRASS: u16 = 12;
+pub const IRON: u16 = 13;
+pub const BAUBLE: u16 = 14;
+/// A coloured bulb, with the number of its lamp.
+pub const BULB: u16 = 15;
+pub const WALNUT: u16 = 16;
+pub const TABLE: u16 = 17;
+pub const GIFT: u16 = 18;
+pub const RIBBON: u16 = 19;
+pub const WAX: u16 = 20;
+pub const FLAME: u16 = 21;
+pub const STAR: u16 = 22;
+pub const BERRY: u16 = 23;
+pub const FLAKE: u16 = 24;
+pub const WIRE: u16 = 25;
+pub const CONE: u16 = 26;
+pub const PLAQUE: u16 = 27;
+/// Frosted glass or a mantle that glows evenly, with the number of its lamp.
+pub const LAMP: u16 = 28;
+pub const DUST: u16 = 29;
+pub const CLOTH: u16 = 30;
+pub const COAL: u16 = 31;
+pub const CARROT: u16 = 32;
+/// Ground steel, with the marks of the wheel. The tag turns their way.
+pub const STEEL: u16 = 33;
+/// Enamel on tin. The tag is its colour.
+pub const PAINT: u16 = 34;
+/// Felted wool. The tag is its colour.
+pub const FELT: u16 = 35;
+/// Painted plaster, and the timber in it. The tag is the house's colour.
+pub const PLASTER: u16 = 36;
+pub const BEAM: u16 = 37;
+/// Roof tiles, and cobbles.
+pub const TILE: u16 = 38;
+pub const COBBLE: u16 = 39;
+/// The frozen lake.
+pub const LAKE: u16 = 40;
+pub const ROCK: u16 = 41;
+/// Thin clear glass, which a ray goes straight through but for what it throws back.
+pub const GLASS: u16 = 42;
+/// Rice paper with a flame in it, with the number of its lamp.
+pub const PAPER: u16 = 43;
+/// The ballast between the rails, and the sleepers.
+pub const GRAVEL: u16 = 44;
+pub const SLEEPER: u16 = 45;
+/// The rails' running face, worn bright.
+pub const RAIL: u16 = 46;
+pub const BRONZE: u16 = 47;
+/// An open fire behind a grate, by its lamp.
+pub const EMBER: u16 = 48;
+pub const RUBY: u16 = 49;
+pub const EYE: u16 = 50;
+pub const VELVET: u16 = 51;
+pub const LEATHER: u16 = 52;
+pub const COPPER: u16 = 53;
+pub const CANDY: u16 = 54;
+pub const PEG: u16 = 55;
+pub const FROST: u16 = 56;
+/// Leaded glass in many colours with light behind it, and the face of the tower's clock, by their lamps.
+pub const STAINED: u16 = 57;
+pub const DIAL: u16 = 58;
+/// A line of light that a pen draws in the air. The tag is when the pen is there, from the line's start to its end. What
+/// isn't drawn yet isn't there. The place's own tag says what time it is: see `craft::ink`.
+pub const INK: u16 = 59;
+
+pub const WALLPAPER: u16 = 90;
+pub const RUG: u16 = 91;
+pub const PLAID: u16 = 92;
+pub const CANVAS: u16 = 93;
+/// The back of a book, by its number, and a lamp's shade of parchment, by its lamp.
+pub const BOOK: u16 = 94;
+pub const SHADE: u16 = 95;
+/// A tongue of a log fire, by its lamp. Its own measure has it one high.
+pub const BLAZE: u16 = 96;
+
+// railway: from here
+/// The railway's own. Enamel on which no snow lies by itself, as it may turn: the colour is `tag & 15`, and `tag >> 4` is
+/// how much the road has got to it.
+pub const ENAMEL: u16 = 80;
+/// Bright steel in a film of oil: 0 is drawn along x, 1 along z, 2 turned about x, and 3 turned about z.
+pub const OILED: u16 = 81;
+/// A carriage's window, by its lamp.
+pub const SALOON: u16 = 82;
+/// Lumps of coal, with snow on what looks up.
+pub const COALS: u16 = 83;
+/// Dressed stone in courses. The first and second number are measured along and up it.
+pub const ASHLAR: u16 = 84;
+/// Snow that has been blown and pressed hard.
+pub const CRUST: u16 = 85;
+/// Metal that is polished every morning: 0 is brass, and 1 copper.
+pub const SHINE: u16 = 86;
+// railway: to here
+/// What switches a lamp on and how it burns. `world` says when.
+pub mod role {
+    pub const STILL: u16 = 0;
+    pub const WINDOW: u16 = 1;
+    pub const LANTERN: u16 = 2;
+    pub const BULB: u16 = 3;
+    pub const STAR: u16 = 4;
+    /// The engine's headlight, and the fire in it.
+    pub const HEAD: u16 = 5;
+    pub const FIRE: u16 = 6;
+    pub const CARRIAGE: u16 = 7;
+    /// The bear's lantern, and the paper ones.
+    pub const BEAR: u16 = 8;
+    pub const PAPER: u16 = 9;
+    pub const CANDLE: u16 = 10;
+    pub const HEARTH: u16 = 11;
+    pub const MOON: u16 = 12;
+    pub const BELFRY: u16 = 13;
+    pub const STREET: u16 = 14;
+    /// The light that a line drawn in the air throws on the world.
+    pub const INK: u16 = 15;
+    /// The lights on the toy bear, but for that of the fire.
+    pub const TOY: u16 = 16;
+}

@@ -1,0 +1,360 @@
+-- Numbers written down in little room: why they read back the same. All of the bytes together are one large number.
+
+mod Small where
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from Rattle.kernels.specs.Small use
+    AreFolded, AreSame, AreShort, IsPut, before, folded, foretold, plain, stream, tell, unfolded, unread, value, whole
+from native.Bits use log2_self-le, mul-two-pow-lt-two-pow, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Decide use dec_le
+from native.List use
+    drop, drop-eq-get_or-cons, drop_of_length-le, ext_get_or, get_or, get_or-append, get_or-append_right, length,
+    length-append
+from native.Nat use
+    add-mul-div_left, add-mul-mod_self_left, div-add-mod, div-add-mod', div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt,
+    mul-div_right, mul-le-mul_right, mul-mod_right, pow-add, pow-suc, zero-mod
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub few_digits : (n : ℕ) → 0 < n → n ≤ 65536 → log2 n ≤ 16
+few_digits n some small = elim (dec_le 17 (log2 n)) [
+  | yes far ↦ absurd (omega (two-pow-le-two-pow 17 (log2 n) far, log2_self-le n some))
+  | no near ↦ omega
+]
+
+split : (n count : ℕ) → n ≤ count → 2 ^ count ≡ 2 ^ n * 2 ^ (count - n)
+split n count less =
+    let is : count ≡ n + (count - n) = omega in
+    ap (λ (k : ℕ). 2 ^ k) is ∙ pow-add 2 n (count - n)
+
+-- ---- Writing
+
+-- A number of `n` digits on top of one of `count` digits.
+pub fits : (held count v n : ℕ) → held < 2 ^ count → v < 2 ^ n → held + v * 2 ^ count < 2 ^ (count + n)
+fits held count v n below small =
+    let room : suc v * 2 ^ count ≤ 2 ^ n * 2 ^ count = mul-le-mul_right (2 ^ count) small in
+    let one_more : suc v * 2 ^ count ≡ v * 2 ^ count + 2 ^ count = grind_qf in
+    let all : 2 ^ (count + n) ≡ 2 ^ n * 2 ^ count = grind_qf (pow-add 2 count n) in
+    omega only (below, room, one_more, all)
+
+pub joined : (out : List ℕ) (held count v n after : ℕ)
+    → whole out held count (v + 2 ^ n * after) ≡ whole out (held + v * 2 ^ count) (count + n) after
+joined out held count v n after = grind_qf (pow-add 2 count n)
+
+value-append : (out : List ℕ) (byte : ℕ) → value (out ++ [ byte ]) ≡ value out + 256 ^ length out * byte
+unfolding value
+value-append [] byte = omega
+value-append (first ∷ out) byte =
+    let more = value-append out byte in
+    let power : 256 ^ suc (length out) ≡ 256 ^ length out * 256 = pow-suc 256 (length out) in
+    grind_qf (more, power)
+
+regroup : (out size held low high gap after : ℕ) → held ≡ 256 * high + low
+    → out + size * (held + 256 * gap * after) ≡ out + size * low + size * 256 * (high + gap * after)
+regroup out size held low high gap after is = rw is grind_qf
+
+-- The lowest eight digits go out as a byte.
+pub pushed : (out : List ℕ) (held count after : ℕ) → 8 ≤ count
+    → whole out held count after ≡ whole (out ++ [ held % 256 ]) (held / 256) (count - 8) after
+pushed out held count after full =
+    let power : 2 ^ count ≡ 256 * 2 ^ (count - 8) = split 8 count full in
+    let parts : held ≡ 256 * (held / 256) + held % 256 = omega in
+    let long : length (out ++ [ held % 256 ]) ≡ suc (length out) = length-append out [ held % 256 ] ∙ omega in
+    let bytes : 256 ^ suc (length out) ≡ 256 ^ length out * 256 = pow-suc 256 (length out) in
+    rw (value-append out (held % 256), long, bytes, power)
+      (regroup (value out) (256 ^ length out) held (held % 256) (held / 256) (2 ^ (count - 8)) after parts)
+
+pub shrunk : (held count : ℕ) → held < 2 ^ count → 8 ≤ count → held / 256 < 2 ^ (count - 8)
+shrunk held count below full =
+    let power : 2 ^ count ≡ 256 * 2 ^ (count - 8) = split 8 count full in
+    omega (power, below)
+
+-- ---- Reading
+
+pub one_byte : (raw : List ℕ) (next held count byte : ℕ) → drop next raw ≡ byte ∷ drop (next + 1) raw
+    → unread raw next held count ≡ unread raw (next + 1) (held + byte * 2 ^ count) (count + 8)
+unfolding value
+one_byte raw next held count byte is = rw is (grind_qf (pow-add 2 count 8))
+
+pub no_byte : (raw : List ℕ) (next held count : ℕ) → drop next raw ≡ []
+    → unread raw next held count ≡ unread raw next held (count + 8)
+unfolding value
+no_byte raw next held count is = rw is omega
+
+pub wider : (held count : ℕ) → held < 2 ^ count → held < 2 ^ (count + 8)
+wider held count below = omega (two-pow-le-two-pow count (count + 8) omega, below)
+
+-- What is there once the `n` lowest digits were taken.
+pub taken : (held count rest n low high : ℕ) → n ≤ count → low < 2 ^ n
+    → held + 2 ^ count * rest ≡ low + 2 ^ n * high
+    → (held % 2 ^ n ≡ low) × (held / 2 ^ n + 2 ^ (count - n) * rest ≡ high)
+taken held count rest n low high less small is =
+    let some : 0 < 2 ^ n = two-pow-pos n in
+    let far = 2 ^ (count - n) * rest in
+    let parts : held + 2 ^ count * rest ≡ held + 2 ^ n * far = grind_qf (split n count less) in
+    let all : held + 2 ^ n * far ≡ low + 2 ^ n * high = sym parts ∙ is in
+    let none : low / 2 ^ n ≡ 0 = div-eq_of_lt small in
+    let left : (held + 2 ^ n * far) % 2 ^ n ≡ (low + 2 ^ n * high) % 2 ^ n = ap (λ (x : ℕ). x % 2 ^ n) all in
+    let over : (held + 2 ^ n * far) / 2 ^ n ≡ (low + 2 ^ n * high) / 2 ^ n = ap (λ (x : ℕ). x / 2 ^ n) all in
+    (omega (left, add-mul-mod_self_left held (2 ^ n) far, add-mul-mod_self_left low (2 ^ n) high, mod-eq_of_lt small),
+      omega (over, add-mul-div_left held far some, add-mul-div_left low high some, none))
+
+-- A number that ends in a one and `q` noughts has `q` noughts at its end.
+pub noughts_at_end : (held t q : ℕ) → TrailingZeros 64 held t → held % 2 ^ (q + 1) ≡ 2 ^ q → t ≡ q
+noughts_at_end held t q it ends-here =
+    let next : q + 1 ≡ suc q = omega in
+    let ends : held % 2 ^ suc q ≡ 2 ^ q = rw next at ends-here in
+    let one : 0 < 2 ^ q = two-pow-pos q in
+    let some : 0 < held = elim (dec_le 1 held) [
+      | yes is ↦ is
+      | no none ↦
+          let nought : held ≡ 0 = omega in
+          let zero_left : 0 % 2 ^ suc q ≡ 2 ^ q = rw nought at ends in
+          absurd (omega (zero-mod (2 ^ suc q), zero_left, one))
+    ] in
+    let odd : held / 2 ^ t % 2 ≡ 1 = (it.below_one some).1 in
+    let high = held / 2 ^ suc q in
+    let is : held ≡ 2 ^ suc q * high + 2 ^ q = sym (div-add-mod held (2 ^ suc q)) ∙ ap (λ (x : ℕ). 2 ^ suc q * high + x) ends in
+    elim (dec_le (suc t) q) [
+      | yes before ↦
+          let gap = q - suc t in
+          let power : 2 ^ q ≡ 2 ^ suc t * 2 ^ gap = split (suc t) q before in
+          let halves : held ≡ 2 ^ t * (2 * (2 ^ gap * (2 * high + 1))) =
+              is ∙ grind_qf (power, pow-suc 2 q, pow-suc 2 t) in
+          let half : held / 2 ^ t ≡ 2 * (2 ^ gap * (2 * high + 1)) =
+              ap (λ (x : ℕ). x / 2 ^ t) halves ∙ mul-div_right _ (two-pow-pos t) in
+          absurd (omega (rw half at odd))
+      | no late ↦ elim (dec_le (suc q) t) [
+        | yes after ↦
+            let gap = t - suc q in
+            let power : 2 ^ t ≡ 2 ^ suc q * 2 ^ gap = split (suc q) t after in
+            let whole_ones : held ≡ 2 ^ suc q * (2 ^ gap * (held / 2 ^ t)) =
+                sym (div-add-mod held (2 ^ t)) ∙ grind_qf (power, it.zeros) in
+            let none : held % 2 ^ suc q ≡ 0 =
+                ap (λ (x : ℕ). x % 2 ^ suc q) whole_ones ∙ mul-mod_right (2 ^ suc q) _ in
+            absurd (omega (none, ends, one))
+        | no early ↦ omega
+      ]
+    ]
+
+pub lower : (held count n : ℕ) → held < 2 ^ count → n ≤ count → held / 2 ^ n < 2 ^ (count - n)
+lower held count n below less =
+    let power : 2 ^ (count - n) * 2 ^ n ≡ 2 ^ count = grind_qf (split n count less) in
+    (div-lt_iff_lt-mul (two-pow-pos n)).1 (omega (power, below))
+
+-- ---- One number
+
+pub one_bit : (q : ℕ) → q < 64 → 1 * 2 ^ q % 2 ^ 64 ≡ 2 ^ q
+one_bit q less =
+    let same : 1 * 2 ^ q ≡ 2 ^ q = omega in
+    ap (λ (x : ℕ). x % 2 ^ 64) same ∙ mod-eq_of_lt (two-pow-lt-two-pow q 64 less)
+
+pub shifted : (v n count : ℕ) → v < 2 ^ n → n + count ≤ 64 → v * 2 ^ count % 2 ^ 64 ≡ v * 2 ^ count
+shifted v n count small room = mod-eq_of_lt (mul-two-pow-lt-two-pow n count 64 v small room)
+
+pub low_part : (z k : ℕ) → z < 2 ^ 64 → z - z / 2 ^ k * 2 ^ k % 2 ^ 64 ≡ z % 2 ^ k
+low_part z k less = omega (div-add-mod' z (2 ^ k), less)
+
+tell_few : (k z after : ℕ) → z / 2 ^ k < 20
+    → tell k z after ≡ 2 ^ (z / 2 ^ k) + 2 ^ (z / 2 ^ k + 1) * (z % 2 ^ k + 2 ^ k * after)
+unfolding tell
+tell_few k z after few = grind_qf
+
+tell_full : (k z after : ℕ) → 20 ≤ z / 2 ^ k → tell k z after ≡ 2 ^ 20 + 2 ^ 21 * (z + 2 ^ 16 * after)
+unfolding tell
+tell_full k z after many = grind_qf
+
+pub wrote_few : {out out1 out2 : List ℕ} {held count held1 count1 held2 count2 : ℕ} (k z q v w after : ℕ)
+    → q ≡ z / 2 ^ k → q < 20 → v ≡ 2 ^ q → w ≡ z % 2 ^ k
+    → IsPut out held count v (q + 1) out1 held1 count1
+    → IsPut out1 held1 count1 w k out2 held2 count2
+    → whole out held count (tell k z after) ≡ whole out2 held2 count2 after
+wrote_few {out} {held = held} {count = count} k z q v w after q_is few v_is w_is one two =
+    let word : tell k z after ≡ v + 2 ^ (q + 1) * (w + 2 ^ k * after) =
+        tell_few k z after omega ∙ rw (v_is, w_is, q_is) refl in
+    ap (λ (x : ℕ). whole out held count x) word ∙ one.same (w + 2 ^ k * after) ∙ two.same after
+
+pub wrote_full : {out out1 out2 : List ℕ} {held count held1 count1 held2 count2 : ℕ} (k z v after : ℕ)
+    → 20 ≤ z / 2 ^ k → v ≡ 2 ^ 20
+    → IsPut out held count v 21 out1 held1 count1
+    → IsPut out1 held1 count1 z 16 out2 held2 count2
+    → whole out held count (tell k z after) ≡ whole out2 held2 count2 after
+wrote_full {out} {held = held} {count = count} k z v after many v_is one two =
+    let word : tell k z after ≡ v + 2 ^ 21 * (z + 2 ^ 16 * after) = tell_full k z after many ∙ rw v_is refl in
+    ap (λ (x : ℕ). whole out held count x) word ∙ one.same (z + 2 ^ 16 * after) ∙ two.same after
+
+-- The noughts and the one of a word tell which kind it is, and are taken away.
+pub first_part : (held count rest t k z after : ℕ) → TrailingZeros 64 held t → 48 < count
+    → held + 2 ^ count * rest ≡ tell k z after
+    → ((t ≡ z / 2 ^ k) × (t < 20) × (held / 2 ^ (t + 1) + 2 ^ (count - (t + 1)) * rest ≡ z % 2 ^ k + 2 ^ k * after))
+      ⊎ ((t ≡ 20) × (held / 2 ^ (t + 1) + 2 ^ (count - (t + 1)) * rest ≡ z + 2 ^ 16 * after))
+first_part held count rest t k z after it enough is =
+    let half : (q : ℕ) → 2 ^ q < 2 ^ (q + 1) = λ q. omega (two-pow-pos q, pow-add 2 q 1) in
+    elim (dec_le 20 (z / 2 ^ k)) [
+      | yes many ↦
+          let parts = taken held count rest 21 (2 ^ 20) (z + 2 ^ 16 * after) omega omega (is ∙ tell_full k z after many) in
+          let same : t ≡ 20 = noughts_at_end held t 20 it parts.0 in
+          inr (same, rw same parts.1)
+      | no few ↦
+          let q = z / 2 ^ k in
+          let parts = taken held count rest (q + 1) (2 ^ q) (z % 2 ^ k + 2 ^ k * after) omega (half q)
+                (is ∙ tell_few k z after omega) in
+          let same : t ≡ q = noughts_at_end held t q it parts.0 in
+          inl (same, omega, rw same parts.1)
+    ]
+
+-- What the reader puts together is the number, and what is left are the words after it.
+pub one_number : (held count rest t k z after n top : ℕ) → TrailingZeros 64 held t → 48 < count → k ≤ 16 → z < 65536
+    → held < 2 ^ 64
+    → held + 2 ^ count * rest ≡ tell k z after
+    → ((t < 20) × (n ≡ k) × (top ≡ t * 2 ^ k % 2 ^ 64)) ⊎ ((20 ≤ t) × (n ≡ 16) × (top ≡ 0))
+    → ((top + (held / 2 ^ (t + 1) - held / 2 ^ (t + 1) / 2 ^ n * 2 ^ n % 2 ^ 64)) % 2 ^ 64 % 65536 ≡ z)
+      × (held / 2 ^ (t + 1) / 2 ^ n + 2 ^ (count - (t + 1) - n) * rest ≡ after)
+one_number held count rest t k z after n top it enough few small within is way =
+    let low = held / 2 ^ (t + 1) in
+    let less : low ≤ held = div-le_self held (2 ^ (t + 1)) in
+    elim (first_part held count rest t k z after it enough is) [
+      | inl (same, short, left) ↦ elim way [
+        | inl (_, digits, high) ↦
+            let parts = taken low (count - (t + 1)) rest k (z % 2 ^ k) after omega (mod-lt z (two-pow-pos k)) left in
+            let own = div-add-mod' low (2 ^ k) in
+            let all = div-add-mod' z (2 ^ k) in
+            let tops : t * 2 ^ k ≡ z / 2 ^ k * 2 ^ k = ap (λ (x : ℕ). x * 2 ^ k) same in
+            (rw (digits, high) (omega (own, all, tops, parts.0, less)), rw digits parts.1)
+        | inr (long, _, _) ↦ absurd omega
+      ]
+      | inr (same, left) ↦ elim way [
+        | inl (short, _, _) ↦ absurd omega
+        | inr (_, digits, high) ↦
+            let parts = taken low (count - (t + 1)) rest 16 z after omega omega left in
+            (rw (digits, high) (omega (parts.0, less)), rw digits parts.1)
+      ]
+    ]
+
+-- ---- All numbers
+
+before_same : (i back : ℕ) (one other : List ℕ) → AreSame i one other → before one i back ≡ before other i back
+before_same i back one other same = elim (dec_le 1 back) [
+  | yes some ↦ elim (dec_le back i) [
+    | yes there ↦ let own : get_or one (i - back) 0 ≡ get_or other (i - back) 0 = same (i - back) omega in grind_qf (own)
+    | no beyond ↦ grind_qf
+  ]
+  | no none ↦ grind_qf
+]
+
+pub foretold_same : (i near wide : ℕ) (one other : List ℕ) → AreSame i one other
+    → foretold one i near wide ≡ foretold other i near wide
+foretold_same i near wide one other same =
+    rw (before_same i near one other same, before_same i wide one other same,
+      before_same (i - near) wide one other (λ j less. same j omega)) refl
+
+pub plain_same : (i near wide on : ℕ) (one other : List ℕ) → AreSame i one other
+    → plain one i near wide on ≡ plain other i near wide on
+plain_same i near wide on one other same =
+    rw (before_same i near one other same, before_same i wide one other same, before_same i on one other same) refl
+
+pub and_back : (x p : ℕ) → x < 65536 → p < 65536 → unfolded (folded x p) p ≡ x
+and_back x p short near = grind_qf
+
+pub last_one : (list : List ℕ) (v i : ℕ) → length list ≡ i → get_or (list ++ [ v ]) i 0 ≡ v
+last_one list v i long =
+    get_or-append_right list [ v ] 0 i omega ∙ (let first : i - length list ≡ 0 = omega in rw first refl)
+
+pub one_longer : (list : List ℕ) (v i : ℕ) → length list ≡ i → length (list ++ [ v ]) ≡ i + 1
+one_longer list v i long = length-append list [ v ] ∙ omega
+
+-- One more number is the same.
+pub same_so_far : (i v : ℕ) (one other : List ℕ) → length one ≡ i → AreSame i one other → v ≡ get_or other i 0
+    → AreSame (i + 1) (one ++ [ v ]) other
+same_so_far i v one other long same own j less = elim (same_or_not j i) [
+  | inl is ↦ rw is (last_one one v i long ∙ own)
+  | inr apart ↦ get_or-append one [ v ] 0 j omega ∙ same j omega
+]
+
+pub stream_next : (zs : List ℕ) (near wide on len i : ℕ) → i < len
+    → stream zs near wide on (len - i) i
+      ≡ tell (plain zs i near wide on) (get_or zs i 0) (stream zs near wide on (len - (i + 1)) (i + 1))
+unfolding stream
+stream_next zs near wide on len i less =
+    let one_more : len - i ≡ suc (len - (i + 1)) = omega in
+    let next : i + 1 ≡ suc i = omega in
+    rw (one_more, next) refl
+
+pub stream_end : (zs : List ℕ) (near wide on len i : ℕ) → len ≤ i → stream zs near wide on (len - i) i ≡ 0
+unfolding stream
+stream_end zs near wide on len i done = let none : len - i ≡ 0 = omega in rw none refl
+
+pub value_append : (out : List ℕ) (byte : ℕ) → value (out ++ [ byte ]) ≡ value out + 256 ^ length out * byte
+value_append = value-append
+
+pub at_first : (raw : List ℕ) → unread raw 0 0 0 ≡ value raw
+at_first raw = grind_qf
+
+pub written : (zs : List ℕ) (near wide on i z k : ℕ) {out out2 : List ℕ} {held count held2 count2 : ℕ}
+    → i < length zs → get_or zs i 0 ≡ z → k ≡ plain zs i near wide on
+    → whole out held count (stream zs near wide on (length zs - i) i) ≡ stream zs near wide on (length zs) 0
+    → ((after : ℕ) → whole out held count (tell k z after) ≡ whole out2 held2 count2 after)
+    → whole out2 held2 count2 (stream zs near wide on (length zs - (i + 1)) (i + 1)) ≡ stream zs near wide on (length zs) 0
+written zs near wide on i z k {out} {held = held} {count = count} less there digits so_far one =
+    let after = stream zs near wide on (length zs - (i + 1)) (i + 1) in
+    let word : stream zs near wide on (length zs - i) i ≡ tell k z after =
+        stream_next zs near wide on (length zs) i less ∙ ap (λ (x : ℕ). tell x (get_or zs i 0) after) (sym digits)
+          ∙ ap (λ (x : ℕ). tell k x after) there in
+    sym (one after) ∙ ap (λ (x : ℕ). whole out held count x) (sym word) ∙ so_far
+
+pub at_start : (after : ℕ) → whole [] 0 0 after ≡ after
+unfolding value
+at_start after = omega
+
+-- After the last number there are only noughts.
+pub at_last : (zs out : List ℕ) (near wide on len i held count : ℕ) → len ≤ i
+    → whole out held count (stream zs near wide on (len - i) i) ≡ value (out ++ [ held ])
+at_last zs out near wide on len i held count done =
+    rw (stream_end zs near wide on len i done, value-append out held) (grind_qf)
+
+-- ---- The differences
+
+pub differ_on : (at zs new : List ℕ) (i near wide x p v : ℕ) → length zs ≡ i
+    → ((j : ℕ) → j < i → get_or zs j 0 ≡ folded (get_or at j 0) (foretold at j near wide))
+    → get_or at i 0 ≡ x → p ≡ foretold at i near wide → v ≡ folded x p → new ≡ zs ++ [ v ]
+    → (j : ℕ) → j < i + 1 → get_or new j 0 ≡ folded (get_or at j 0) (foretold at j near wide)
+differ_on at zs new i near wide x p v long so_far there guess far is j below = rw is (elim (same_or_not j i) [
+  | inl same ↦ rw same (last_one zs v i long ∙ far ∙ ap (λ (x : ℕ). folded x p) (sym there)
+      ∙ ap (λ (p : ℕ). folded (get_or at i 0) p) guess)
+  | inr apart ↦ get_or-append zs [ v ] 0 j omega ∙ so_far j omega
+])
+
+pub gather_on : (at zs full new : List ℕ) (i near wide z p v : ℕ) → i < length zs → length at ≡ i
+    → AreShort full → AreFolded full near wide zs → AreSame i at full
+    → get_or zs i 0 ≡ z → p ≡ foretold at i near wide → p < 65536 → v ≡ unfolded z p → new ≡ at ++ [ v ]
+    → AreSame (i + 1) new full
+gather_on at zs full new i near wide z p v less long short all own there guess small far is =
+    let same_guess : p ≡ foretold full i near wide = guess ∙ foretold_same i near wide at full own in
+    let z_is : z ≡ folded (get_or full i 0) p =
+        sym there ∙ all.1 i omega ∙ ap (λ (p : ℕ). folded (get_or full i 0) p) (sym same_guess) in
+    let back : v ≡ get_or full i 0 =
+        far ∙ ap (λ (z : ℕ). unfolded z p) z_is ∙ and_back (get_or full i 0) p (short i) small in
+    rw is (same_so_far i v at full long own back)
+
+pub all_same : (one other : List ℕ) (i : ℕ) → length one ≡ i → length other ≡ i → AreSame i one other → one ≡ other
+all_same one other i long as_long same = ext_get_or 0 one other omega (λ j less. same j omega)
+
+-- ---- Filling up
+
+pub first_byte : (raw : List ℕ) (next byte : ℕ) → next < length raw → get_or raw next 0 ≡ byte
+    → drop next raw ≡ byte ∷ drop (next + 1) raw
+first_byte raw next byte there is =
+    let one_more : next + 1 ≡ suc next = omega in
+    rw one_more (drop-eq-get_or-cons raw next 0 there ∙ ap (λ (x : ℕ). x ∷ drop (suc next) raw) is)
+
+pub past_the_end : (raw : List ℕ) (next : ℕ) → length raw ≤ next → drop next raw ≡ []
+past_the_end raw next beyond = drop_of_length-le raw beyond
+
+pub in_a_word : (held count byte : ℕ) → held < 2 ^ count → byte < 256 → count ≤ 48
+    → (held + byte * 2 ^ count % 2 ^ 64 ≡ held + byte * 2 ^ count) × (held + byte * 2 ^ count < 2 ^ 56)
+in_a_word held count byte below small room =
+    (ap (λ (x : ℕ). held + x) (shifted byte 8 count small omega),
+      omega (fits held count byte 8 below small, two-pow-le-two-pow (count + 8) 56 omega))

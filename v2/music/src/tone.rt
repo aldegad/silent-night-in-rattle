@@ -1,0 +1,82 @@
+//! A tone as a sum of harmonics, each as strong as it has to be at the moment. Reeds, lips, throats and organ pipes all
+//! give such tones; what sets them apart is how strong each harmonic is, how that changes with loudness, and how they
+//! begin.
+
+use crate::filter::Hiss;
+use crate::SPEED;
+
+/// No tone has more harmonics than this.
+pub const MOST: usize = 56;
+/// How many samples go by between two looks at what the player does.
+pub const STEP: usize = 48;
+
+pub struct Tone {
+    turn: f64,
+    f: f64,
+    now: [f64; MOST],
+    count: usize,
+}
+
+impl Tone {
+    pub fn new(turn: f64) -> Tone {
+        Tone { turn, f: 0.0, now: [0.0; MOST], count: 0 }
+    }
+
+    /// Goes on while the pitch moves to `f` and each harmonic to its height in `to`.
+    pub fn go(&mut self, f: f64, to: &[f64; MOST], count: usize, out: &mut [f64]) {
+        if self.f == 0.0 {
+            self.f = f;
+        }
+        let n = count.max(self.count).min(MOST);
+        let many = out.len() as f64;
+        let step = (f - self.f) / many;
+        for (i, o) in out.iter_mut().enumerate() {
+            let x = (i + 1) as f64 / many;
+            self.f += step;
+            self.turn += self.f / SPEED as f64;
+            if self.turn >= 1.0 {
+                self.turn -= 1.0;
+            }
+            let (s, c) = (self.turn * 6.283_185_307_179_586).sin_cos();
+            let twice = 2.0 * c;
+            let (mut was, mut is) = (0.0f64, s);
+            let (mut p, mut q) = (0.0f64, 0.0f64);
+            for k in 0..n {
+                p += self.now[k] * is;
+                q += to[k] * is;
+                (was, is) = (is, twice * is - was);
+            }
+            *o += p + (q - p) * x;
+        }
+        self.f = f;
+        for k in 0..n {
+            self.now[k] = to[k];
+        }
+        self.count = count;
+    }
+}
+
+/// The unrest in a stream of air. It lies over every harmonic alike, so that between them there is never nothing.
+pub struct Unrest {
+    hiss: Hiss,
+    k: f64,
+    size: f64,
+    z: [f64; 2],
+}
+
+impl Unrest {
+    /// `wide` tells how far from each harmonic it reaches, in hertz.
+    pub fn new(seed: u64, wide: f64) -> Unrest {
+        let k = 1.0 - (-6.283_185_307_179_586 * wide / SPEED as f64).exp();
+        // Two smoothing steps leave so much of the noise.
+        let left = k * (1.0 + (1.0 - k) * (1.0 - k)) / ((2.0 - k) * (2.0 - k) * (2.0 - k));
+        Unrest { hiss: Hiss::new(seed), k, size: 1.732 / left.sqrt(), z: [0.0; 2] }
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self) -> f64 {
+        self.z[0] += (self.hiss.next() - self.z[0]) * self.k;
+        self.z[1] += (self.z[0] - self.z[1]) * self.k;
+        self.z[1] * self.size
+    }
+}

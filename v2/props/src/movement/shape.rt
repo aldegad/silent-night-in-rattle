@@ -1,0 +1,554 @@
+//! A watchmaker's tools: plates sawn to an outline with their edges bevelled, things turned on a lathe, and wheels
+//! with involute teeth.
+
+use craft::mesh::{Mesh, Stuff};
+use maths::{v3, PI, TAU, V3};
+
+pub type P2 = (f32, f32);
+
+/// Where a flat thing is made: its two ways along the plate and the one out of it, `c` being `a` crossed with `b`.
+#[derive(Clone, Copy)]
+pub struct Bench {
+    pub at: V3,
+    pub a: V3,
+    pub b: V3,
+    pub c: V3,
+}
+
+impl Bench {
+    /// Across the x axis: a plate that stands, seen from +x. `a` is up and `b` is to the front.
+    pub fn standing(x: f32) -> Bench {
+        Bench { at: v3(x, 0.0, 0.0), a: v3(0.0, 1.0, 0.0), b: v3(0.0, 0.0, 1.0), c: v3(1.0, 0.0, 0.0) }
+    }
+
+    /// Flat on the ground at a height: `a` is to the front and `b` to the right.
+    pub fn lying(y: f32) -> Bench {
+        Bench { at: v3(0.0, y, 0.0), a: v3(0.0, 0.0, 1.0), b: v3(1.0, 0.0, 0.0), c: v3(0.0, 1.0, 0.0) }
+    }
+
+    pub fn to(&self, a: f32, b: f32, c: f32) -> V3 {
+        self.at + self.a * a + self.b * b + self.c * c
+    }
+}
+
+/// What a sawn thing is made of: its two faces, its walls, and the bevel between them.
+#[derive(Clone, Copy)]
+pub struct Skins {
+    pub face: Stuff,
+    pub side: Stuff,
+    pub edge: Stuff,
+}
+
+fn cross(a: P2, b: P2, c: P2) -> f32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Twice the area, more than nothing if the points go round to the left.
+pub fn area(p: &[P2]) -> f32 {
+    let mut s = 0.0;
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        s += a.0 * b.1 - b.0 * a.1;
+    }
+    s
+}
+
+fn turned_left(p: &[P2]) -> Vec<P2> {
+    let mut v = p.to_vec();
+    if area(p) < 0.0 {
+        v.reverse();
+    }
+    v
+}
+
+/// The outline moved inward by `d`, or outward if that is less than nothing. It goes round to the left.
+pub fn inset(p: &[P2], d: f32) -> Vec<P2> {
+    let n = p.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b, c) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
+        let way = |a: P2, b: P2| -> P2 {
+            let (x, y) = (b.0 - a.0, b.1 - a.1);
+            let l = (x * x + y * y).sqrt().max(1e-12);
+            (-y / l, x / l)
+        };
+        let (u, v) = (way(a, b), way(b, c));
+        let (x, y) = (u.0 + v.0, u.1 + v.1);
+        // Along the middle of the corner, further where it is sharp, but not without end.
+        let k = 2.0 / (x * x + y * y).max(0.5);
+        out.push((b.0 + x * k * d, b.1 + y * k * d));
+    }
+    out
+}
+
+/// Cuts a shape with holes into triangles, by clipping ears. The holes are first joined to the outside by a cut, which is
+/// opened by a hair, so that no two corners of the outline are the same.
+pub fn triangles(outer: &[P2], holes: &[Vec<P2>]) -> (Vec<P2>, Vec<[usize; 3]>) {
+    type D2 = (f64, f64);
+    let cross = |a: D2, b: D2, c: D2| -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) };
+    let wide = |p: P2| -> D2 { (p.0 as f64, p.1 as f64) };
+    let mut out_at: Vec<P2> = turned_left(outer);
+    let mut at: Vec<D2> = out_at.iter().map(|p| wide(*p)).collect();
+    let mut ring: Vec<usize> = (0..at.len()).collect();
+    let mut inner: Vec<Vec<P2>> = holes
+        .iter()
+        .map(|h| {
+            let mut v = turned_left(h);
+            v.reverse();
+            v
+        })
+        .collect();
+    let right = |h: &Vec<P2>| h.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p.0));
+    inner.sort_by(|a, b| right(b).total_cmp(&right(a)));
+    let hair = 1.0e-8f64;
+    for h in &inner {
+        // The hole's rightmost corner looks for the nearest corner of the ring that it can see.
+        let mut k = 0;
+        for i in 0..h.len() {
+            if h[i].0 > h[k].0 {
+                k = i;
+            }
+        }
+        let p = wide(h[k]);
+        let mut best = (f64::INFINITY, 0usize);
+        for i in 0..ring.len() {
+            let q = at[ring[i]];
+            let d = (q.0 - p.0) * (q.0 - p.0) + (q.1 - p.1) * (q.1 - p.1);
+            if q.0 < p.0 || d >= best.0 {
+                continue;
+            }
+            let (prev, next) = (at[ring[(i + ring.len() - 1) % ring.len()]], at[ring[(i + 1) % ring.len()]]);
+            // It has to lie within the corner there.
+            let inside = if cross(prev, q, next) >= 0.0 {
+                cross(prev, q, p) > 0.0 && cross(q, next, p) > 0.0
+            } else {
+                !(cross(prev, q, p) <= 0.0 && cross(q, next, p) <= 0.0)
+            };
+            if !inside {
+                continue;
+            }
+            let mut clear = true;
+            for j in 0..ring.len() {
+                let e = (j + 1) % ring.len();
+                if j == i || e == i {
+                    continue;
+                }
+                let (a, b) = (at[ring[j]], at[ring[e]]);
+                if cross(p, q, a) * cross(p, q, b) <= 0.0 && cross(a, b, p) * cross(a, b, q) <= 0.0 {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                best = (d, i);
+            }
+        }
+        let (i, r) = (best.1, ring[best.1]);
+        let q = at[r];
+        let l = ((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1)).sqrt().max(1.0e-30);
+        // To the left of the way from the ring to the hole.
+        let (lx, ly) = (-(p.1 - q.1) / l * hair, (p.0 - q.0) / l * hair);
+        let first = at.len();
+        for j in 0..h.len() {
+            let w = wide(h[(k + j) % h.len()]);
+            at.push(if j == 0 { (w.0 + lx, w.1 + ly) } else { w });
+            out_at.push(h[(k + j) % h.len()]);
+        }
+        at.push((p.0 - lx, p.1 - ly));
+        out_at.push(h[k]);
+        at.push((q.0 - lx, q.1 - ly));
+        out_at.push(out_at[r]);
+        at[r] = (q.0 + lx, q.1 + ly);
+        let way: Vec<usize> = (first..first + h.len() + 2).collect();
+        let after = i + 1;
+        ring.splice(after..after, way);
+    }
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    let mut idle = 0usize;
+    while ring.len() > 3 {
+        let n = ring.len();
+        let i = from % n;
+        let (ia, ib, ic) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+        let (a, b, c) = (at[ia], at[ib], at[ic]);
+        let turn = cross(a, b, c);
+        let mut ear = turn > 0.0;
+        if ear {
+            for &r in ring.iter() {
+                if r == ia || r == ib || r == ic {
+                    continue;
+                }
+                let p = at[r];
+                if cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0 {
+                    ear = false;
+                    break;
+                }
+            }
+        }
+        if ear || idle > n {
+            if turn > 1.0e-13 {
+                out.push([ia, ib, ic]);
+            }
+            ring.remove(i);
+            idle = 0;
+            // On from the next but one, so that the triangles don't all hang on one corner.
+            from = i + 1;
+        } else {
+            from = i + 1;
+            idle += 1;
+        }
+    }
+    if ring.len() == 3 {
+        out.push([ring[0], ring[1], ring[2]]);
+    }
+    (out_at, out)
+}
+
+/// The walls between two outlines of the same number of points, one at a height `lo` and one at `hi`. Where the
+/// outline bends gently the wall is smooth, and at a corner it has an edge. `slope` is how much the wall looks up.
+fn wall(m: &mut Mesh, s: &Bench, low: &[P2], high: &[P2], lo: f32, hi: f32, slope: f32, stuff: Stuff) {
+    let n = low.len();
+    let flat = (1.0 - slope * slope).max(0.0).sqrt();
+    let way = |i: usize| -> P2 {
+        let (a, b) = (low[i % n], low[(i + 1) % n]);
+        let (c, d) = (high[i % n], high[(i + 1) % n]);
+        let (x, y) = (b.0 - a.0 + d.0 - c.0, b.1 - a.1 + d.1 - c.1);
+        let l = (x * x + y * y).sqrt().max(1e-12);
+        (y / l, -x / l)
+    };
+    let mut along = 0.0f32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (before, here, after) = (way(i + n - 1), way(i), way(i + 1));
+        let mix = |a: P2, b: P2| -> P2 {
+            if a.0 * b.0 + a.1 * b.1 > 0.82 {
+                let (x, y) = (a.0 + b.0, a.1 + b.1);
+                let l = (x * x + y * y).sqrt().max(1e-12);
+                (x / l, y / l)
+            } else {
+                here
+            }
+        };
+        let (p, q) = (mix(before, here), mix(here, after));
+        let normal = |w: P2| (s.a * (w.0 * flat) + s.b * (w.1 * flat) + s.c * slope).unit();
+        let long = ((low[j].0 - low[i].0).powi(2) + (low[j].1 - low[i].1).powi(2)).sqrt();
+        let a = m.vertex(s.to(low[i].0, low[i].1, lo), normal(p), along, lo);
+        let b = m.vertex(s.to(low[j].0, low[j].1, lo), normal(q), along + long, lo);
+        let c = m.vertex(s.to(high[j].0, high[j].1, hi), normal(q), along + long, hi);
+        let d = m.vertex(s.to(high[i].0, high[i].1, hi), normal(p), along, hi);
+        m.face(a, b, c, stuff);
+        m.face(a, c, d, stuff);
+        along += long;
+    }
+}
+
+/// Saws a plate to an outline with holes, from the height `lo` to `hi`, and bevels every edge by `bevel`.
+pub fn cut(m: &mut Mesh, s: &Bench, outer: &[P2], holes: &[Vec<P2>], lo: f32, hi: f32, bevel: f32, k: Skins) {
+    cut2(m, s, outer, holes, lo, hi, (bevel, bevel), k)
+}
+
+/// The same with one bevel for the outside and another for the holes.
+pub fn cut2(m: &mut Mesh, s: &Bench, outer: &[P2], holes: &[Vec<P2>], lo: f32, hi: f32, bevels: (f32, f32), k: Skins) {
+    let outer = turned_left(outer);
+    let small = inset(&outer, bevels.0);
+    let holes: Vec<Vec<P2>> = holes.iter().map(|h| turned_left(h)).collect();
+    let wide: Vec<Vec<P2>> = holes.iter().map(|h| inset(h, -bevels.1)).collect();
+    let (at, tris) = triangles(&small, &wide);
+    // The triangles must cover the face, no more and no less.
+    let want = area(&small) - wide.iter().map(|h| area(h)).sum::<f32>();
+    let have = tris.iter().map(|t| cross(at[t[0]], at[t[1]], at[t[2]])).sum::<f32>();
+    if (want - have).abs() > 2.0e-3 * want.abs() {
+        eprintln!("a plate of {} corners and {} holes is cut wrong: {have} for {want}", outer.len(), holes.len());
+    }
+    for (c, up) in [(hi, true), (lo, false)] {
+        let n = if up { s.c } else { -s.c };
+        let first = m.at.len() as u32;
+        for p in &at {
+            m.vertex(s.to(p.0, p.1, c), n, p.0, p.1);
+        }
+        for t in &tris {
+            let (a, b, c) = (first + t[0] as u32, first + t[1] as u32, first + t[2] as u32);
+            if up { m.face(a, b, c, k.face) } else { m.face(a, c, b, k.face) }
+        }
+    }
+    let half = 0.5f32.sqrt();
+    let mut rim = |full: &[P2], less: &[P2], flip: bool, bevel: f32| {
+        // A hole goes round the other way, so that its wall looks inward.
+        let order = |p: &[P2]| -> Vec<P2> {
+            let mut v = p.to_vec();
+            if flip {
+                v.reverse();
+            }
+            v
+        };
+        let (full, less) = (order(full), order(less));
+        if bevel > 0.0 {
+            wall(m, s, &less, &full, lo, lo + bevel, -half, k.edge);
+            wall(m, s, &full, &less, hi - bevel, hi, half, k.edge);
+        }
+        wall(m, s, &full, &full, lo + bevel, hi - bevel, 0.0, k.side);
+    };
+    rim(&outer, &small, false, bevels.0);
+    for (h, w) in holes.iter().zip(wide.iter()) {
+        rim(h, w, true, bevels.1);
+    }
+}
+
+/// Turns a profile of (radius, place along) about the way `axis` through `at`. Each stretch is smooth around and has an
+/// edge at either end. The profile goes along the axis for an outside.
+pub fn lathe(m: &mut Mesh, at: V3, axis: V3, profile: &[P2], sides: usize, stuff: Stuff) {
+    let f = maths::Frame::about(axis);
+    for w in profile.windows(2) {
+        let ((r0, h0), (r1, h1)) = (w[0], w[1]);
+        let (dr, dh) = (r1 - r0, h1 - h0);
+        let l = (dr * dr + dh * dh).sqrt();
+        if l < 1e-9 {
+            continue;
+        }
+        let (nr, nh) = (dh / l, -dr / l);
+        let first = m.at.len() as u32;
+        for i in 0..=sides {
+            let a = i as f32 / sides as f32 * TAU;
+            let out = f.s * a.cos() + f.t * a.sin();
+            let n = out * nr + axis * nh;
+            m.vertex(at + out * r0 + axis * h0, n, i as f32 / sides as f32, 0.0);
+            m.vertex(at + out * r1 + axis * h1, n, i as f32 / sides as f32, 1.0);
+        }
+        for i in 0..sides as u32 {
+            let a = first + 2 * i;
+            if r0 > 1e-7 {
+                m.face(a, a + 2, a + 1, stuff);
+            }
+            if r1 > 1e-7 {
+                m.face(a + 1, a + 2, a + 3, stuff);
+            }
+        }
+    }
+}
+
+/// A smooth profile through a few points, for what a hand has rounded off.
+pub fn soft(points: &[P2], per: usize) -> Vec<P2> {
+    let p: Vec<V3> = points.iter().map(|p| v3(p.0, p.1, 0.0)).collect();
+    craft::mesh::smooth_path(&p, per).iter().map(|p| (p.x, p.y)).collect()
+}
+
+/// Turns a rounded profile, smooth both ways.
+pub fn turned(m: &mut Mesh, at: V3, axis: V3, profile: &[P2], sides: usize, stuff: Stuff) {
+    let f = maths::Frame::about(axis);
+    let n = profile.len();
+    let first = m.at.len() as u32;
+    for (j, p) in profile.iter().enumerate() {
+        let (a, b) = (profile[j.saturating_sub(1)], profile[(j + 1).min(n - 1)]);
+        let (dr, dh) = (b.0 - a.0, b.1 - a.1);
+        let l = (dr * dr + dh * dh).sqrt().max(1e-12);
+        for i in 0..=sides {
+            let t = i as f32 / sides as f32 * TAU;
+            let out = f.s * t.cos() + f.t * t.sin();
+            m.vertex(at + out * p.0 + axis * p.1, (out * (dh / l) - axis * (dr / l)).unit(), i as f32 / sides as f32, j as f32);
+        }
+    }
+    let row = sides as u32 + 1;
+    for j in 0..n as u32 - 1 {
+        for i in 0..sides as u32 {
+            let a = first + j * row + i;
+            m.face(a, a + 1, a + row, stuff);
+            m.face(a + 1, a + row + 1, a + row, stuff);
+        }
+    }
+}
+
+pub fn circle(x: f32, y: f32, r: f32, n: usize) -> Vec<P2> {
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * TAU;
+            (x + r * a.cos(), y + r * a.sin())
+        })
+        .collect()
+}
+
+/// A window between two circles and two spokes, with its corners rounded: from the angle `a0` to `a1`, less half a
+/// spoke's width at either side.
+pub fn window(r0: f32, r1: f32, a0: f32, a1: f32, spoke: f32, round: f32) -> Vec<P2> {
+    let mut out = Vec::new();
+    let steps = (((a1 - a0) * r1 / 0.02) as usize).clamp(6, 60);
+    let edge = |r: f32| (spoke * 0.5 / r).min(1.0).asin();
+    let corner = |out: &mut Vec<P2>, r: f32, a: f32, dr: f32, da: f32, first_r: bool| {
+        // A quarter round between a spoke and a circle.
+        for i in 0..=5 {
+            let t = i as f32 / 5.0 * PI * 0.5;
+            let (p, q) = if first_r { (1.0 - t.sin(), 1.0 - t.cos()) } else { (1.0 - t.cos(), 1.0 - t.sin()) };
+            let (rr, aa) = (r + dr * round * p, a + da * round * q / r);
+            out.push((rr * aa.cos(), rr * aa.sin()));
+        }
+    };
+    let (l0, l1) = (a0 + edge(r0), a1 - edge(r0));
+    let (o0, o1) = (a0 + edge(r1), a1 - edge(r1));
+    corner(&mut out, r0, l0, 1.0, 1.0, true);
+    // Now at the start of the inner circle; it goes on to the far spoke.
+    let (s, e) = (l0 + round / r0, l1 - round / r0);
+    for i in 1..steps {
+        let a = s + (e - s) * i as f32 / steps as f32;
+        out.push((r0 * a.cos(), r0 * a.sin()));
+    }
+    corner(&mut out, r0, l1, 1.0, -1.0, false);
+    // Out along the spoke, and back along the outer circle.
+    corner(&mut out, r1, o1, -1.0, -1.0, true);
+    let (s, e) = (o1 - round / r1, o0 + round / r1);
+    for i in 1..steps {
+        let a = s + (e - s) * i as f32 / steps as f32;
+        out.push((r1 * a.cos(), r1 * a.sin()));
+    }
+    corner(&mut out, r1, o0, -1.0, 1.0, false);
+    out
+}
+
+/// The outline of a wheel with involute teeth at twenty degrees. The middle of tooth nought lies along `a`.
+pub fn involute(teeth: usize, module: f32) -> Vec<P2> {
+    let z = teeth as f32;
+    let r = z * module * 0.5;
+    let press = 20.0f32.to_radians();
+    let base = r * press.cos();
+    let (tip, root) = (r + module * 0.94, r - module * 1.22);
+    let inv = |a: f32| a.tan() - a;
+    // Half a tooth at the pitch circle, with a little play.
+    let half = PI / (2.0 * z) * 0.965;
+    let at = |rho: f32| -> f32 {
+        let c = (base / rho.max(base)).min(1.0);
+        half + inv(press) - inv(c.acos())
+    };
+    let low = root.max(base);
+    let mut out = Vec::new();
+    for k in 0..teeth {
+        let mid = k as f32 / z * TAU;
+        let gap = PI / z;
+        let mut put = |rho: f32, a: f32| out.push((rho * (mid + a).cos(), rho * (mid + a).sin()));
+        let foot = at(low);
+        // Up the first flank from the root, over the tip and down.
+        put(root, -(gap + foot) * 0.5 - (gap - foot) * 0.18);
+        put(root + module * 0.10, -foot - module * 0.10 / r);
+        let steps = 5;
+        for i in 0..=steps {
+            let rho = low + (tip - low) * i as f32 / steps as f32;
+            put(rho, -at(rho));
+        }
+        for i in (0..=steps).rev() {
+            let rho = low + (tip - low) * i as f32 / steps as f32;
+            put(rho, at(rho));
+        }
+        put(root + module * 0.10, foot + module * 0.10 / r);
+        put(root, (gap + foot) * 0.5 + (gap - foot) * 0.18);
+    }
+    out
+}
+
+/// The turn of a wheel that meshes with another. `from` is the other's turn, `way` the direction from the other's
+/// middle to this one's, and the counts are the other's teeth and this one's.
+pub fn mesh(from: f32, way: f32, teeth: usize, own: usize) -> f32 {
+    way + PI - (teeth as f32 / own as f32) * (from - way) - PI / own as f32
+}
+
+/// Outlines of the shape where `f` is below nought, walked from cell to cell of a grid: the outsides go round to the
+/// left, and the holes to the right.
+pub fn outline(lo: P2, hi: P2, cell: f32, f: impl Fn(f32, f32) -> f32) -> (Vec<P2>, Vec<Vec<P2>>) {
+    let (nx, ny) = (((hi.0 - lo.0) / cell) as usize + 1, ((hi.1 - lo.1) / cell) as usize + 1);
+    let at = |i: usize, j: usize| (lo.0 + i as f32 * cell, lo.1 + j as f32 * cell);
+    let mut v = vec![0.0f32; (nx + 1) * (ny + 1)];
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let p = at(i, j);
+            let e = i == 0 || j == 0 || i == nx || j == ny;
+            v[j * (nx + 1) + i] = if e { 1.0 } else { f(p.0, p.1) };
+        }
+    }
+    let val = |i: usize, j: usize| v[j * (nx + 1) + i];
+    // Each crossed edge of the grid is a point: the flat ones first, then the upright ones.
+    let flat = |i: usize, j: usize| 2 * (j * (nx + 1) + i);
+    let tall = |i: usize, j: usize| 2 * (j * (nx + 1) + i) + 1;
+    let point = |e: usize| -> P2 {
+        let (i, j) = ((e / 2) % (nx + 1), (e / 2) / (nx + 1));
+        let (k, l) = if e % 2 == 0 { (i + 1, j) } else { (i, j + 1) };
+        let (a, b) = (val(i, j), val(k, l));
+        let t = maths::clamp(a / (a - b), 0.02, 0.98);
+        let (p, q) = (at(i, j), at(k, l));
+        (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t)
+    };
+    let none = usize::MAX;
+    let mut next = vec![none; 2 * (nx + 1) * (ny + 1)];
+    for j in 0..ny {
+        for i in 0..nx {
+            let c = [val(i, j) < 0.0, val(i + 1, j) < 0.0, val(i + 1, j + 1) < 0.0, val(i, j + 1) < 0.0];
+            let e = [flat(i, j), tall(i + 1, j), flat(i, j + 1), tall(i, j)];
+            // From where the edge of the shape comes in to where it goes out, with the inside on the left.
+            for k in 0..4 {
+                if !c[k] && c[(k + 1) % 4] {
+                    // In on side k; out on the next side, going round, where the corners go from in to out.
+                    let mut q = (k + 1) % 4;
+                    while !(c[q] && !c[(q + 1) % 4]) {
+                        q = (q + 1) % 4;
+                    }
+                    next[e[q]] = e[k];
+                }
+            }
+        }
+    }
+    let mut outer: Vec<P2> = Vec::new();
+    let mut holes = Vec::new();
+    for s in 0..next.len() {
+        if next[s] == none {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut e = s;
+        while next[e] != none {
+            path.push(point(e));
+            let n = next[e];
+            next[e] = none;
+            e = n;
+        }
+        // The grid's own steps are ironed out.
+        for _ in 0..3 {
+            let n = path.len();
+            let old = path.clone();
+            for i in 0..n {
+                let (a, b, c) = (old[(i + n - 1) % n], old[i], old[(i + 1) % n]);
+                path[i] = (0.25 * a.0 + 0.5 * b.0 + 0.25 * c.0, 0.25 * a.1 + 0.5 * b.1 + 0.25 * c.1);
+            }
+        }
+        let path = thin(&path, cell * 0.05);
+        if path.len() < 6 {
+            continue;
+        }
+        if area(&path).abs() > area(&outer).abs() {
+            if !outer.is_empty() {
+                holes.push(std::mem::take(&mut outer));
+            }
+            outer = path;
+        } else {
+            holes.push(path);
+        }
+    }
+    (turned_left(&outer), holes)
+}
+
+/// Leaves out the points that lie all but on the line between those kept.
+fn thin(p: &[P2], off: f32) -> Vec<P2> {
+    let n = p.len();
+    let mut out: Vec<P2> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(p[i]);
+        let mut j = i + 2;
+        'on: while j < n && j < i + 9 {
+            let (a, b) = (p[i], p[j]);
+            let l = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1e-12);
+            for k in i + 1..j {
+                if cross(a, b, p[k]).abs() / l > off {
+                    break 'on;
+                }
+            }
+            j += 1;
+        }
+        i = j - 1;
+    }
+    out
+}

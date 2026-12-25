@@ -1,0 +1,1197 @@
+//! The folk of the film: a small apricot bear with an orange bow tie, drawn once by hand and here made of felted wool,
+//! with its lantern, the paper lanterns that go up into the sky, and
+//! the painted dolls that skate on the lake.
+
+use craft::blob::{ball, both, egg, melt, rod, wrap};
+use craft::kinds::*;
+use craft::mesh::{smooth_path, Mesh, Stuff, CAPPED, PIPE, SHEET};
+use craft::Lamp;
+use maths::{fbm, lerp, noise3, sat, step, v3, Dice, Pose, PI, TAU, V3};
+
+/// How tall the bear stands. Its parts are worked out in this measure.
+pub const TALL: f32 = 0.105;
+
+/// Wool of each colour. A single fibre has the same number and a hundred more.
+const HAIR: u16 = 100;
+const APRICOT: u16 = 14;
+const CREAM: u16 = 11;
+const THREAD: u16 = 5;
+/// Embroidery and the bow tie.
+const ORANGE: u16 = 33;
+
+const fn felt(tag: u16) -> Stuff {
+    Stuff { kind: FELT, tag }
+}
+
+#[inline(always)]
+fn h(x: f32, y: f32, z: f32) -> V3 {
+    v3(x, y, z) * TALL
+}
+
+/// How finely the bear is made: how many times as many fibres grow on it as usual, how thick they are, and whether they
+/// curl.
+#[derive(Clone, Copy)]
+struct Care {
+    hair: f32,
+    thick: f32,
+    curl: bool,
+}
+
+const USUAL: Care = Care { hair: 1.0, thick: 1.0, curl: false };
+/// For what a lens comes close to, and for what is beside that.
+const CLOSE: Care = Care { hair: 2.6, thick: 0.52, curl: true };
+const BESIDE: Care = Care { hair: 1.8, thick: 0.62, curl: false };
+
+/// One fibre: a ribbon as wide as `wide` that bends once, or twice if it curls, and ends in a point. Its normals are
+/// those of the wool about it.
+fn fibre(m: &mut Mesh, p: V3, n: V3, way: V3, long: f32, wide: f32, tag: u16, curl: bool, dice: &mut Dice) {
+    let any = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0));
+    let rise = dice.between(0.20, 0.85);
+    let d0 = (n * rise + way * dice.between(0.3, 1.0) + any * 0.60).unit();
+    let any = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0));
+    let d1 = (d0 + way * 0.6 - n * 0.55 + any * 0.95).unit();
+    let side = {
+        let s = d0.cross(n);
+        if s.length2() < 1e-4 { d0.cross(any).unit() } else { s.unit() }
+    };
+    let tone = dice.unit();
+    let w = side * (wide * 0.5);
+    let lean = (n + d0 * 0.35).unit();
+    if curl {
+        let any = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0));
+        let d2 = (d1 + way * 0.2 - n * 0.25 + any * 1.2).unit();
+        let b = p + d0 * (long * 0.36);
+        let c = b + d1 * (long * 0.34);
+        let ids = [
+            m.vertex(p - w, n, 0.0, tone),
+            m.vertex(p + w, n, 0.0, tone),
+            m.vertex(b + w * 0.9, lean, 0.36, tone),
+            m.vertex(b - w * 0.9, lean, 0.36, tone),
+            m.vertex(c + w * 0.65, lean, 0.70, tone),
+            m.vertex(c - w * 0.65, lean, 0.70, tone),
+            m.vertex(c + d2 * (long * 0.30), lean, 1.0, tone),
+        ];
+        let s = felt(tag);
+        for [i, j, k] in [[0usize, 1usize, 2usize], [0, 2, 3], [3, 2, 4], [3, 4, 5], [5, 4, 6]] {
+            m.face(ids[i], ids[j], ids[k], s);
+        }
+        return;
+    }
+    let (a, b, c) = (p, p + d0 * (long * 0.52), p + d0 * (long * 0.52) + d1 * (long * 0.48));
+    let ids = [
+        m.vertex(a - w, n, 0.0, tone),
+        m.vertex(a + w, n, 0.0, tone),
+        m.vertex(b + w * 0.8, lean, 0.52, tone),
+        m.vertex(b - w * 0.8, lean, 0.52, tone),
+        m.vertex(c, lean, 1.0, tone),
+    ];
+    let s = felt(tag);
+    m.face(ids[0], ids[1], ids[2], s);
+    m.face(ids[0], ids[2], ids[3], s);
+    m.face(ids[3], ids[2], ids[4], s);
+}
+
+/// Grows about `count` fibres on the wool from triangle `first` on. `lay` says which way they lie at a spot and how long
+/// they are, or that there are none.
+fn fur(m: &mut Mesh, first: usize, count: usize, care: Care, dice: &mut Dice, lay: impl Fn(V3, V3) -> Option<(V3, f32)>) {
+    let last = m.tri.len();
+    let corners = |m: &Mesh, t: usize| {
+        let i = m.tri[t];
+        [m.at[i[0] as usize], m.at[i[1] as usize], m.at[i[2] as usize]]
+    };
+    let mut area = 0.0f32;
+    for t in first..last {
+        let [a, b, c] = corners(m, t);
+        area += (b - a).cross(c - a).length() * 0.5;
+    }
+    let per = count as f32 * care.hair / area.max(1e-12);
+    for t in first..last {
+        let stuff = m.stuff[t];
+        if stuff.kind != FELT {
+            continue;
+        }
+        let i = m.tri[t];
+        let [a, b, c] = corners(m, t);
+        let (na, nb, nc) = (m.n[i[0] as usize], m.n[i[1] as usize], m.n[i[2] as usize]);
+        let k = ((b - a).cross(c - a).length() * 0.5 * per + dice.unit()) as usize;
+        for _ in 0..k {
+            let (mut u, mut v) = (dice.unit(), dice.unit());
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            let p = a + (b - a) * u + (c - a) * v;
+            let n = (na * (1.0 - u - v) + nb * u + nc * v).unit();
+            if let Some((way, long)) = lay(p, n) {
+                let way = way - n * way.dot(n);
+                let l = long * dice.between(0.55, 1.25);
+                fibre(m, p - n * (l * 0.10), n, way, l, TALL * 0.00160 * care.thick * dice.between(0.7, 1.3), stuff.tag + HAIR, care.curl, dice);
+            }
+        }
+    }
+}
+
+/// How wool swirls that was laid by hand.
+fn swirl(p: V3) -> V3 {
+    let q = p * (7.5 / TALL);
+    v3(noise3(q), noise3(q + V3::all(17.0)), noise3(q + V3::all(41.0)))
+}
+
+// ---------------------------------------------------------------- the bear
+
+const NECK: V3 = v3(0.0, 0.535, -0.005);
+const SHOULDER: V3 = v3(0.176, 0.478, 0.002);
+const HIP: V3 = v3(0.098, 0.205, 0.0);
+const ELBOW: V3 = v3(0.232, 0.362, 0.012);
+const PAW: V3 = v3(0.256, 0.262, 0.030);
+const EYE_AT: (f32, f32) = (0.114, 0.722);
+const EYE_R: f32 = 0.0330;
+
+/// The same on both sides.
+#[inline(always)]
+fn fold(p: V3) -> V3 {
+    v3(p.x.abs(), p.y, p.z)
+}
+
+/// Dents that the needle leaves.
+fn dents(p: V3) -> f32 {
+    0.0040 * noise3(p * 9.0) + 0.0022 * noise3(p * 23.0) + 0.0010 * noise3(p * 55.0)
+}
+
+/// Wide and low, with full cheeks, and a flat muzzle.
+fn skull(p: V3) -> f32 {
+    let q = fold(p);
+    let round = egg(q, v3(0.0, 0.752, -0.010), v3(0.250, 0.188, 0.200));
+    let cheek = egg(q, v3(0.138, 0.672, 0.030), v3(0.148, 0.116, 0.148));
+    let snout = egg(q, v3(0.0, 0.646, 0.176), v3(0.106, 0.066, 0.058));
+    melt(melt(round, cheek, 0.08), snout, 0.024)
+}
+
+/// Where the ears sit, wide apart, and how large they are.
+const EAR: V3 = v3(0.204, 0.908, -0.012);
+const EAR_R: f32 = 0.100;
+
+/// In the ear's own measures: it is turned a little outward and forward, and looks along z.
+fn in_ear(p: V3) -> V3 {
+    (fold(p) - EAR).spin(V3::UP, -0.36).spin(v3(0.0, 0.0, 1.0), 0.46)
+}
+
+/// Back from there, on the side `hand`.
+fn from_ear(q: V3, hand: f32) -> V3 {
+    let p = q.spin(v3(0.0, 0.0, 1.0), -0.46).spin(V3::UP, 0.36) + EAR;
+    v3(p.x * hand, p.y, p.z)
+}
+
+fn ear_shape(q: V3) -> f32 {
+    let whole = egg(q, V3::ZERO, v3(EAR_R, EAR_R, 0.046));
+    let cup = egg(q, v3(0.0, -0.002, 0.064), v3(0.076, 0.076, 0.036));
+    both(whole, -cup, 0.016)
+}
+
+fn ear(p: V3) -> f32 {
+    ear_shape(in_ear(p))
+}
+
+fn eye_spot() -> V3 {
+    let mut z = 0.40f32;
+    while skull(v3(EYE_AT.0, EYE_AT.1, z)) > 0.0 && z > 0.0 {
+        z -= 0.001;
+    }
+    v3(EYE_AT.0, EYE_AT.1, z - EYE_R * 0.30)
+}
+
+fn head_shape(p: V3, eye: V3) -> f32 {
+    let d = melt(skull(p), ear(p), 0.026);
+    // A soft hollow for each eye.
+    both(d, -ball(fold(p), eye, EYE_R * 0.98), 0.016) + dents(p)
+}
+
+/// How far a place is outside the muzzle, whose wool is light.
+fn muzzle(p: V3) -> f32 {
+    egg(fold(p), v3(0.0, 0.645, 0.190), v3(0.108, 0.067, 0.090))
+}
+
+/// The wool of the head by place.
+fn head_wool(p: V3) -> u16 {
+    if muzzle(p) + 0.003 * noise3(p * 40.0) < 0.0 { CREAM } else { APRICOT }
+}
+
+fn head(care: Care, dice: &mut Dice) -> Mesh {
+    let mut m = Mesh::new();
+    let eye = eye_spot();
+    let k = 1.0 / TALL;
+    wrap(&mut m, h(-0.36, 0.50, -0.25), h(0.36, 1.06, 0.30), TALL * 0.0068, |p| head_shape(p * k, eye) * TALL, |p| felt(head_wool(p * k)));
+    let last = m.tri.len();
+    let nose = v3(0.0, 0.684, 0.244);
+    fur(&mut m, 0, 72_000, care, dice, |p, n| {
+        let q = p * k;
+        let bead = ball(fold(q), eye, EYE_R);
+        if bead < 0.004 {
+            return None;
+        }
+        let mouth = (q - nose).length();
+        // It lies away from the nose, and shorter about the face.
+        let flow = (q - v3(0.0, 0.670, 0.300)).unit() + swirl(p) * 1.1 - V3::UP * 0.15;
+        // Short on the muzzle and in the ears, where there is needlework.
+        let e = in_ear(q);
+        let sewn = step(0.084, 0.064, (e.x * e.x + e.y * e.y).sqrt()) * step(0.0, 0.012, e.z);
+        let long = lerp(0.010, 0.021, step(0.08, 0.24, mouth)) * lerp(0.45, 1.0, step(0.0, 0.05, bead)) * lerp(1.0, 0.36, sewn);
+        if n.y < -0.85 && q.y < 0.56 {
+            return None;
+        }
+        Some((flow, long * TALL))
+    });
+    // A few long loose ones, which catch the light at the rim.
+    fur_loose(&mut m, last, 700, dice, |p| {
+        // But none across the eyes and the nose.
+        let q = fold(p * k);
+        let e = in_ear(q);
+        (q.z < 0.05 || q.x > 0.215 || q.y > 0.84 || q.y < 0.57) && (e.x * e.x + e.y * e.y).sqrt() > 0.082
+    });
+    for side in [-1.0f32, 1.0] {
+        m.ball(h(side * eye.x, eye.y, eye.z), EYE_R * TALL, Stuff { kind: EYE, tag: 1 });
+    }
+    face(&mut m);
+    m
+}
+
+/// Long stray fibres on the wool of the triangles before `last`, where `here` lets them.
+fn fur_loose(m: &mut Mesh, last: usize, count: usize, dice: &mut Dice, here: impl Fn(V3) -> bool) {
+    for _ in 0..count {
+        let t = ((dice.unit() * last as f32) as usize).min(last - 1);
+        if m.stuff[t].kind != FELT {
+            continue;
+        }
+        let i = m.tri[t];
+        let p = (m.at[i[0] as usize] + m.at[i[1] as usize] + m.at[i[2] as usize]) * (1.0 / 3.0);
+        if !here(p) {
+            continue;
+        }
+        let n = m.n[i[0] as usize];
+        let way = swirl(p * 1.7) * 2.0;
+        let long = TALL * dice.between(0.030, 0.056);
+        fibre(m, p, n, way - n * way.dot(n), long, TALL * 0.0009, m.stuff[t].tag + HAIR, true, dice);
+    }
+}
+
+/// The first spot of the head that a needle meets which comes from the front at (x, y).
+fn front(x: f32, y: f32) -> V3 {
+    let mut z = 0.42f32;
+    for _ in 0..60 {
+        let d = skull(v3(x, y, z));
+        if d < 0.0004 {
+            break;
+        }
+        z -= d.max(0.0006) * 0.8;
+    }
+    v3(x, y, z)
+}
+
+/// Nose and mouth in black thread: a small round nose high on the muzzle, and a long calm mouth that turns up at one end.
+/// In each ear is a curl of orange.
+fn face(m: &mut Mesh) {
+    let black = felt(THREAD);
+    let (cx, cy) = (0.0f32, 0.684f32);
+    let pad = front(cx, cy);
+    m.lump(pad * TALL, 26, 16, black, |d| h(d.x * 0.0310, d.y * 0.0195, d.z * 0.0150));
+    let wound: Vec<V3> = (0..=90)
+        .map(|i| i as f32 / 90.0)
+        .map(|t| {
+            let (r, a) = (1.0 - 0.86 * t, 0.4 + t * 4.3 * TAU);
+            let (x, y) = (r * 0.0305 * a.cos(), r * 0.0190 * a.sin());
+            (front(cx + x, cy + y) + v3(0.0, 0.0, 0.0150 * (1.0 - r * r * 0.92).max(0.0).sqrt() + 0.0010)) * TALL
+        })
+        .collect();
+    m.pipe(&wound, 6, CAPPED, black, |_, _| TALL * 0.0029);
+    let mouth = [(-0.0690f32, 0.6215f32), (-0.0400, 0.6245), (-0.0050, 0.6262), (0.0300, 0.6248), (0.0560, 0.6235), (0.0675, 0.6262), (0.0700, 0.6345)];
+    let path: Vec<V3> = mouth.iter().map(|(x, y)| (front(*x, *y) + v3(0.0, 0.0, 0.0046)) * TALL).collect();
+    m.pipe(&smooth_path(&path, 8), 7, CAPPED, black, |_, _| TALL * 0.0042);
+    for hand in [-1.0f32, 1.0] {
+        let curl: Vec<V3> = (0..=110)
+            .map(|i| i as f32 / 110.0)
+            .map(|t| {
+                let (r, a) = (lerp(1.0, 0.22, t.powf(0.8)), 2.2 + t * 2.75 * TAU);
+                // The curls lean outward, and no turn lies quite true.
+                let (x, y) = (0.0500 * r * a.cos() + 0.0038 * (t * 9.0).sin(), 0.0345 * r * a.sin() + 0.0032 * (t * 13.0).cos());
+                let (s, c) = (0.50f32).sin_cos();
+                let (x, y) = (x * c - y * s, x * s + y * c + 0.004);
+                let mut z = 0.07f32;
+                for _ in 0..40 {
+                    let d = ear_shape(v3(x, y, z));
+                    if d < 0.0004 {
+                        break;
+                    }
+                    z -= d.max(0.0005) * 0.8;
+                }
+                from_ear(v3(x, y, z + 0.0075), hand) * TALL
+            })
+            .collect();
+        m.pipe(&curl, 7, CAPPED, felt(ORANGE), |_, _| TALL * 0.0052);
+    }
+}
+
+/// Lids for both eyes, about the line through their middles: they turn down over the beads.
+fn lids(care: Care, dice: &mut Dice) -> Mesh {
+    let mut m = Mesh::new();
+    let eye = eye_spot();
+    for side in [-1.0f32, 1.0] {
+        let at = h(side * eye.x, eye.y, eye.z);
+        let first = m.tri.len();
+        m.sheet(26, 12, craft::SHEET, felt(APRICOT), |u, v| {
+            // A quarter of a shell, from the back over the top.
+            let (a, b) = (lerp(PI, 0.0, u), lerp(-0.10, 1.50, v));
+            let r = EYE_R * TALL * 1.075;
+            at + v3(a.cos(), a.sin() * b.sin(), a.sin() * b.cos() * -1.0) * r
+        });
+        fur(&mut m, first, 900, care, dice, |p, _| Some((swirl(p) + v3(0.0, 0.0, 1.0), TALL * 0.013)));
+    }
+    m
+}
+
+fn trunk(p: V3) -> f32 {
+    let q = fold(p);
+    let chest = egg(q, v3(0.0, 0.405, -0.004), v3(0.188, 0.180, 0.156));
+    let belly = egg(q, v3(0.0, 0.302, 0.022), v3(0.224, 0.180, 0.194));
+    let seat = egg(q, v3(0.080, 0.215, -0.030), v3(0.124, 0.102, 0.130));
+    let tail = ball(p, v3(0.0, 0.230, -0.172), 0.044);
+    let d = melt(melt(chest, belly, 0.10), seat, 0.07);
+    melt(d, tail, 0.012)
+}
+
+/// The body. A bear on its way has a knapsack.
+fn torso(care: Care, packed: bool, dice: &mut Dice) -> Mesh {
+    let mut m = Mesh::new();
+    let k = 1.0 / TALL;
+    wrap(
+        &mut m,
+        h(-0.27, 0.09, -0.25),
+        h(0.27, 0.61, 0.25),
+        TALL * 0.0078,
+        |p| {
+            let q = p * k;
+            // The seam where the two halves were sewn together.
+            let seam = 0.0055 * (-(q.x * q.x) / (0.0075 * 0.0075)).exp();
+            (trunk(q) + dents(q) + if q.z > 0.0 { seam } else { 0.0 }) * TALL
+        },
+        |_| felt(APRICOT),
+    );
+    let last = m.tri.len();
+    fur(&mut m, 0, 32_000, care, dice, |p, n| {
+        // None grows where the head hides it.
+        if p.y * k > 0.56 {
+            return None;
+        }
+        if n.y > 0.75 && p.y * k > 0.55 {
+            return None;
+        }
+        // Nor under the knapsack.
+        if packed && p.z * k < -0.10 && p.x.abs() * k < 0.074 && p.y * k > 0.29 && p.y * k < 0.42 {
+            return None;
+        }
+        Some((v3(0.0, -1.0, 0.1) + swirl(p) * 1.2, TALL * 0.023))
+    });
+    fur_loose(&mut m, last, 450, dice, |_| true);
+    // Stitches across the seam.
+    for i in 0..6 {
+        let y = lerp(0.245, 0.425, i as f32 / 5.0);
+        let mut z = 0.30f32;
+        while trunk(v3(0.0, y, z)) > 0.0 {
+            z -= 0.001;
+        }
+        let a = 0.12 * noise3(v3(i as f32 * 3.1, 0.5, 0.0));
+        let path = [h(-0.0165, y - 0.004 + 0.010 * a, z - 0.0005), h(-0.006, y - 0.001, z + 0.0050), h(0.006, y + 0.001, z + 0.0050), h(0.0165, y + 0.004 - 0.010 * a, z - 0.0005)];
+        m.pipe(&smooth_path(&path, 4), 6, CAPPED, felt(ORANGE), |_, _| TALL * 0.0030);
+    }
+    if packed {
+        knapsack(&mut m);
+    }
+    m
+}
+
+/// A flat band that lies on something: its middle line, and the way out at each of its points.
+fn band(m: &mut Mesh, path: &[(V3, V3)], wide: f32, thick: f32, stuff: Stuff) {
+    let n = path.len() - 1;
+    m.sheet(12, n, CAPPED, stuff, |u, v| {
+        let j = ((v * n as f32 + 0.5) as usize).min(n);
+        let (p, out) = path[j];
+        let d = (path[(j + 1).min(n)].0 - path[j.max(1) - 1].0).unit();
+        let side = d.cross(out).unit();
+        let a = u * TAU;
+        let sq = |x: f32| x.signum() * x.abs().powf(0.6);
+        p + side * (sq(a.cos()) * wide) + out * (sq(a.sin()) * thick)
+    });
+}
+
+/// The spot on the trunk nearest to `p`, `off` over its wool, and the way out there.
+fn onto(p: V3, off: f32) -> (V3, V3) {
+    let way = |q: V3| -> V3 {
+        let e = 0.002f32;
+        let d = |a: V3| trunk(q + a * e) - trunk(q - a * e);
+        v3(d(X), d(V3::UP), d(Z)).unit()
+    };
+    let mut q = p;
+    for _ in 0..14 {
+        q = q - way(q) * (trunk(q) - off);
+    }
+    (q, way(q))
+}
+
+/// What it carries on its back: a small knapsack of green felt, and on that its paper lantern, rolled up and tied with
+/// red ribbon.
+fn knapsack(m: &mut Mesh) {
+    let (green, thread, hide, brass) = (felt(24), felt(23), Stuff { kind: LEATHER, tag: 1 }, Stuff { kind: BRASS, tag: 1 });
+    let mid = v3(0.0, 0.350, -0.196);
+    let (a, b, c) = (0.084f32, 0.078f32, 0.050f32);
+    // A soft box, fuller below.
+    m.lump(mid * TALL, 52, 30, green, |d| {
+        let k = ((d.x / a).abs().powi(3) + (d.y / b).abs().powi(3) + (d.z / c).abs().powi(3)).powf(-1.0 / 3.0);
+        let q = d * k;
+        let full = 1.0 + 0.10 * sat(-q.y / b) + 0.035 * noise3(d * 2.6 + V3::all(5.0));
+        v3(q.x * full, q.y, q.z * full) * TALL
+    });
+    // Its skin at a height that is told as a turn, from the back over the top and down outside, `off` over the felt.
+    let skin = |x: f32, turn: f32, off: f32| -> (V3, V3) {
+        let s = (1.0 - (x / a).abs().min(0.999).powi(3)).powf(1.0 / 3.0);
+        let (y, z) = (turn.sin(), -turn.cos());
+        let r = ((y / b).abs().powi(3) + (z / c).abs().powi(3)).powf(-1.0 / 3.0) * s;
+        let full = 1.0 + 0.10 * sat(-y * r / b);
+        let out = v3(0.0, y / (b * b), z / (c * c)).unit();
+        (mid + v3(x, y * r, z * r * full) + out * off, out)
+    };
+    // The flap, which hangs lowest in the middle, with a line of stitches along its edge.
+    let low = |x: f32| lerp(-0.42, 0.10, (x / 0.078).abs().min(1.0).powi(4));
+    for off in [0.0085f32, 0.0035] {
+        m.sheet(34, 26, SHEET, green, |u, v| {
+            let x = lerp(-0.078, 0.078, u);
+            let edge = 0.0030 * step(0.90, 1.0, v);
+            skin(x, lerp(2.10, low(x), v), off - edge).0 * TALL
+        });
+    }
+    for i in 0..17 {
+        let at = |t: f32| {
+            let x = lerp(-0.072, 0.072, t);
+            skin(x * 0.985, low(x) + 0.16, 0.0100).0 * TALL
+        };
+        let t = (i as f32 + 0.5) / 17.0;
+        m.pipe(&[at(t - 0.017), at(t), at(t + 0.017)], 6, CAPPED, thread, |_, _| TALL * 0.0021);
+    }
+    // A strap down the middle, with a buckle.
+    let strap: Vec<(V3, V3)> = (0..=22).map(|i| skin(0.0, lerp(0.75, -1.25, i as f32 / 22.0), 0.0120)).map(|(p, n)| (p * TALL, n)).collect();
+    band(m, &strap, TALL * 0.0105, TALL * 0.0030, hide);
+    let (p, n) = skin(0.0, -0.30, 0.0165);
+    let up = n.cross(X).unit();
+    let up = if up.y < 0.0 { -up } else { up };
+    let ring: Vec<V3> = [(-1.0f32, -1.0f32), (0.0, -1.06), (1.0, -1.0), (1.06, 0.0), (1.0, 1.0), (0.0, 1.06), (-1.0, 1.0), (-1.06, 0.0), (-1.0, -1.0)].iter().map(|(x, y)| (p + X * (0.0150 * x) + up * (0.0125 * y)) * TALL).collect();
+    m.pipe(&ring, 8, CAPPED, brass, |_, _| TALL * 0.0027);
+    m.pipe(&[(p - up * 0.012) * TALL, (p + n * 0.002) * TALL, (p + up * 0.012) * TALL], 6, CAPPED, brass, |_, _| TALL * 0.0019);
+    // Bands close about the shoulders and back under the arms.
+    for s in [-1.0f32, 1.0] {
+        let way = [
+            v3(s * 0.050, 0.415, -0.170),
+            v3(s * 0.074, 0.470, -0.120),
+            v3(s * 0.098, 0.522, -0.055),
+            v3(s * 0.116, 0.524, 0.020),
+            v3(s * 0.132, 0.482, 0.078),
+            v3(s * 0.152, 0.430, 0.086),
+            v3(s * 0.172, 0.392, 0.050),
+            v3(s * 0.182, 0.378, -0.010),
+            v3(s * 0.165, 0.366, -0.085),
+            v3(s * 0.120, 0.340, -0.145),
+            v3(s * 0.070, 0.318, -0.175),
+        ];
+        let path: Vec<(V3, V3)> = smooth_path(&way, 6).into_iter().map(|p| onto(p, 0.0105)).map(|(p, n)| (p * TALL, n)).collect();
+        band(m, &path, TALL * 0.0115, TALL * 0.0034, hide);
+    }
+    // The paper lantern, rolled up.
+    let (y, z, r) = (0.4555f32, -0.200f32, 0.0285f32);
+    let paper = Stuff { kind: CLOTH, tag: 0 };
+    let long = 0.112f32;
+    let path: Vec<V3> = (0..=14).map(|i| h(lerp(-long, long, i as f32 / 14.0), y, z)).collect();
+    m.pipe(&path, 26, CAPPED, paper, |v, u| TALL * r * (1.0 + 0.035 * noise3(v3(v * 5.0, (u * TAU).cos() * 1.6, (u * TAU).sin() * 1.6)) + 0.020 * (u - 0.5)));
+    for s in [-1.0f32, 1.0] {
+        // At its ends one sees how it is wound.
+        let wound: Vec<V3> = (0..=70)
+            .map(|i| i as f32 / 70.0)
+            .map(|t| (t * 3.2 * TAU, lerp(0.0045, r - 0.0014, t)))
+            .map(|(a, q)| h(s * (long + 0.0008), y + q * a.cos(), z + q * a.sin()))
+            .collect();
+        m.pipe(&wound, 5, CAPPED, paper, |_, _| TALL * 0.0017);
+        let tie: Vec<(V3, V3)> = (0..=30)
+            .map(|i| i as f32 / 30.0 * TAU)
+            .map(|a| (v3(0.0, a.cos(), a.sin()), s))
+            .map(|(n, s)| ((v3(s * 0.058, y, z) + n * (r * 1.045)) * TALL, n))
+            .collect();
+        band(m, &tie, TALL * 0.0075, TALL * 0.0013, Stuff { kind: RIBBON, tag: 0 });
+        // And down to the sack.
+        let hold: Vec<(V3, V3)> = (0..=8)
+            .map(|i| i as f32 / 8.0)
+            .map(|t| (v3(s * 0.058, lerp(y - 0.010, 0.392, t), lerp(z - r * 1.02, -0.2500, t)), v3(0.0, 0.25, -0.97)))
+            .map(|(p, n)| (p * TALL, n))
+            .collect();
+        band(m, &hold, TALL * 0.0068, TALL * 0.0014, Stuff { kind: RIBBON, tag: 0 });
+    }
+}
+
+fn limb(shape: impl Fn(V3) -> f32, lo: V3, hi: V3, pad: impl Fn(V3) -> f32, count: usize, care: Care, dice: &mut Dice) -> Mesh {
+    let mut m = Mesh::new();
+    let k = 1.0 / TALL;
+    wrap(&mut m, lo * TALL, hi * TALL, TALL * 0.0072, |p| (shape(p * k) + dents(p * k + V3::all(3.0))) * TALL, |p| {
+        felt(if pad(p * k) < 0.0 { CREAM } else { APRICOT })
+    });
+    let last = m.tri.len();
+    fur(&mut m, 0, count, care, dice, |p, _| {
+        let short = step(-0.012, 0.022, pad(p * k));
+        Some((v3(0.0, -1.0, 0.05) + swirl(p) * 1.2, TALL * lerp(0.009, 0.022, short)))
+    });
+    fur_loose(&mut m, last, 150, dice, |_| true);
+    m
+}
+
+fn leg(side: f32, care: Care, dice: &mut Dice) -> Mesh {
+    let flip = move |p: V3| v3(p.x * side, p.y, p.z);
+    let sole = |q: V3| egg(q, v3(0.103, -0.012, 0.052), v3(0.060, 0.030, 0.088)) + 0.002 * noise3(q * 45.0);
+    let mut m = limb(
+        |p| {
+            let q = flip(p);
+            let thigh = rod(q, HIP, v3(0.102, 0.090, 0.006), 0.084, 0.076);
+            let foot = egg(q, v3(0.103, 0.062, 0.046), v3(0.077, 0.066, 0.112));
+            // Flat underneath, with a soft edge.
+            both(melt(thigh, foot, 0.045), -(q.y - 0.002), 0.026)
+        },
+        v3(if side > 0.0 { 0.0 } else { -0.21 }, -0.02, -0.12),
+        v3(if side > 0.0 { 0.21 } else { 0.0 }, 0.31, 0.18),
+        |p| sole(flip(p)),
+        9_800,
+        care,
+        dice,
+    );
+    // Three toes and a pad are sewn on it in orange.
+    let mut sew = |points: &[(f32, f32)]| {
+        let path: Vec<V3> = points.iter().map(|(x, z)| h((0.103 + x) * side, -0.0055, 0.052 + z)).collect();
+        m.pipe(&smooth_path(&path, 5), 6, CAPPED, felt(ORANGE), |_, _| TALL * 0.0044);
+    };
+    for (x, z) in [(-0.030f32, 0.036f32), (0.0, 0.050), (0.030, 0.036)] {
+        sew(&[(x - 0.0095, z + 0.008), (x - 0.0070, z - 0.004), (x, z - 0.008), (x + 0.0070, z - 0.004), (x + 0.0095, z + 0.008)]);
+    }
+    let ring: Vec<(f32, f32)> = (0..=18).map(|i| i as f32 / 18.0 * TAU).map(|a| (0.0250 * a.cos(), -0.030 + 0.0240 * a.sin())).collect();
+    sew(&ring);
+    m
+}
+
+fn arm(side: f32, care: Care, dice: &mut Dice) -> Mesh {
+    let flip = move |p: V3| v3(p.x * side, p.y, p.z);
+    let pad = |q: V3| egg(q, v3(0.230, 0.248, 0.050), v3(0.030, 0.034, 0.036)) + 0.004 * noise3(q * 45.0);
+    limb(
+        |p| {
+            let q = flip(p);
+            let upper = rod(q, SHOULDER, ELBOW, 0.064, 0.059);
+            let lower = rod(q, ELBOW, PAW, 0.059, 0.062);
+            let thumb = egg(q, v3(0.222, 0.292, 0.066), v3(0.022, 0.026, 0.022));
+            melt(melt(upper, lower, 0.03), thumb, 0.022)
+        },
+        v3(if side > 0.0 { 0.08 } else { -0.35 }, 0.16, -0.10),
+        v3(if side > 0.0 { 0.35 } else { -0.08 }, 0.57, 0.13),
+        |p| pad(flip(p)),
+        8_200,
+        care,
+        dice,
+    )
+}
+
+/// Where the bow tie is knotted.
+const KNOT: V3 = v3(0.0, 0.512, 0.186);
+
+/// The knot of the bow tie, wound of the same cloth, on a band that goes round the neck.
+fn knot() -> Mesh {
+    let mut m = Mesh::new();
+    let cloth = Stuff { kind: RIBBON, tag: 2 };
+    m.lump(KNOT * TALL, 28, 18, cloth, |d| {
+        let sq = |x: f32| x.signum() * x.abs().powf(0.72);
+        let fold = 1.0 + 0.05 * (d.x * 9.0).sin();
+        h(sq(d.x) * 0.0235, sq(d.y) * 0.0300, sq(d.z) * 0.0200 * fold)
+    });
+    let ring: Vec<(V3, V3)> = (0..=72)
+        .map(|i| i as f32 / 72.0 * TAU)
+        .map(|a| {
+            let (s, c) = a.sin_cos();
+            let out = v3(s, 0.0, c);
+            (v3(0.158 * s, 0.540 - 0.026 * c, 0.150 * c + 0.010 * c.max(0.0)) * TALL, out)
+        })
+        .collect();
+    band(&mut m, &ring, TALL * 0.0165, TALL * 0.0040, cloth);
+    m
+}
+
+/// One of the bow's two loops, broad at its end and gathered at the knot.
+fn loop_of(side: f32) -> Mesh {
+    let mut m = Mesh::new();
+    let cloth = Stuff { kind: RIBBON, tag: 2 };
+    let long = 0.1180f32;
+    // Its half height so far from the knot, and a place on its skin.
+    let high = |u: f32| lerp(0.0180, 0.0560, u.powf(0.85));
+    let skin = |d: V3| -> V3 {
+        let u = 0.5 + 0.5 * d.x;
+        let round = (1.0 - d.x * d.x).max(1.0e-6).sqrt();
+        let (a, b) = (d.y / round, d.z / round);
+        // It ends almost straight, with soft corners.
+        let end = (1.0 - d.x.abs().powf(6.0)).max(0.0).powf(0.42);
+        let folds = 0.0052 * (a * 7.5).cos() * (1.0 - u).powf(0.7) * step(0.0, 0.2, u) + 0.0035 * noise3(v3(u * 4.0, a * 2.5, side * 3.0));
+        let hollow = 1.0 - 0.42 * (-(a * 2.1) * (a * 2.1)).exp() * step(0.25, 0.80, u);
+        let z = b.signum() * b.abs().powf(0.75) * lerp(0.0130, 0.0270, step(0.0, 0.55, u)) * end * hollow + folds * b;
+        v3(side * u * long, a * high(u) * end + 0.006 * u * u, z + 0.010 * u * (1.0 - u) - 0.016 * u * u)
+    };
+    m.lump(KNOT * TALL, 72, 48, cloth, |d| {
+        // The poles lie at both ends.
+        let q = v3(d.y * side, d.x, d.z);
+        skin(v3(q.x * side, q.y, q.z)) * TALL
+    });
+    // A seam along its edge, as if someone had drawn round it.
+    let edge: Vec<V3> = (0..=40).map(|i| lerp(0.12, 2.0 * PI - 0.12, i as f32 / 40.0)).map(|a| (KNOT + skin(v3(-a.cos(), a.sin(), 0.0)) * 1.004) * TALL).collect();
+    m.pipe(&edge, 7, CAPPED, felt(ORANGE), |_, _| TALL * 0.0036);
+    m
+}
+
+/// How far under the ring that the paw holds the lantern's flame burns.
+pub const FLAME_LOW: f32 = 0.0245;
+
+/// The bear's lantern: brass and iron about a small flame, hanging from its ring at the origin.
+pub fn hand_lantern(m: &mut Mesh, lamps: &mut Vec<Lamp>) {
+    let iron = Stuff { kind: IRON, tag: 0 };
+    let brass = Stuff { kind: BRASS, tag: 1 };
+    // The bail: a hoop of wire from the shoulders over the paw.
+    let hoop = [v3(-0.0077, -0.0172, 0.0), v3(-0.0072, -0.0125, 0.0), v3(-0.0046, -0.0055, 0.0), v3(-0.0022, 0.0002, 0.0), v3(0.0, 0.0030, 0.0), v3(0.0022, 0.0002, 0.0), v3(0.0046, -0.0055, 0.0), v3(0.0072, -0.0125, 0.0), v3(0.0077, -0.0172, 0.0)];
+    m.pipe(&smooth_path(&hoop, 5), 8, CAPPED, iron, |_, _| 0.00042);
+    for x in [-0.0077f32, 0.0077] {
+        m.ball(v3(x, -0.0172, 0.0), 0.0009, brass);
+    }
+    let low = -FLAME_LOW;
+    // From the foot up: a tank of brass, a collar, the glass, a hood with a rim, and a small chimney.
+    m.turned(v3(0.0, low, 0.0), &[(0.0002, -0.0095), (0.0064, -0.0095), (0.0068, -0.0090), (0.0068, -0.0062), (0.0062, -0.0055), (0.0040, -0.0050), (0.0040, -0.0040), (0.0056, -0.0036), (0.0056, -0.0030), (0.0002, -0.0028)], 40, 48, brass, |_, _, _, _| 0.0);
+    m.turned(v3(0.0, low, 0.0), &[(0.0050, 0.0066), (0.0074, 0.0070), (0.0076, 0.0076), (0.0058, 0.0092), (0.0036, 0.0106), (0.0030, 0.0112), (0.0030, 0.0134), (0.0038, 0.0138), (0.0036, 0.0146), (0.0002, 0.0152)], 40, 48, brass, |_, _, _, _| 0.0);
+    for i in 0..4 {
+        let a = (i as f32 + 0.5) / 4.0 * TAU;
+        let (x, z) = (a.cos(), a.sin());
+        let path = [v3(x * 0.0061, low - 0.0050, z * 0.0061), v3(x * 0.0068, low, z * 0.0068), v3(x * 0.0066, low + 0.0074, z * 0.0066)];
+        m.pipe(&smooth_path(&path, 5), 7, CAPPED, iron, |_, _| 0.00036);
+    }
+    for y in [-0.0008f32, 0.0030] {
+        let mut ring = Vec::new();
+        for i in 0..=32 {
+            let a = i as f32 / 32.0 * TAU;
+            ring.push(v3(0.0069 * a.cos(), low + y, 0.0069 * a.sin()));
+        }
+        m.pipe(&ring, 6, PIPE, iron, |_, _| 0.00028);
+    }
+    // The mantle, which gives an even light.
+    m.ball(v3(0.0, low + 0.0010, 0.0), 0.0030, Stuff { kind: LAMP, tag: lamps.len() as u16 });
+    lamps.push(Lamp::ball(v3(0.0, low + 0.0010, 0.0), 0.0030, v3(1.0, 0.50, 0.15) * 190.0, 0.0072, role::BEAR));
+}
+
+/// All parts of the bear, in the order that `bear` places them.
+pub fn bear_meshes() -> Vec<(Mesh, Vec<Lamp>)> {
+    parts([USUAL; 3], true)
+}
+
+/// The same bear, made more finely about its face, for the toy that looks into the globe. It is at home, without its
+/// knapsack.
+pub fn toy_meshes() -> Vec<(Mesh, Vec<Lamp>)> {
+    parts([CLOSE, BESIDE, USUAL], false)
+}
+
+/// `care` is for the head, for what is about it, and for the rest.
+fn parts(care: [Care; 3], packed: bool) -> Vec<(Mesh, Vec<Lamp>)> {
+    let [near, beside, far] = care;
+    let mut out = Vec::new();
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..11u64)
+            .map(|k| {
+                scope.spawn(move || {
+                    let mut dice = Dice::new(900 + k);
+                    let mut lamps = Vec::new();
+                    let m = match k {
+                        0 => torso(beside, packed, &mut dice),
+                        1 => head(near, &mut dice),
+                        2 => arm(-1.0, beside, &mut dice),
+                        3 => arm(1.0, beside, &mut dice),
+                        4 => leg(-1.0, far, &mut dice),
+                        5 => leg(1.0, far, &mut dice),
+                        6 => knot(),
+                        7 => loop_of(-1.0),
+                        8 => loop_of(1.0),
+                        9 => {
+                            let mut m = Mesh::new();
+                            hand_lantern(&mut m, &mut lamps);
+                            m
+                        }
+                        _ => lids(near, &mut dice),
+                    };
+                    (m, lamps)
+                })
+            })
+            .collect();
+        for j in jobs {
+            out.push(j.join().expect("wool holds together"));
+        }
+    });
+    out
+}
+
+/// How the bear holds itself. All noughts is standing at ease, looking ahead, with the lantern held low.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mood {
+    /// From standing to sitting with its legs out before it. Its seat is then at the origin's height.
+    pub sit: f32,
+    /// Which way the head is turned, in radians. Its left is positive.
+    pub look: f32,
+    /// How far the head is lowered, in radians. Less than nothing looks up.
+    pub nod: f32,
+    /// From nought, the lantern held low, to one, raised high.
+    pub arm: f32,
+    /// Leaning to and fro, from -1 to 1. The lantern swings with it, and the bow tie flutters.
+    pub sway: f32,
+    /// One when the hand has let the lantern go. Both paws are then held out to what goes up.
+    pub open: f32,
+    /// From open eyes to shut ones.
+    pub blink: f32,
+    /// Walking: from -1, the left leg ahead, by nought, standing, to 1, the right leg ahead. The free arm swings
+    /// against it.
+    pub stride: f32,
+    /// Which foot is off the ground while it passes the other: the left one at -1, the right one at 1. With `k` steps
+    /// gone, `stride` is the sine of `k * PI`, and `lift` and a little `sway` are its cosine.
+    pub lift: f32,
+    /// Laying its head to one side, in radians. To its left is positive.
+    pub tilt: f32,
+    /// One when both paws are turned in and level, with the ring of a paper lantern on them. For raised arms.
+    pub hold: f32,
+}
+
+impl Mood {
+    /// All noughts, for constants.
+    pub const CALM: Mood = Mood { sit: 0.0, look: 0.0, nod: 0.0, arm: 0.0, sway: 0.0, open: 0.0, blink: 0.0, stride: 0.0, lift: 0.0, tilt: 0.0, hold: 0.0 };
+}
+
+/// How far one step takes it at a full stride, so that its feet don't slide.
+pub const STEP: f32 = 0.0216;
+
+/// A turn about a joint.
+fn joint(p: V3, turn: Pose) -> Pose {
+    Pose { at: p - turn.way(p), ..turn }
+}
+
+const X: V3 = v3(1.0, 0.0, 0.0);
+const Z: V3 = v3(0.0, 0.0, 1.0);
+
+/// The body's pose, and the two arms' within it.
+fn holding(at: Pose, mood: &Mood) -> (Pose, [Pose; 2]) {
+    let lean = Pose::about(Z, -0.07 * mood.sway).of(&Pose::about(X, -0.06 * mood.sit - 0.05 * mood.arm));
+    let body = Pose::about(V3::UP, 0.06 * mood.stride).of(&lean);
+    // It is lowest when its legs are farthest apart.
+    let body = at.of(&Pose { at: h(0.0, -0.112 * mood.sit - 0.014 * mood.stride * mood.stride, 0.0), ..body });
+    let raise = |k: f32| -> f32 { -lerp(0.50, 2.70, k) };
+    let arms = [-1.0f32, 1.0].map(|side| {
+        let k = if side < 0.0 { mood.arm } else { mood.arm * mood.open };
+        let free = 1.0 - mood.open * mood.arm;
+        let ease = if side < 0.0 { 0.0 } else { 0.36 * free * (1.0 - mood.hold) };
+        let swing = mood.stride * if side < 0.0 { 0.06 } else { -0.42 * free };
+        let spread = side * (lerp(0.10, 0.02, k) + 0.24 * mood.sit * (1.0 - mood.open)) - side * 0.26 * mood.open * k;
+        let turn = Pose::about(Z, spread).of(&Pose::about(X, raise(k) + ease + swing));
+        let turn = Pose::about(V3::UP, -0.58 * side * mood.hold).of(&turn);
+        body.of(&joint(h(side * SHOULDER.x, SHOULDER.y, SHOULDER.z), turn))
+    });
+    (body, arms)
+}
+
+/// Where the lower side of each paw is, right one first, in the world.
+pub fn paws(at: Pose, mood: &Mood) -> [V3; 2] {
+    let (_, arms) = holding(at, mood);
+    [arms[0].point(h(-0.248, 0.232, 0.060)), arms[1].point(h(0.248, 0.232, 0.060))]
+}
+
+/// Where the ring of a paper lantern lies on both paws: its near half on them, and so far out that the paper stays clear
+/// of the face. The head has to be raised by about half a radian, and the lantern to lean away by a quarter.
+pub fn held(at: Pose, mood: &Mood) -> V3 {
+    let [a, b] = paws(at, mood);
+    (a + b) * 0.5 + (V3::UP * 0.001 + at.n * 0.010) * at.size
+}
+
+/// Which part of the bear stands where. `at` is the ground between its feet, or its seat.
+pub fn bear(at: Pose, mood: &Mood) -> Vec<(u32, Pose)> {
+    let (body, arms) = holding(at, mood);
+    let head = Pose::about(V3::UP, mood.look - 0.06 * mood.stride).of(&Pose::about(X, mood.nod)).of(&Pose::about(Z, 0.05 * mood.sway + 0.10 * mood.look - mood.tilt));
+    let head = body.of(&joint(NECK * TALL, head));
+    let legs = [-1.0f32, 1.0].map(|side| {
+        // The leg that is up bends a little, and the one behind comes off its heel.
+        let up = sat(-side * mood.lift);
+        let behind = sat(side * mood.stride);
+        let swing = 0.50 * side * mood.stride - 0.20 * up;
+        let turn = Pose::about(V3::UP, side * 0.30 * mood.sit).of(&Pose::about(X, -1.46 * mood.sit + swing));
+        let leg = joint(h(side * HIP.x, HIP.y, HIP.z), turn);
+        body.of(&leg.moved(h(side * 0.034, -0.012, 0.088) * mood.sit + h(0.0, 0.040 * up + 0.020 * behind, 0.010 * up)))
+    });
+    let loops = [1.0f32, -1.0].map(|k| body.of(&joint(KNOT * TALL, Pose::about(Z, 0.16 * k * mood.sway.abs() + 0.05 * mood.sway))));
+    // The lantern hangs straight down from the paw, but for its swing.
+    let lamp = if mood.open < 0.5 {
+        let hand = paws(at, mood)[0];
+        let swing = Pose::about(Z, 0.30 * mood.sway).of(&Pose::about(X, 0.10 * mood.sway));
+        Pose { at: hand, ..at.of(&swing) }
+    } else {
+        at.of(&Pose::at(v3(0.0, -0.5, 0.0)).sized(1.0e-3))
+    };
+    let eye = eye_spot() * TALL;
+    let lids = head.of(&joint(v3(0.0, eye.y, eye.z), Pose::about(X, -0.52 + mood.blink * if mood.blink < 0.0 { 1.57 } else { 2.82 })));
+    vec![
+        (0, body),
+        (1, head),
+        (2, arms[0]),
+        (3, arms[1]),
+        (4, legs[0]),
+        (5, legs[1]),
+        (6, body),
+        (7, loops[0]),
+        (8, loops[1]),
+        (9, lamp),
+        (10, lids),
+    ]
+}
+
+/// The middle of its head, and the way its face looks.
+pub fn gaze(at: Pose, mood: &Mood) -> (V3, V3) {
+    let head = bear(at, mood)[1].1;
+    (head.point(h(0.0, 0.742, -0.005)), head.way(Z))
+}
+
+// ---------------------------------------------------------------- the paper lanterns
+
+/// How a paper lantern swells: its half width at a height from 0 to 1.
+fn swell(v: f32) -> f32 {
+    let open = lerp(0.0108, 0.0170, (sat(v / 0.62) * PI * 0.5).sin());
+    if v < 0.62 {
+        open
+    } else {
+        let t = (v - 0.62) / 0.38;
+        0.0170 * (1.0 - t.powf(2.7)).max(0.0).powf(0.52)
+    }
+}
+
+/// How tall a paper lantern is.
+pub const LANTERN_TALL: f32 = 0.0450;
+
+fn paper(u: f32, v: f32, crease: f32) -> V3 {
+    let a = u * TAU;
+    // Hot air fills the four panels between the ribs.
+    let full = (u * 4.0 * PI).sin().abs().powf(0.55);
+    let near_ring = step(0.0, 0.30, v);
+    let r = swell(v) * lerp(1.0, 0.935 + 0.085 * full, near_ring);
+    let p = v3(r * a.cos(), v * LANTERN_TALL, -r * a.sin());
+    if crease <= 0.0 {
+        return p;
+    }
+    // Folds from when it lay flat, gathers where it is glued to its ring, and what hands have done to it since.
+    let q = p * 120.0;
+    let ridge = |x: f32| 1.0 - x.abs().min(1.0);
+    let crumple = ridge(2.3 * noise3(q + V3::all(3.0))).powi(3) + 0.55 * ridge(2.3 * noise3(q * 1.9)).powi(3);
+    let folds = ridge(((v * 7.0 + 0.25 * noise3(v3(a.cos() * 1.5, v * 3.0, a.sin() * 1.5))).fract() - 0.5) * 9.0).powi(2);
+    let gather = step(0.34, 0.0, v) * (0.5 + 0.5 * (a * 31.0 + 2.0 * noise3(v3(a.cos() * 4.0, a.sin() * 4.0, 1.0))).sin()) * step(0.0, 0.04, v);
+    let d = crease * (0.00020 * crumple + 0.00016 * folds + 0.00030 * gather + 0.00040 * noise3(q * 0.45));
+    p * (1.0 - d / r.max(0.004)) + V3::UP * (d * 0.3)
+}
+
+fn paper_lamp(glow: f32) -> Lamp {
+    // The paper as a whole is the lamp, a ball about as large.
+    Lamp::ball(v3(0.0, 0.0205, 0.0), 0.0150, v3(1.0, 0.475, 0.130) * glow, 0.0272, role::PAPER)
+}
+
+/// A lantern of rice paper that floats on the heat of its own flame. Its origin is the middle of the ring that holds it
+/// open. For close pictures.
+pub fn sky_lantern(m: &mut Mesh, lamps: &mut Vec<Lamp>) {
+    let tag = lamps.len() as u16;
+    m.sheet(224, 150, PIPE, Stuff { kind: PAPER, tag }, |u, v| paper(u, v, 1.0));
+    lamps.push(paper_lamp(2.3));
+    let cane = Stuff { kind: TWIG, tag: 0 };
+    let hoop: Vec<V3> = (0..=64).map(|i| i as f32 / 64.0 * TAU).map(|a| v3(0.0108 * a.cos(), 0.0002, 0.0108 * a.sin())).collect();
+    m.pipe(&hoop, 8, PIPE, cane, |v, _| 0.00046 * (1.0 + 0.10 * noise3(v3(v * 40.0, 1.0, 0.0))));
+    // Two wires across the ring, a cup of waxed cloth where they meet, and the flame on it.
+    for a in [0.0f32, PI * 0.5] {
+        let (s, c) = (a.sin(), a.cos());
+        let path = [v3(-0.0108 * c, 0.0002, -0.0108 * s), v3(-0.004 * c, -0.0004, -0.004 * s), v3(0.004 * c, -0.0004, 0.004 * s), v3(0.0108 * c, 0.0002, 0.0108 * s)];
+        m.pipe(&smooth_path(&path, 6), 5, PIPE, Stuff { kind: IRON, tag: 0 }, |_, _| 0.00013);
+    }
+    m.block(v3(0.0, 0.0004, 0.0), &maths::Frame { s: X, t: V3::UP, n: Z }, v3(0.0027, 0.0011, 0.0027), 0.0007, Stuff { kind: CLOTH, tag: 0 }, |p| p * (1.0 + 0.10 * noise3(p * 900.0)));
+    for i in 0..5 {
+        let a = i as f32 / 5.0 * TAU * 0.999;
+        let (far, tall, wide) = if i == 0 { (0.0f32, 0.0072f32, 0.0021f32) } else { (0.0013, 0.0046, 0.0013) };
+        let at = v3(far * a.cos(), 0.0014, far * a.sin());
+        m.sheet(16, 14, CAPPED, Stuff { kind: FLAME, tag }, |u, v| {
+            let b = u * TAU;
+            let r = wide * (v * PI).sin().max(0.0).powf(0.75) * (1.0 - 0.62 * v);
+            at + v3(r * b.cos() + 0.0004 * (v * 5.0 + i as f32).sin(), v * tall, -r * b.sin())
+        });
+    }
+}
+
+/// The same, seen from afar, in a few hundred triangles.
+pub fn sky_lantern_far(m: &mut Mesh, lamps: &mut Vec<Lamp>) {
+    m.sheet(20, 14, PIPE, Stuff { kind: PAPER, tag: lamps.len() as u16 }, |u, v| paper(u, v, 0.0));
+    lamps.push(paper_lamp(2.3));
+}
+
+// ---------------------------------------------------------------- the skaters
+
+/// Moves all that was made since `from` (corners and balls) to where `pose` says.
+fn shift(m: &mut Mesh, from: (usize, usize), pose: &Pose) {
+    for k in from.0..m.at.len() {
+        m.at[k] = pose.point(m.at[k]);
+        m.n[k] = pose.way(m.n[k]);
+    }
+    for b in &mut m.balls[from.1..] {
+        b.at = pose.point(b.at);
+        b.r *= pose.size;
+    }
+}
+
+fn mark(m: &Mesh) -> (usize, usize) {
+    (m.at.len(), m.balls.len())
+}
+
+/// A flat band along a path: `wide` and `thick` are its halves.
+fn strap(m: &mut Mesh, path: &[V3], wide: impl Fn(f32) -> f32, thick: f32, stuff: Stuff) {
+    let frames = craft::mesh::frames(path);
+    let n = path.len() - 1;
+    m.sheet(14, n, CAPPED, stuff, |u, v| {
+        let j = ((v * n as f32 + 0.5) as usize).min(n);
+        let a = u * TAU;
+        // Its flat side looks up as far as the path lets it.
+        let d = frames[j].n;
+        let side = d.cross(V3::UP);
+        let side = if side.length2() < 1e-4 { frames[j].s } else { side.unit() };
+        let up = side.cross(d).unit();
+        let sq = |x: f32| x.signum() * x.abs().powf(0.6);
+        path[j] + side * (sq(a.cos()) * wide(v)) + up * (sq(a.sin()) * thick)
+    });
+}
+
+/// How a skater is dressed and how it glides. Angles are in radians.
+struct Doll {
+    tall: f32,
+    coat: u16,
+    legs: u16,
+    hat: u8,
+    hat_tag: u16,
+    scarf: u16,
+    skirt: bool,
+    /// Leaning forward, the free leg swung back and out, and which leg that is.
+    lean: f32,
+    back: f32,
+    side: f32,
+    free: f32,
+    /// For the right and the left arm: how far up from hanging, and how far forward from the side.
+    arms: [(f32, f32); 2],
+    look: f32,
+    /// The hand that carries a lantern.
+    light: Option<usize>,
+}
+
+/// Wool spun fine.
+fn fine(tag: u16) -> Stuff {
+    felt(20 + tag)
+}
+
+fn peg(tag: u16) -> Stuff {
+    Stuff { kind: PEG, tag }
+}
+
+/// A boot on its blade, with the ankle at the origin.
+fn skate(m: &mut Mesh, t: f32) {
+    let boot = peg(5);
+    let k = t;
+    m.lump(v3(0.0, -0.012, 0.020) * k, 22, 14, boot, |d| {
+        let high = if d.y > 0.0 { 0.034 } else { 0.024 };
+        v3(d.x * 0.030, d.y * high * (1.0 - 0.25 * sat(d.z)), d.z * 0.056) * k
+    });
+    m.pipe(&[v3(0.0, 0.050, -0.002) * k, v3(0.0, 0.020, -0.002) * k, v3(0.0, -0.010, 0.0) * k], 20, PIPE, boot, |_, _| 0.032 * k);
+    let cuff: Vec<V3> = (0..=24).map(|i| i as f32 / 24.0 * TAU).map(|a| v3(0.031 * a.cos(), 0.050, 0.031 * a.sin() - 0.002) * k).collect();
+    m.pipe(&cuff, 8, PIPE, fine(3), |_, _| 0.0095 * k);
+    let steel = Stuff { kind: STEEL, tag: 1 };
+    // The blade curls up at the toe.
+    let mut low = Vec::new();
+    for i in 0..=18 {
+        let s = i as f32 / 18.0;
+        let z = lerp(-0.052, 0.098, s);
+        let curl = step(0.72, 1.0, s);
+        low.push((z - 0.016 * curl * curl, -0.0600 + 0.034 * curl * curl));
+    }
+    for i in 0..18 {
+        let (a, b) = (low[i], low[i + 1]);
+        let mid = v3(0.0, (a.1 + b.1) * 0.5 + 0.0065, (a.0 + b.0) * 0.5) * k;
+        let d = v3(0.0, b.1 - a.1, b.0 - a.0).unit();
+        let f = maths::Frame { s: X, t: d.cross(X).unit(), n: d };
+        let f = if f.t.y < 0.0 { maths::Frame { s: -X, t: -f.t, n: d } } else { f };
+        m.block(mid, &f, v3(0.0030, 0.0065, 0.0060) * k, 0.0012 * k, steel, |p| p);
+    }
+    for z in [-0.026f32, 0.046] {
+        m.block(v3(0.0, -0.042, z) * k, &maths::Frame { s: X, t: V3::UP, n: Z }, v3(0.0045, 0.012, 0.0080) * k, 0.002 * k, steel, |p| p);
+    }
+}
+
+/// Where the ankle is above the ice.
+const ANKLE: f32 = 0.0600;
+
+/// Gives the place of the hand that carries a lantern.
+fn doll(m: &mut Mesh, d: &Doll) -> Option<V3> {
+    let k = d.tall;
+    let mut hands = [V3::ZERO; 2];
+    let hip = 0.350f32;
+    // The leg that it stands on is upright, and everything above leans about the hip.
+    let stand = -d.free;
+    m.pipe(&smooth_path(&[v3(stand * 0.048, hip + 0.02, 0.0) * k, v3(stand * 0.044, 0.22, 0.012) * k, v3(stand * 0.030, ANKLE + 0.02, 0.0) * k], 5), 16, CAPPED, peg(d.legs), |v, _| lerp(0.050, 0.030, v) * k);
+    let boot = mark(m);
+    skate(m, k);
+    shift(m, boot, &Pose::at(v3(stand * 0.030, ANKLE, 0.0) * k));
+    let free = mark(m);
+    m.pipe(&smooth_path(&[V3::ZERO, v3(0.0, -0.13, 0.014) * k, v3(0.0, ANKLE + 0.02 - hip, -0.01) * k], 5), 16, CAPPED, peg(d.legs), |v, _| lerp(0.050, 0.030, v) * k);
+    let boot = mark(m);
+    skate(m, k);
+    shift(m, boot, &Pose { at: v3(0.0, ANKLE - hip, -0.01) * k, ..Pose::about(X, 0.30) });
+    shift(m, free, &Pose { at: v3(d.free * 0.048, hip, 0.0) * k, ..Pose::about(Z, d.free * d.side).of(&Pose::about(X, d.back)) });
+
+    let lean = Pose::about(X, d.lean);
+    let trunk = Pose { at: v3(0.0, hip, 0.0) * k - lean.way(v3(0.0, hip, 0.0) * k), ..lean };
+    let up = mark(m);
+    let coat = peg(d.coat);
+    let hem = if d.skirt { 0.182 } else { 0.128 };
+    let low = if d.skirt { 0.225 } else { 0.285 };
+    let points = [
+        (0.004, low + 0.030), (hem - 0.020, low + 0.012), (hem, low), (hem + 0.004, low + 0.006), (hem - 0.004, low + 0.030),
+        (lerp(hem, 0.098, 0.62), lerp(low, 0.50, 0.55)), (0.096, 0.485), (0.098, 0.530), (0.103, 0.590), (0.094, 0.640), (0.062, 0.676), (0.040, 0.690), (0.003, 0.694),
+    ];
+    let points: Vec<(f32, f32)> = points.iter().map(|(r, y)| (r * k, y * k)).collect();
+    m.turned(V3::ZERO, &points, 56, 90, coat, |u, v, _, _| if d.skirt && v < 0.45 { 0.0055 * k * (u * TAU * 9.0).sin() * step(0.45, 0.10, v) } else { 0.0 });
+    // A cream border at the hem, a belt, and buttons.
+    let border: Vec<V3> = (0..=48).map(|i| i as f32 / 48.0 * TAU).map(|a| v3((hem + 0.001) * a.cos(), low + 0.010, (hem + 0.001) * a.sin()) * k).collect();
+    m.pipe(&border, 8, PIPE, fine(3), |_, _| 0.0115 * k);
+    let belt: Vec<V3> = (0..=40).map(|i| i as f32 / 40.0 * TAU).map(|a| v3(0.0965 * a.cos(), 0.492, 0.0965 * a.sin()) * k).collect();
+    m.pipe(&belt, 8, PIPE, peg(5), |_, _| 0.0085 * k);
+    for y in [0.535f32, 0.575, 0.612] {
+        m.ball(v3(0.0, y, 0.0985) * k, 0.0085 * k, Stuff { kind: BRASS, tag: 1 });
+    }
+    for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        let (rise, ahead) = d.arms[i];
+        let way = v3(side * rise.sin() * ahead.cos(), -rise.cos(), rise.sin() * ahead.sin()).unit();
+        let s = v3(side * 0.082, 0.628, 0.0) * k;
+        let bend = v3(0.0, -0.018, 0.010) * k;
+        let path = [s, s + way * (0.12 * k) + bend, s + way * (0.235 * k)];
+        m.pipe(&smooth_path(&path, 6), 16, CAPPED, coat, |v, _| lerp(0.036, 0.030, v) * k);
+        let w = s + way * (0.232 * k);
+        let f = maths::Frame::about(way);
+        let cuff: Vec<V3> = (0..=24).map(|i| i as f32 / 24.0 * TAU).map(|a| w + (f.s * a.cos() + f.t * a.sin()) * (0.027 * k)).collect();
+        m.pipe(&cuff, 9, PIPE, fine(3), |_, _| 0.0125 * k);
+        let hand = w + way * (0.040 * k);
+        hands[i] = hand;
+        m.lump(hand, 16, 10, fine(d.scarf), |n| n * (0.034 * k) + way * (n.dot(way) * 0.012 * k));
+        m.lump(hand + v3(0.0, 0.020, 0.018) * k, 10, 7, fine(d.scarf), |n| n * (0.014 * k));
+    }
+    // The head: turned wood with a painted face.
+    let face = mark(m);
+    let r = 0.1140f32;
+    m.lump(V3::ZERO, 40, 26, peg(0), |n| v3(n.x * r, n.y * r * 0.98, n.z * r) * k);
+    let on = |x: f32, y: f32, out: f32| -> V3 { v3(x, y, (r * r - x * x - y * y).max(0.0).sqrt() + out) * k };
+    for side in [-1.0f32, 1.0] {
+        m.lump(on(side * 0.036, 0.004, -0.001), 12, 8, Stuff { kind: EYE, tag: 0 }, |n| v3(n.x * 0.0095, n.y * 0.0130, n.z * 0.0045) * k);
+        let c = on(side * 0.060, -0.030, -0.0012);
+        let f = maths::Frame::about(c.unit());
+        m.lump(c, 14, 8, peg(6), |n| f.out(v3(n.x * 0.0170, n.y * 0.0145, n.z * 0.0025)) * k);
+    }
+    m.lump(on(0.0, -0.016, 0.004), 12, 8, peg(6), |n| n * (0.0115 * k));
+    let smile = [on(-0.024, -0.043, 0.0004), on(-0.012, -0.0515, 0.0004), on(0.0, -0.0540, 0.0004), on(0.012, -0.0515, 0.0004), on(0.024, -0.043, 0.0004)];
+    m.pipe(&smooth_path(&smile, 4), 6, CAPPED, peg(1), |_, _| 0.0026 * k);
+    let hat = peg(d.hat_tag);
+    let wool = fine(d.hat_tag);
+    let hair = peg(5);
+    m.lump(v3(0.0, 0.012, -0.014) * k, 30, 20, hair, |n| v3(n.x * 0.1185, n.y * 0.1140, n.z * 0.1130) * (k * if n.z > 0.35 && n.y < 0.45 { 0.90 } else { 1.0 }));
+    match d.hat {
+        0 => {
+            // A knitted cap with a rolled brim and a bobble.
+            m.sheet(48, 16, PIPE, wool, |u, v| {
+                let (a, b) = (u * TAU, v * PI * 0.5);
+                let rib = 1.0 + 0.018 * (a * 26.0).sin();
+                v3(a.cos() * b.cos() * 0.126 * rib, 0.040 + b.sin() * 0.106, -a.sin() * b.cos() * 0.126 * rib) * k
+            });
+            let brim: Vec<V3> = (0..=40).map(|i| i as f32 / 40.0 * TAU).map(|a| v3(0.122 * a.cos(), 0.044, 0.122 * a.sin()) * k).collect();
+            m.pipe(&brim, 10, PIPE, fine(3), |v, _| 0.0170 * k * (1.0 + 0.10 * (v * TAU * 30.0).sin()));
+            m.lump(v3(0.0, 0.166, 0.0) * k, 20, 14, fine(3), |n| n * (0.034 * k * (1.0 + 0.16 * noise3(n * 6.0))));
+        }
+        1 => {
+            m.turned(v3(0.0, 0.060, 0.0) * k, &[(0.002 * k, 0.0), (0.150 * k, 0.0), (0.154 * k, 0.006 * k), (0.150 * k, 0.012 * k), (0.092 * k, 0.014 * k), (0.090 * k, 0.040 * k), (0.096 * k, 0.140 * k), (0.092 * k, 0.146 * k), (0.002 * k, 0.147 * k)], 48, 60, hat, |_, _, _, _| 0.0);
+            let band: Vec<V3> = (0..=40).map(|i| i as f32 / 40.0 * TAU).map(|a| v3(0.0905 * a.cos(), 0.086, 0.0905 * a.sin()) * k).collect();
+            m.pipe(&band, 8, PIPE, peg(1), |_, _| 0.0105 * k);
+        }
+        _ => {
+            // A long cap whose end falls back.
+            let path = [v3(0.0, 0.036, 0.0), v3(0.0, 0.090, -0.006), v3(0.0, 0.148, -0.036), v3(0.018, 0.158, -0.100), v3(0.034, 0.118, -0.150)];
+            let path: Vec<V3> = path.iter().map(|p| *p * k).collect();
+            m.pipe(&smooth_path(&path, 6), 24, CAPPED, wool, |v, _| lerp(0.125, 0.014, v.powf(0.72)) * k);
+            let brim: Vec<V3> = (0..=40).map(|i| i as f32 / 40.0 * TAU).map(|a| v3(0.121 * a.cos(), 0.042, 0.121 * a.sin()) * k).collect();
+            m.pipe(&brim, 10, PIPE, fine(3), |v, _| 0.0190 * k * (1.0 + 0.12 * noise3(v3(v * 30.0, 2.0, 0.0))));
+            m.lump(v3(0.036, 0.108, -0.158) * k, 18, 12, fine(3), |n| n * (0.028 * k * (1.0 + 0.16 * noise3(n * 6.0))));
+        }
+    }
+    let nod = Pose::about(V3::UP, d.look).of(&Pose::about(X, -d.lean * 0.85));
+    shift(m, face, &Pose { at: v3(0.0, 0.788, 0.0) * k, ..nod });
+    // The scarf, with an end that flies behind.
+    let round: Vec<V3> = (0..=40).map(|i| i as f32 / 40.0 * TAU).map(|a| v3(0.060 * a.cos(), 0.684 + 0.006 * a.sin(), 0.060 * a.sin()) * k).collect();
+    m.pipe(&round, 12, PIPE, fine(d.scarf), |v, _| 0.0260 * k * (1.0 + 0.08 * noise3(v3(v * 14.0, 0.0, 3.0))));
+    let wind = d.scarf as f32;
+    let fly = [v3(0.040, 0.690, -0.050), v3(0.060, 0.690 + 0.010 * wind.sin(), -0.130), v3(0.052, 0.665, -0.215), v3(0.074, 0.685, -0.300)];
+    let fly: Vec<V3> = fly.iter().map(|p| *p * k).collect();
+    strap(m, &smooth_path(&fly, 8), |v| (0.026 + 0.006 * v) * k, 0.0075 * k, fine(d.scarf));
+    shift(m, up, &trunk);
+    d.light.map(|i| trunk.point(hands[i]))
+}
+
+/// One of six skaters. The last is two who hold hands. The ice is at the origin's height, and they glide along z.
+pub fn skater(m: &mut Mesh, which: usize) {
+    people(m, which);
+}
+
+/// The same with the lantern that some of them carry: the first three, and the man of the pair.
+pub fn skater_lit(which: usize) -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut lamps = Vec::new();
+    if let Some(hand) = people(&mut m, which) {
+        let from = mark(&m);
+        hand_lantern(&mut m, &mut lamps);
+        // A small one, that hangs back a little.
+        let at = Pose { at: hand - V3::UP * 0.0022, ..Pose::about(X, 0.16) }.sized(0.74);
+        shift(&mut m, from, &at);
+        for l in &mut lamps {
+            // Stronger than the bear's for its size, as they are seen from afar and against the fire.
+            *l = Lamp { at: at.point(l.at), r: l.r * at.size, clear: l.clear * at.size, glow: l.glow * 1.35, ..*l };
+        }
+    }
+    (m, lamps)
+}
+
+fn people(m: &mut Mesh, which: usize) -> Option<V3> {
+    let all = [
+        Doll { tall: 0.112, coat: 1, legs: 4, hat: 0, hat_tag: 2, scarf: 3, skirt: false, lean: 0.24, back: 0.72, side: 0.10, free: 1.0, arms: [(1.12, -0.70), (1.02, 0.80)], look: 0.15, light: Some(1) },
+        Doll { tall: 0.108, coat: 7, legs: 4, hat: 0, hat_tag: 11, scarf: 2, skirt: true, lean: 0.10, back: 0.95, side: 0.20, free: -1.0, arms: [(1.05, 0.55), (1.95, 0.10)], look: -0.30, light: Some(0) },
+        Doll { tall: 0.120, coat: 9, legs: 8, hat: 1, hat_tag: 5, scarf: 2, skirt: false, lean: 0.30, back: 0.50, side: 0.18, free: 1.0, arms: [(0.55, -1.25), (0.95, 0.95)], look: 0.0, light: Some(1) },
+        Doll { tall: 0.086, coat: 4, legs: 1, hat: 2, hat_tag: 2, scarf: 2, skirt: false, lean: 0.16, back: 0.60, side: 0.30, free: -1.0, arms: [(1.90, 0.35), (1.25, 0.45)], look: 0.35, light: None },
+        Doll { tall: 0.088, coat: 1, legs: 4, hat: 2, hat_tag: 10, scarf: 3, skirt: true, lean: 0.05, back: 1.10, side: 0.05, free: 1.0, arms: [(1.95, 0.0), (1.20, 0.0)], look: 0.0, light: None },
+    ];
+    if which < 5 {
+        return doll(m, &all[which]);
+    }
+    let pair = [
+        Doll { tall: 0.118, coat: 8, legs: 5, hat: 1, hat_tag: 5, scarf: 2, skirt: false, lean: 0.16, back: 0.60, side: 0.16, free: -1.0, arms: [(0.95, 0.65), (1.02, 0.12)], look: 0.42, light: Some(0) },
+        Doll { tall: 0.108, coat: 1, legs: 4, hat: 0, hat_tag: 3, scarf: 3, skirt: true, lean: 0.12, back: 0.80, side: 0.16, free: 1.0, arms: [(1.06, 0.12), (1.45, -0.1)], look: -0.42, light: None },
+    ];
+    let mut light = None;
+    for (x, d) in [(-0.0395f32, &pair[0]), (0.0375, &pair[1])] {
+        let from = mark(m);
+        let to = v3(x, 0.0, 0.0);
+        let hand = doll(m, d);
+        shift(m, from, &Pose::at(to));
+        light = light.or(hand.map(|p| p + to));
+    }
+    light
+}

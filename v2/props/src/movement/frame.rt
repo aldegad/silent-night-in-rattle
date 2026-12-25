@@ -1,0 +1,532 @@
+//! What stands still: the bedplate, the plates and bridges with their jewels and screws, the body of the comb, and the
+//! case.
+
+use crate::movement::*;
+use crate::movement::shape::{cut, lathe, outline, Bench, Skins, P2 as Spot};
+use crate::movement::train::{FLY_HIGH, FLY_LOW};
+use craft::blob::melt;
+use craft::kinds::{VELVET, WALNUT};
+use craft::mesh::{smooth_path, Mesh, Seams, Stuff, SHEET};
+use maths::{noise3, sat, v3, Frame, PI, TAU, V3};
+
+const X: V3 = v3(1.0, 0.0, 0.0);
+
+/// The dark plates, with a line of gold about them.
+fn dark() -> Skins {
+    Skins { face: metal(DARK, ROUNDS), side: metal(DARK, SATIN), edge: metal(GILT, POLISHED) }
+}
+
+/// The bridges.
+fn bridge() -> Skins {
+    Skins { face: metal(GILT, STRIPES), side: metal(GILT, SATIN), edge: metal(GILT, POLISHED) }
+}
+
+/// A bench at a point, whose way out is `c`.
+fn bench(at: V3, c: V3, turn: f32) -> Bench {
+    let f = Frame::about(c);
+    let a = f.s.spin(c, turn);
+    Bench { at, a, b: c.cross(a), c }
+}
+
+/// The head of a blued screw on a face whose way out is `c`: a low dome with a slot across it.
+pub fn screw_head(m: &mut Mesh, at: V3, c: V3, r: f32, turn: f32) {
+    let blue = metal(BLUE, POLISHED);
+    let s = bench(at, c, turn);
+    let edge = r * 0.10;
+    let (big, high, dome) = (r - edge, r * 0.50, r * 0.15);
+    let (gap, low) = (r * 0.125, r * 0.16);
+    let top = |x: f32, y: f32| high - dome * (x * x + y * y) / (big * big);
+    let out = |x: f32, y: f32| {
+        let k = 2.0 * dome / (big * big);
+        (s.a * (x * k) + s.b * (y * k) + s.c).unit()
+    };
+    let (n, k) = (22usize, 9usize);
+    for side in [-1.0f32, 1.0] {
+        // The dome on this side of the slot, in rows along it.
+        let first = m.at.len() as u32;
+        let from = (gap / big).asin();
+        for j in 0..=k {
+            let a = from + (PI * 0.5 - from) * j as f32 / k as f32;
+            let (y, half) = (big * a.sin() * side, big * a.cos());
+            for i in 0..=n {
+                let x = half * (2.0 * i as f32 / n as f32 - 1.0);
+                m.vertex(s.to(x, y, top(x, y)), out(x, y), x, y);
+            }
+        }
+        let row = n as u32 + 1;
+        for j in 0..k as u32 {
+            for i in 0..n as u32 {
+                let a = first + j * row + i;
+                let (b, c, d) = (a + 1, a + row, a + row + 1);
+                if side > 0.0 {
+                    m.face(a, b, c, blue);
+                    m.face(b, d, c, blue);
+                } else {
+                    m.face(a, c, b, blue);
+                    m.face(b, c, d, blue);
+                }
+            }
+        }
+        // The slot's wall.
+        let first = m.at.len() as u32;
+        let half = (big * big - gap * gap).sqrt();
+        for i in 0..=n {
+            let x = half * (2.0 * i as f32 / n as f32 - 1.0);
+            m.vertex(s.to(x, gap * side, low), s.b * -side, x, 0.0);
+            m.vertex(s.to(x, gap * side, top(x, gap)), s.b * -side, x, 1.0);
+        }
+        for i in 0..n as u32 {
+            let a = first + 2 * i;
+            m.face(a, a + 1, a + 2, blue);
+            m.face(a + 1, a + 3, a + 2, blue);
+        }
+        // The rim: a bevel, and the wall under it.
+        for (r0, h0, r1, h1) in [(big, high - dome, r, high - dome - edge), (r, high - dome - edge, r, -0.004)] {
+            let l = ((r1 - r0) * (r1 - r0) + (h1 - h0) * (h1 - h0)).sqrt();
+            let (nr, nh) = ((h0 - h1) / l, (r1 - r0) / l);
+            let first = m.at.len() as u32;
+            for i in 0..=2 * n {
+                let a = from + (PI - 2.0 * from) * i as f32 / (2 * n) as f32;
+                let w = s.a * a.cos() + s.b * (a.sin() * side);
+                m.vertex(at + w * r0 + c * h0, w * nr + c * nh, a, 0.0);
+                m.vertex(at + w * r1 + c * h1, w * nr + c * nh, a, 1.0);
+            }
+            for i in 0..2 * n as u32 {
+                let a = first + 2 * i;
+                m.face(a, a + 1, a + 2, blue);
+                m.face(a + 1, a + 3, a + 2, blue);
+            }
+        }
+    }
+    // The slot's floor.
+    let first = m.at.len() as u32;
+    for (x, y) in [(-r, -gap), (r, -gap), (r, gap), (-r, gap)] {
+        m.vertex(s.to(x * 0.985, y, low), c, x, y);
+    }
+    m.face(first, first + 1, first + 2, blue);
+    m.face(first, first + 2, first + 3, blue);
+}
+
+/// A screw in a polished sink: a ring of gold about its head.
+fn screw_in(m: &mut Mesh, at: V3, c: V3, r: f32, turn: f32) {
+    let g = metal(GILT, POLISHED);
+    lathe(m, at, c, &[(r * 1.42, -0.002), (r * 1.40, 0.010), (r * 1.30, 0.016), (r * 1.10, 0.004), (r * 0.9, 0.003)], 72, g);
+    screw_head(m, at + c * 0.004, c, r, turn);
+}
+
+/// A jewel in its setting on a face at `at`: `r` is the stone's radius and `hole` the pivot's.
+fn jewel(m: &mut Mesh, at: V3, c: V3, r: f32, hole: f32, screws: usize) {
+    let g = metal(GILT, POLISHED);
+    let wide = if screws > 0 { r * 2.10 } else { r * 1.50 };
+    let (bed, lip) = (0.036, r * 1.16);
+    // The setting: a turned face between two polished bevels, and a lip about the stone.
+    lathe(m, at, c, &[(wide, -0.004), (wide, bed - 0.012), (wide - 0.012, bed)], 96, g);
+    lathe(m, at, c, &[(wide - 0.012, bed), (lip, bed)], 96, metal(GILT, TURNED));
+    lathe(m, at, c, &[(lip, bed), (r * 1.01, bed - 0.018), (r * 0.99, bed - 0.026)], 96, g);
+    // A stone that swells like a lens, with a cup for the oil about its hole.
+    let (foot, swell, cup) = (0.012f32, r * 0.34, r * 0.46);
+    let high = |x: f32| foot + swell * (1.0 - (x / r).powi(2)).max(0.0).sqrt();
+    let mut p: Vec<Spot> = Vec::new();
+    for i in 0..=14 {
+        let a = i as f32 / 14.0 * (1.0 - cup / r).acos().min(PI * 0.5);
+        let x = (r * a.cos()).max(cup);
+        p.push((x, high(x)));
+    }
+    let top = high(cup);
+    for i in 1..=10 {
+        let t = i as f32 / 10.0;
+        p.push((cup + (hole * 1.12 - cup) * t, top - (top - foot - 0.002) * (1.0 - (1.0 - t) * (1.0 - t)).sqrt()));
+    }
+    crate::movement::shape::turned(m, at, c, &p, 84, metal(STONE, POLISHED));
+    // The dark of the hole about the pivot.
+    lathe(m, at, c, &[(hole * 1.13, foot + 0.003), (hole * 1.10, 0.002), (0.0, 0.002)], 40, metal(DARK, SATIN));
+    let f = Frame::about(c);
+    for k in 0..screws {
+        let a = (k as f32 + 0.25) / screws as f32 * TAU;
+        screw_head(m, at + (f.s * a.cos() + f.t * a.sin()) * (r * 1.63) + c * (bed - 0.002), c, r * 0.27, a * 2.3);
+    }
+}
+
+fn far(p: Spot, a: Spot, b: Spot) -> f32 {
+    let (px, py, bx, by) = (p.0 - a.0, p.1 - a.1, b.0 - a.0, b.1 - a.1);
+    let h = sat((px * bx + py * by) / (bx * bx + by * by).max(1e-12));
+    let (x, y) = (px - bx * h, py - by * h);
+    (x * x + y * y).sqrt()
+}
+
+/// An arm that follows a curve: how far `p` is from it. The curve's points have the arm's half width with them.
+pub struct Arm {
+    points: Vec<V3>,
+}
+
+impl Arm {
+    pub fn new(points: &[(f32, f32, f32)]) -> Arm {
+        let p: Vec<V3> = points.iter().map(|p| v3(p.0, p.1, p.2)).collect();
+        Arm { points: smooth_path(&p, 14) }
+    }
+
+    pub fn off(&self, p: Spot) -> f32 {
+        let mut d = f32::INFINITY;
+        for w in self.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let k = far(p, (a.x, a.y), (b.x, b.y)) - 0.5 * (a.z + b.z);
+            d = d.min(k);
+        }
+        d
+    }
+}
+
+pub fn round(p: Spot, at: Spot, r: f32) -> f32 {
+    let (x, y) = (p.0 - at.0, p.1 - at.1);
+    (x * x + y * y).sqrt() - r
+}
+
+fn rounded(x0: f32, x1: f32, z0: f32, z1: f32, r: f32) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for (cz, cx, from) in [(z1 - r, x1 - r, 0.0f32), (z0 + r, x1 - r, 0.25), (z0 + r, x0 + r, 0.5), (z1 - r, x0 + r, 0.75)] {
+        for i in 0..=14 {
+            let a = (from + 0.25 * i as f32 / 14.0) * TAU;
+            out.push((cz + r * a.cos(), cx + r * a.sin()));
+        }
+    }
+    out
+}
+
+/// A pillar from the bedplate up to `top`.
+fn pillar(m: &mut Mesh, x: f32, z: f32, top: f32) {
+    let g = metal(GILT, LATHE_Y);
+    lathe(
+        m,
+        v3(x, 0.0, z),
+        V3::UP,
+        &[(0.26, 0.0), (0.26, 0.07), (0.235, 0.095), (0.17, 0.12), (0.155, 0.16), (0.155, top - 0.16), (0.17, top - 0.12), (0.225, top - 0.095), (0.24, top - 0.07), (0.24, top)],
+        72,
+        g,
+    );
+}
+
+/// The whole frame.
+pub fn frame() -> Mesh {
+    let mut m = Mesh::new();
+    bed(&mut m);
+    plates(&mut m);
+    fingers(&mut m);
+    cock(&mut m);
+    comb_body(&mut m);
+    barrel_bridge(&mut m);
+    m
+}
+
+fn bed(m: &mut Mesh) {
+    let s = Bench::lying(0.0);
+    cut(m, &s, &rounded(-5.3, 6.2, -6.4, 4.95, 0.55), &[], -0.24, 0.0, 0.045, dark());
+    for (x, z) in [(-4.85, -5.95), (5.75, -5.95), (-4.85, 4.5), (5.75, 4.5)] {
+        screw_in(m, v3(x, 0.0, z), V3::UP, 0.20, x * 1.7 + z);
+        lathe(m, v3(x, -0.24, z), -V3::UP, &[(0.30, 0.0), (0.30, 0.20), (0.24, 0.26), (0.0, 0.26)], 48, metal(GILT, SATIN));
+    }
+}
+
+/// The dark plate at the right that the train is set on, and the post at the left.
+fn plates(m: &mut Mesh) {
+    let (a, b, c) = (c1(), c2(), c3());
+    let arm = Arm::new(&[(b.0, b.1, 0.30), (b.0 - 0.36, b.1 - 0.72, 0.20), (c.0, c.1, 0.22)]);
+    let f = |y: f32, z: f32| -> f32 {
+        let p = (y, z);
+        let d = melt(round(p, a, 1.78), round(p, b, 1.46), 0.30);
+        let d = melt(d, melt(arm.off(p), round(p, c, 0.30), 0.2), 0.25);
+        // A foot along the bedplate.
+        let foot = (y - 0.42).max((z + 0.35).abs() - 2.35);
+        melt(d, foot, 0.5).max(-0.002 - y)
+    };
+    let (outer, holes) = outline((-0.05, -3.8), (3.9, 2.4), 0.020, f);
+    // Ground in circles about the cylinder's arbor, with a line of gold about it.
+    let about = |p: &Vec<Spot>| -> Vec<Spot> { p.iter().map(|q| (q.0 - CY, q.1)).collect() };
+    let holes: Vec<Vec<Spot>> = holes.iter().map(about).collect();
+    let k = Skins { face: metal(DARK, AROUND), side: metal(DARK, SATIN), edge: metal(GILT, POLISHED) };
+    let s = Bench { at: v3(4.0, CY, 0.0), ..Bench::standing(0.0) };
+    cut(m, &s, &about(&outer), &holes, 0.0, 0.16, 0.030, k);
+    let face = 4.16;
+    jewel(m, v3(face, b.0, b.1), X, 0.155, 0.043, 3);
+    jewel(m, v3(face, c.0, c.1), X, 0.125, 0.048, 0);
+    // A bush for the cylinder's arbor.
+    lathe(m, v3(face, a.0, a.1), X, &[(0.27, -0.002), (0.27, 0.020), (0.255, 0.032), (0.17, 0.032), (0.152, 0.018)], 72, metal(GILT, POLISHED));
+    lathe(m, v3(4.0, a.0, a.1), -X, &[(0.27, -0.002), (0.27, 0.020), (0.255, 0.032), (0.17, 0.032), (0.152, 0.018)], 72, metal(GILT, POLISHED));
+    for (y, z) in [(0.30, 1.72), (0.30, -2.42), (3.24, 0.62), (3.0, -2.35)] {
+        screw_in(m, v3(face, y, z), X, 0.10, y * 5.0 + z);
+    }
+    // The left post: a round head on a foot that spreads.
+    let f = |y: f32, z: f32| -> f32 {
+        let head = round((y, z), (CY, 0.0), 0.56);
+        let neck = (z.abs() - 0.30 - 0.55 * (1.0 - sat(y / 1.3)).powi(2)).max(y - CY);
+        let foot = (y - 0.16).max(z.abs() - 0.98);
+        melt(melt(head, neck, 0.35), foot, 0.10).max(-0.002 - y)
+    };
+    let (outer, holes) = outline((-0.05, -1.6), (2.6, 1.6), 0.020, f);
+    cut(m, &Bench::standing(-4.54), &outer, &holes, 0.0, 0.16, 0.028, bridge());
+    jewel(m, v3(-4.54, CY, 0.0), -X, 0.19, 0.065, 3);
+}
+
+/// The bridge over the train: one arm that swings from foot to foot by way of the three arbors.
+fn fingers(m: &mut Mesh) {
+    let (a, b, c) = (c1(), c2(), c3());
+    let long = Arm::new(&[
+        (0.42, 1.76, 0.17),
+        (0.98, 1.52, 0.140),
+        (1.58, 0.78, 0.140),
+        (a.0, a.1, 0.17),
+        (2.30, -0.62, 0.140),
+        (2.40, -1.16, 0.140),
+        (b.0, b.1, 0.16),
+        (1.64, -2.24, 0.130),
+        (1.60, -2.74, 0.125),
+        (c.0, c.1, 0.13),
+    ]);
+    let foot = Arm::new(&[(0.42, -2.36, 0.17), (0.98, -2.46, 0.130), (1.62, -2.30, 0.125)]);
+    let f = |y: f32, z: f32| -> f32 {
+        let p = (y, z);
+        let d = melt(long.off(p), foot.off(p), 0.24);
+        let d = melt(d, round(p, a, 0.36), 0.16);
+        let d = melt(d, round(p, b, 0.33), 0.16);
+        let d = melt(d, round(p, c, 0.26), 0.14);
+        melt(melt(d, round(p, (0.42, 1.76), 0.26), 0.12), round(p, (0.42, -2.36), 0.26), 0.12)
+    };
+    let (outer, holes) = outline((0.0, -3.6), (3.0, 2.2), 0.016, f);
+    cut(m, &Bench::standing(4.90), &outer, &holes, 0.0, 0.14, 0.024, bridge());
+    let face = 5.04;
+    let s = Bench::standing(face);
+    engrave(m, &s, "KUMA STUDIO", 0.095, &long.points[42..=84], 0.41, 0.38);
+    engrave(m, &s, "MADE IN RATTLE", 0.072, &long.points[0..=42], 0.96, 0.385);
+    jewel(m, v3(face, a.0, a.1), X, 0.150, 0.064, 3);
+    jewel(m, v3(face, b.0, b.1), X, 0.130, 0.042, 3);
+    jewel(m, v3(face, c.0, c.1), X, 0.150, 0.082, 0);
+    for (y, z) in [(0.42, 1.76), (0.42, -2.36)] {
+        screw_in(m, v3(face, y, z), X, 0.135, y * 3.0 + z);
+        // The pillar behind it.
+        lathe(m, v3(4.16, y, z), X, &[(0.21, 0.0), (0.21, 0.05), (0.14, 0.09), (0.125, 0.14), (0.125, 0.60), (0.14, 0.65), (0.21, 0.69), (0.21, 0.74)], 56, metal(GILT, LATHE_X));
+    }
+}
+
+/// Words cut into a face along a curve over it, as with a graver, and filled with black: every stroke has two walls that
+/// lean towards each other, and round ends. `curve` goes through the middle of the letters, and the words stand in the
+/// middle of what is left of it without `from` at its start and `to` at its end.
+fn engrave(m: &mut Mesh, s: &Bench, words: &str, high: f32, curve: &[V3], from: f32, to: f32) {
+    let (strokes, wide) = letters::set(words, high, 0.30);
+    let mut far = vec![0.0f32];
+    for w in curve.windows(2) {
+        let (dy, dz) = (w[1].x - w[0].x, w[1].y - w[0].y);
+        far.push(far[far.len() - 1] + (dy * dy + dz * dz).sqrt());
+    }
+    let start = 0.5 * (from + far[far.len() - 1] - to - wide);
+    let spot = |x: f32, y: f32| -> Spot {
+        let l = start + x;
+        let mut i = 0;
+        while i + 2 < curve.len() && far[i + 1] < l {
+            i += 1;
+        }
+        let (p, q, long) = (curve[i], curve[i + 1], far[i + 1] - far[i]);
+        let (dy, dz) = ((q.x - p.x) / long, (q.y - p.y) / long);
+        let (k, up) = (l - far[i], y - 0.5 * high);
+        (p.x + dy * k - dz * up, p.y + dz * k + dy * up)
+    };
+    let half = 0.055 * high;
+    let ink = metal(DARK, POLISHED);
+    // A wall that rises from the groove's middle to its edge at (y, z) from there.
+    let wall = |y: f32, z: f32| -> V3 { s.c * 0.60 - (s.a * y + s.b * z) * 0.80 };
+    for k in &strokes {
+        let (p, q) = (spot(k[0], k[1]), spot(k[2], k[3]));
+        let (dy, dz) = (q.0 - p.0, q.1 - p.1);
+        let l = (dy * dy + dz * dz).sqrt().max(1.0e-6);
+        let (dy, dz) = (dy / l, dz / l);
+        for side in [-1.0f32, 1.0] {
+            let (oy, oz) = (-dz * side, dy * side);
+            let first = m.at.len() as u32;
+            for (e, o) in [(p, 0.0), (p, half), (q, half), (q, 0.0)] {
+                m.vertex(s.to(e.0 + oy * o, e.1 + oz * o, 0.0010), wall(oy, oz), 0.0, 0.0);
+            }
+            let (b, c, d) = if side > 0.0 { (3, 2, 1) } else { (1, 2, 3) };
+            m.face(first, first + b, first + c, ink);
+            m.face(first, first + c, first + d, ink);
+        }
+        for e in [p, q] {
+            let first = m.at.len() as u32;
+            m.vertex(s.to(e.0, e.1, 0.0008), s.c, 0.0, 0.0);
+            for i in 0..=8 {
+                let (oz, oy) = (i as f32 / 8.0 * TAU).sin_cos();
+                m.vertex(s.to(e.0 + oy * half, e.1 + oz * half, 0.0008), wall(oy, oz), 0.0, 0.0);
+            }
+            for i in 1..9u32 {
+                m.face(first, first + i, first + i + 1, ink);
+            }
+        }
+    }
+}
+
+/// The cock that holds the endless screw and the fly between two jewels.
+fn cock(m: &mut Mesh) {
+    let s = screw();
+    let (low, high) = (s.y + FLY_LOW, s.y + FLY_HIGH);
+    let z = s.z;
+    let neck = Arm::new(&[
+        (-0.10, z - 0.86, 0.17),
+        (0.70, z - 0.80, 0.125),
+        (1.80, z - 0.80, 0.105),
+        (2.90, z - 0.82, 0.105),
+        (high - 0.18, z - 0.66, 0.105),
+        (high + 0.045, z - 0.32, 0.100),
+        (high + 0.050, z + 0.06, 0.100),
+    ]);
+    let arm = Arm::new(&[(low - 0.14, z - 0.82, 0.14), (low - 0.060, z - 0.45, 0.100), (low - 0.050, z + 0.06, 0.095)]);
+    let f = |y: f32, w: f32| -> f32 {
+        let p = (y, w);
+        let foot = (y - 0.10).max((w - z + 0.72).abs() - 0.62);
+        melt(melt(neck.off(p), arm.off(p), 0.20), foot, 0.24).max(-0.002 - y)
+    };
+    let (outer, holes) = outline((-0.05, z - 1.6), (high + 0.35, z + 0.5), 0.014, f);
+    let k = Skins { face: metal(GILT, SATIN), side: metal(GILT, POLISHED), edge: metal(GILT, POLISHED) };
+    cut(m, &Bench::standing(X3), &outer, &holes, -0.14, 0.14, 0.026, k);
+    jewel(m, v3(X3, high + 0.150, z), V3::UP, 0.075, 0.004, 0);
+    jewel(m, v3(X3, low + 0.045, z), V3::UP, 0.075, 0.027, 0);
+    for x in [-0.03f32, 0.03] {
+        let _ = x;
+    }
+    screw_in(m, v3(X3, 0.10, z - 0.36), V3::UP, 0.085, 0.7);
+}
+
+/// What the teeth of the comb grow from, and the block that it is screwed to.
+fn comb_body(m: &mut Mesh) {
+    let top = CY + REST + THICK;
+    let back = 4.42;
+    let mut o: Vec<Spot> = vec![(back, 3.80), (back, -3.80), (TIP + tooth_long(0), -3.80)];
+    for i in 0..45usize {
+        o.push((TIP + tooth_long(i), tooth_x(i)));
+    }
+    o.push((TIP + tooth_long(44), 3.80));
+    let s = Bench::lying(top);
+    let k = Skins { face: metal(STEEL, ALONG_Z), side: metal(STEEL, SATIN), edge: metal(STEEL, POLISHED) };
+    cut(m, &s, &o, &[], -0.22, 0.0, 0.008, k);
+    let block = rounded(-3.72, 3.72, 3.70, 4.34, 0.08);
+    let k = Skins { face: metal(GILT, SATIN), side: metal(GILT, ALONG_X), edge: metal(GILT, POLISHED) };
+    cut(m, &Bench::lying(0.0), &block, &[], 0.0, top - 0.22, 0.03, k);
+    for i in 0..7 {
+        let x = -3.30 + 1.10 * i as f32;
+        let at = v3(x, top, 4.02);
+        lathe(m, at, V3::UP, &[(0.245, -0.002), (0.245, 0.030), (0.228, 0.046), (0.15, 0.046), (0.14, 0.03)], 96, metal(GILT, POLISHED));
+        screw_head(m, at + v3(0.0, 0.044, 0.0), V3::UP, 0.175, i as f32 * 1.9 + 0.4);
+    }
+}
+
+/// The bridge over the barrel, which the ratchet turns on and the click is screwed to.
+fn barrel_bridge(m: &mut Mesh) {
+    let (x, z) = (BX, BZ);
+    let long = Arm::new(&[
+        (z + 0.30, x - 2.42, 0.28),
+        (z + 0.44, x - 1.75, 0.27),
+        (z + 0.34, x - 1.10, 0.25),
+        (z, x, 0.25),
+        (z - 0.34, x + 1.10, 0.25),
+        (z - 0.44, x + 1.75, 0.27),
+        (z - 0.30, x + 2.42, 0.28),
+    ]);
+    let f = |w: f32, u: f32| -> f32 {
+        let p = (w, u);
+        let d = melt(long.off(p), round(p, (z, x), 0.46), 0.20);
+        let d = melt(d, round(p, (z + CLICK.1, x + CLICK.0), 0.34), 0.16);
+        let d = melt(d, round(p, (z + 0.12, x - 1.72), 0.26), 0.20);
+        melt(melt(d, round(p, (z + 0.30, x - 2.42), 0.38), 0.12), round(p, (z - 0.30, x + 2.42), 0.38), 0.12)
+    };
+    let (outer, holes) = outline((z - 1.3, x - 3.1), (z + 1.3, x + 3.1), 0.016, f);
+    cut(m, &Bench::lying(DECK), &outer, &holes, -0.20, 0.0, 0.030, bridge());
+    for way in [-1.0f32, 1.0] {
+        let (px, pz) = (x + 2.42 * way, z - 0.30 * way);
+        pillar(m, px, pz, DECK - 0.20);
+        screw_in(m, v3(px, DECK, pz), V3::UP, 0.19, 0.6 + way);
+    }
+    // A jewel for the arbor, under the ratchet.
+    lathe(m, v3(x, DECK, z), V3::UP, &[(0.36, -0.002), (0.36, 0.018), (0.345, 0.026), (0.17, 0.026)], 96, metal(GILT, POLISHED));
+    // The foot of the click's spring, and a screw.
+    let foot = |w: f32, u: f32| -> f32 {
+        let p = (w, u);
+        let at = (z + SPRING.1, x + SPRING.0);
+        melt(round(p, at, 0.150), far(p, at, (z - 0.10, x - 1.66)) - 0.045, 0.12)
+    };
+    let (outer, holes) = outline((z - 0.4, x - 2.1), (z + 0.5, x - 1.4), 0.010, foot);
+    let k = Skins { face: metal(STEEL, POLISHED), side: metal(STEEL, POLISHED), edge: metal(STEEL, POLISHED) };
+    cut(m, &Bench::lying(RATCHET - 0.005), &outer, &holes, -0.075, 0.048, 0.010, k);
+    screw_head(m, v3(x + SPRING.0, RATCHET + 0.043, z + SPRING.1), V3::UP, 0.105, 1.1);
+}
+
+/// A flat blade on its edge along a path in a level plane: half as high as `high` and half as thick as `thick`.
+pub fn ribbon(m: &mut Mesh, path: &[V3], high: f32, thick: f32, stuff: Stuff) {
+    let n = path.len() - 1;
+    let c = (thick * 0.5).min(high * 0.3);
+    let ring = [
+        (thick, -high + c), (thick, high - c), (thick - c * 0.8, high), (-thick + c * 0.8, high),
+        (-thick, high - c), (-thick, -high + c), (-thick + c * 0.8, -high), (thick - c * 0.8, -high),
+    ];
+    let way = |i: usize| -> V3 {
+        let (a, b) = (path[i.saturating_sub(1)], path[(i + 1).min(n)]);
+        let d = (b - a).unit();
+        v3(d.z, 0.0, -d.x)
+    };
+    for k in 0..8 {
+        let (p, q) = (ring[k], ring[(k + 1) % 8]);
+        let (du, dv) = (q.0 - p.0, q.1 - p.1);
+        let l = (du * du + dv * dv).sqrt();
+        let first = m.at.len() as u32;
+        for i in 0..=n {
+            let o = way(i);
+            let normal = (o * (dv / l) - V3::UP * (du / l)).unit();
+            m.vertex(path[i] + o * p.0 + V3::UP * p.1, normal, i as f32, 0.0);
+            m.vertex(path[i] + o * q.0 + V3::UP * q.1, normal, i as f32, 1.0);
+        }
+        for i in 0..n as u32 {
+            let a = first + 2 * i;
+            m.face(a, a + 1, a + 2, stuff);
+            m.face(a + 1, a + 3, a + 2, stuff);
+        }
+    }
+    for (i, turn) in [(0usize, -1.0f32), (n, 1.0)] {
+        let o = way(i);
+        let d = v3(-o.z, 0.0, o.x) * turn;
+        let first = m.at.len() as u32;
+        for p in ring {
+            m.vertex(path[i] + o * p.0 + V3::UP * p.1, d, 0.0, 0.0);
+        }
+        for k in 1..7u32 {
+            m.face(first, first + k, first + k + 1, stuff);
+        }
+    }
+}
+
+/// The case: velvet under the movement, and a frame of walnut about it.
+pub fn case() -> Mesh {
+    let mut m = Mesh::new();
+    let floor = -0.50;
+    m.sheet(160, 140, SHEET, Stuff { kind: VELVET, tag: 0 }, |u, v| {
+        let (x, z) = (-8.5 + 18.0 * u, 7.6 - 17.0 * v);
+        let soft = 0.050 * noise3(v3(x * 0.55, 3.0, z * 0.55)) + 0.020 * noise3(v3(x * 1.7, 7.0, z * 1.7));
+        // It is drawn up along the walls.
+        let wall = [x + 7.4, 8.4 - x, z + 8.4, 6.9 - z].into_iter().fold(9.0f32, |a, b| a.min(b));
+        v3(x, floor + soft + 0.45 * (1.0 - sat(wall / 0.55)).powi(2), z)
+    });
+    // The frame's section, from the inside over the top to the outside, as (outward, height).
+    let section: Vec<Spot> = crate::movement::shape::soft(
+        &[(0.0, -0.60), (0.0, 0.02), (0.02, 0.14), (0.10, 0.20), (0.30, 0.215), (0.75, 0.20), (0.95, 0.12), (1.03, -0.05), (1.06, -0.40), (1.10, -1.4)],
+        6,
+    );
+    let path = rounded(-7.4, 8.4, -8.4, 6.9, 0.9);
+    let n = path.len();
+    let k = section.len() - 1;
+    let along = Seams { around: false, start: false, end: false };
+    m.sheet(k, n, along, Stuff { kind: WALNUT, tag: 0 }, |u, v| {
+        let i = (v * n as f32 + 0.5) as usize % n;
+        let j = ((u * k as f32 + 0.5) as usize).min(k);
+        let (a, b) = (path[(i + n - 1) % n], path[(i + 1) % n]);
+        let (dz, dx) = (b.0 - a.0, b.1 - a.1);
+        let l = (dz * dz + dx * dx).sqrt().max(1e-9);
+        let (oz, ox) = (dx / l, -dz / l);
+        let s = section[j];
+        v3(path[i].1 + ox * s.0, s.1, path[i].0 + oz * s.0)
+    });
+    m
+}

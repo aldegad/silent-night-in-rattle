@@ -1,0 +1,472 @@
+//! The walk of a ray through a tree of boxes, eight to a node, over triangles and balls.
+//!
+//! The tree is built elsewhere, by code that nothing is proved about. `Tree::seal` looks once at every reference
+//! in it, and what it gives back is a tree that no ray can lead astray: every step lands on a node or a pack that
+//! is there, never more than `STACK` references are put off, and every walk ends.
+
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+/// A reference below this leads to a node. From here on it leads to a pack of triangles, and from
+/// `LEAF + BALLS` on to a pack of balls.
+pub const LEAF: u32 = 1 << 31;
+pub const BALLS: u32 = 1 << 30;
+pub const INDEX: u32 = BALLS - 1;
+pub const NOTHING: u32 = u32::MAX;
+/// No path from the root has more nodes than this.
+pub const DEEPEST: usize = 18;
+/// A node puts off seven children at most, and each goes less far down, so this holds all that a ray puts off.
+pub const STACK: usize = 7 * DEEPEST;
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub lo: [f32x8; 3],
+    pub hi: [f32x8; 3],
+    pub child: [u32; 8],
+}
+
+/// Eight triangles: a corner and the two edges from it.
+#[derive(Clone, Copy)]
+pub struct Tris {
+    pub at: [f32x8; 3],
+    pub e1: [f32x8; 3],
+    pub e2: [f32x8; 3],
+    pub id: [u32; 8],
+}
+
+#[derive(Clone, Copy)]
+pub struct Balls {
+    pub at: [f32x8; 3],
+    pub r: f32x8,
+    pub id: [u32; 8],
+}
+
+/// Where a ray meets a primitive. `id` is `NOTHING` for a miss, and `t` is then as far as the ray looked.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+    pub id: u32,
+}
+
+/// A tree whose every reference has been looked at.
+#[derive(Drop)]
+pub struct Tree {
+    nodes: Vec<Node>,
+    tris: Vec<Tris>,
+    balls: Vec<Balls>,
+    /// How many steps down the tree goes on from each node. No ray reads this: it's what the proofs count with.
+    rank: Vec<u8>,
+    root: u32,
+    /// Every primitive's number is below this.
+    count: u32,
+    ghost ranked: { specs.AreRanked rank (length nodes) },
+    ghost woven: { specs.AreAllWoven nodes rank (length tris) (length balls) },
+    ghost tris_known: { specs.AreTrisKnown count tris },
+    ghost balls_known: { specs.AreBallsKnown count balls },
+    ghost rooted: { (root ≡ specs.NOTHING) ⊎ specs.Leads rank (length tris) (length balls) root },
+}
+
+/// A ray as eight-wide copies of what the tests need.
+#[derive(Clone, Copy)]
+pub(crate) struct Wide {
+    o: [f32x8; 3],
+    d: [f32x8; 3],
+    inv: [f32x8; 3],
+    /// Minus the origin times `inv`.
+    org: [f32x8; 3],
+    pub(crate) near: f32x8,
+}
+
+#[inline(always)]
+fn lesser(a: f32x8, b: f32x8) -> f32x8 {
+    a.simd_lt(b).select(a, b)
+}
+
+#[inline(always)]
+fn greater(a: f32x8, b: f32x8) -> f32x8 {
+    b.simd_lt(a).select(a, b)
+}
+
+/// One over a direction, in every lane. A direction that is all but zero counts as one in 10⁹.
+#[inline(always)]
+fn inverse(x: f32) -> f32x8 {
+    let x = if x > 1e-9 || x < -1e-9 {
+        x
+    } else if x < 0.0 {
+        -1e-9
+    } else {
+        1e-9
+    };
+    f32x8::splat(1.0) / f32x8::splat(x)
+}
+
+impl Wide {
+    #[inline(always)]
+    pub(crate) fn new(o: &[f32; 3], d: &[f32; 3], near: f32) -> Wide {
+        let inv = [inverse(d[0]), inverse(d[1]), inverse(d[2])];
+        let o = [f32x8::splat(o[0]), f32x8::splat(o[1]), f32x8::splat(o[2])];
+        Wide {
+            o,
+            d: [f32x8::splat(d[0]), f32x8::splat(d[1]), f32x8::splat(d[2])],
+            inv,
+            org: [-(o[0] * inv[0]), -(o[1] * inv[1]), -(o[2] * inv[2])],
+            near: f32x8::splat(near),
+        }
+    }
+
+    /// Which of a node's boxes the ray passes through between `from` and `far`, and where it enters each.
+    #[inline(always)]
+    pub(crate) fn boxes(&self, n: &Node, from: f32x8, far: f32x8) -> (u8, f32x8) {
+        let ax = n.lo[0].mul_add(self.inv[0], self.org[0]);
+        let bx = n.hi[0].mul_add(self.inv[0], self.org[0]);
+        let ay = n.lo[1].mul_add(self.inv[1], self.org[1]);
+        let by = n.hi[1].mul_add(self.inv[1], self.org[1]);
+        let az = n.lo[2].mul_add(self.inv[2], self.org[2]);
+        let bz = n.hi[2].mul_add(self.inv[2], self.org[2]);
+        let enter = greater(
+            greater(lesser(ax, bx), lesser(ay, by)),
+            greater(lesser(az, bz), from),
+        );
+        let leave = lesser(lesser(greater(ax, bx), greater(ay, by)), lesser(greater(az, bz), far));
+        (enter.simd_le(leave * f32x8::splat(1.000_000_5)).to_bitmask() as u8, enter)
+    }
+
+    /// Möller and Trumbore's test, on eight triangles: which the ray meets, and where.
+    #[inline(always)]
+    fn triangles(&self, p: &Tris, far: f32x8) -> (u8, f32x8, f32x8, f32x8) {
+        let (d, e1, e2) = (&self.d, &p.e1, &p.e2);
+        let px = d[1].mul_add(e2[2], -(d[2] * e2[1]));
+        let py = d[2].mul_add(e2[0], -(d[0] * e2[2]));
+        let pz = d[0].mul_add(e2[1], -(d[1] * e2[0]));
+        let det = e1[0].mul_add(px, e1[1].mul_add(py, e1[2] * pz));
+        let inv = f32x8::splat(1.0) / det;
+        let sx = self.o[0] - p.at[0];
+        let sy = self.o[1] - p.at[1];
+        let sz = self.o[2] - p.at[2];
+        let u = sx.mul_add(px, sy.mul_add(py, sz * pz)) * inv;
+        let qx = sy.mul_add(e1[2], -(sz * e1[1]));
+        let qy = sz.mul_add(e1[0], -(sx * e1[2]));
+        let qz = sx.mul_add(e1[1], -(sy * e1[0]));
+        let v = d[0].mul_add(qx, d[1].mul_add(qy, d[2] * qz)) * inv;
+        let t = e2[0].mul_add(qx, e2[1].mul_add(qy, e2[2] * qz)) * inv;
+        let zero = f32x8::splat(0.0);
+        let ok = u.simd_ge(zero)
+            & v.simd_ge(zero)
+            & (u + v).simd_le(f32x8::splat(1.0))
+            & t.simd_gt(self.near)
+            & t.simd_lt(far);
+        (ok.to_bitmask() as u8, t, u, v)
+    }
+
+    #[inline(always)]
+    fn balls(&self, p: &Balls, far: f32x8) -> (u8, f32x8) {
+        let cx = p.at[0] - self.o[0];
+        let cy = p.at[1] - self.o[1];
+        let cz = p.at[2] - self.o[2];
+        let along = cx.mul_add(self.d[0], cy.mul_add(self.d[1], cz * self.d[2]));
+        let lx = cx - self.d[0] * along;
+        let ly = cy - self.d[1] * along;
+        let lz = cz - self.d[2] * along;
+        let rest = p.r * p.r - lx.mul_add(lx, ly.mul_add(ly, lz * lz));
+        let half = greater(rest, f32x8::splat(0.0)).sqrt();
+        let first = along - half;
+        let t = first.simd_gt(self.near).select(first, along + half);
+        let ok = rest.simd_gt(f32x8::splat(0.0)) & t.simd_gt(self.near) & t.simd_lt(far);
+        (ok.to_bitmask() as u8, t)
+    }
+}
+
+/// The place of the lowest bit that is set.
+#[inline(always)]
+fn lowest(mask: u8) -> usize
+    ensures { result < 8 }
+{
+    mask.trailing_zeros() as usize % 8
+}
+
+/// The mask without its lowest bit.
+#[inline(always)]
+fn rest(mask: u8) -> u8 {
+    mask & mask.wrapping_sub(1)
+}
+
+/// The nearest of the hits in one pack, if any is nearer than the one so far.
+#[inline(always)]
+fn nearest(mut mask: u8, t: f32x8, u: f32x8, v: f32x8, ids: &[u32; 8], mut hit: Hit) -> Hit
+    ensures { (result.id ≡ hit.id) ⊎ specs.IsOneOf ids.now result.id }
+{
+    let (t, u, v) = (t.to_array(), u.to_array(), v.to_array());
+    let mut left = mask.count_ones();
+    'lanes: while left > 0 {
+        left -= 1;
+        let i = lowest(mask);
+        mask = rest(mask);
+        if t[i] < hit.t {
+            hit = Hit { t: t[i], u: u[i], v: v[i], id: ids[i] };
+        }
+    }
+    hit
+}
+
+/// Goes on to the nearest of the children that the ray passes through, and puts the others off.
+#[inline(always)]
+pub(crate) fn descend(
+    child: &[u32; 8],
+    mut mask: u8,
+    enter: f32x8,
+    stack: &mut [u32; STACK],
+    reach: &mut [f32; STACK],
+    mut top: usize,
+) -> (u32, usize)
+    requires { top + 7 ≤ 126 }
+    ensures { specs.Pushes child.now top stack.old result.0 result.1 stack.new }
+{
+    let mut left = mask.count_ones();
+    let i = lowest(mask);
+    let mut at = child[i];
+    if left <= 1 {
+        return (at, top);
+    }
+    let enter = enter.to_array();
+    let mut nearest = enter[i];
+    'lanes: while left > 1 {
+        left -= 1;
+        mask = rest(mask);
+        let j = lowest(mask);
+        let (c, t) = (child[j], enter[j]);
+        if t < nearest {
+            stack[top] = at;
+            reach[top] = nearest;
+            at = c;
+            nearest = t;
+        } else {
+            stack[top] = c;
+            reach[top] = t;
+        }
+        top += 1;
+    }
+    (at, top)
+}
+
+/// How many are left once those that lie beyond `t` have been dropped from the top.
+#[inline(always)]
+pub(crate) fn drop_far(reach: &[f32; STACK], mut top: usize, t: f32) -> usize
+    requires { top ≤ 126 }
+    ensures { result ≤ top }
+{
+    'far: while top > 0 {
+        if reach[top - 1] < t {
+            break;
+        }
+        top -= 1;
+    }
+    top
+}
+
+/// How far down the tree goes on below a reference, if it leads anywhere: a node's children come after it.
+pub(crate) fn rank_of(rank: &[u8], tris: usize, balls: usize, after: usize, at: u32) -> Option<u8>
+    ensures { specs.IsChecked rank.now tris balls after at result }
+{
+    if at < LEAF {
+        let at = at as usize;
+        if at >= after && at < rank.len() {
+            Some(rank[at])
+        } else {
+            None
+        }
+    } else if at < LEAF + BALLS {
+        if ((at - LEAF) as usize) < tris { Some(0) } else { None }
+    } else {
+        if ((at - LEAF - BALLS) as usize) < balls { Some(0) } else { None }
+    }
+}
+
+/// How many steps down the tree goes on from each node. It gives nothing if a child comes before its parent, a
+/// reference leads past the end, or a path is longer than `DEEPEST`.
+pub(crate) fn ranks(nodes: &[Node], tris: usize, balls: usize) -> Option<Vec<u8>>
+    ensures {
+        (rank : _) → result ≡ Some rank
+        → specs.AreRanked rank (length nodes.now) × specs.AreAllWoven nodes.now rank tris balls
+    }
+{
+    let mut rank = vec![0u8; nodes.len()];
+    let mut i = nodes.len();
+    'nodes: while i > 0 {
+        i -= 1;
+        let mut most = 0u8;
+        let mut k = 0;
+        'lanes: while k < 8 {
+            let it = rank_of(&rank, tris, balls, i + 1, nodes[i].child[k])?;
+            if it > most {
+                most = it;
+            }
+            k += 1;
+        }
+        if most >= DEEPEST as u8 {
+            return None;
+        }
+        rank[i] = most + 1;
+    }
+    Some(rank)
+}
+
+/// Is every number in a pack below `count`, or `NOTHING`?
+fn are_known(ids: &[u32; 8], count: u32) -> bool
+    ensures { result ≡ true → specs.AreKnown count ids.now }
+{
+    let mut k = 0;
+    'lanes: while k < 8 {
+        if ids[k] >= count && ids[k] != NOTHING {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+impl Tree {
+    /// Looks at every reference and every number, once. It gives nothing if a child comes before its parent, a
+    /// reference leads past the end, a path is longer than `DEEPEST`, or a primitive's number isn't below `count`.
+    pub fn seal(nodes: Vec<Node>, tris: Vec<Tris>, balls: Vec<Balls>, root: u32, count: u32) -> Option<Tree>
+        ensures {
+            (it : _) → result ≡ Some it
+            → specs.IsSealed nodes tris balls root count it.nodes it.tris it.balls it.root it.count
+        }
+    {
+        let mut i = 0;
+        'tris: while i < tris.len() {
+            if !are_known(&tris[i].id, count) {
+                return None;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        'balls: while i < balls.len() {
+            if !are_known(&balls[i].id, count) {
+                return None;
+            }
+            i += 1;
+        }
+        let rank = ranks(&nodes, tris.len(), balls.len())?;
+        if root != NOTHING {
+            rank_of(&rank, tris.len(), balls.len(), 0, root)?;
+        }
+        Some(Tree { nodes, tris, balls, rank, root, count })
+    }
+
+    pub fn nodes(&self) -> &[Node]
+        ensures { result.now ≡ self.now.nodes }
+    {
+        &self.nodes
+    }
+
+    pub fn tris(&self) -> &[Tris]
+        ensures { result.now ≡ self.now.tris }
+    {
+        &self.tris
+    }
+
+    pub fn balls(&self) -> &[Balls]
+        ensures { result.now ≡ self.now.balls }
+    {
+        &self.balls
+    }
+
+    pub fn root(&self) -> u32
+        ensures { result ≡ self.now.root }
+    {
+        self.root
+    }
+
+    pub fn count(&self) -> u32
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    /// The first primitive that the ray from `o` along `d`, of length one, meets between `near` and `far`.
+    #[inline(never)]
+    pub fn closest(&self, o: [f32; 3], d: [f32; 3], near: f32, far: f32) -> Hit
+        ensures { specs.IsKnown self.now.count result.id }
+    {
+        let mut hit = Hit { t: far, u: 0.0, v: 0.0, id: NOTHING };
+        if self.root == NOTHING {
+            return hit;
+        }
+        let ray = Wide::new(&o, &d, near);
+        let mut fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut reach = [0.0f32; STACK];
+        let mut top = 0;
+        let mut at = self.root;
+        'walk: loop {
+            if at < LEAF {
+                let node = &self.nodes[at as usize];
+                let (mask, enter) = ray.boxes(node, f32x8::splat(0.0), fars);
+                if mask != 0 {
+                    (at, top) = descend(&node.child, mask, enter, &mut stack, &mut reach, top);
+                    continue;
+                }
+            } else if at < LEAF + BALLS {
+                let pack = &self.tris[(at - LEAF) as usize];
+                let (mask, t, u, v) = ray.triangles(pack, fars);
+                if mask != 0 {
+                    hit = nearest(mask, t, u, v, &pack.id, hit);
+                    fars = f32x8::splat(hit.t);
+                }
+            } else {
+                let pack = &self.balls[(at - LEAF - BALLS) as usize];
+                let (mask, t) = ray.balls(pack, fars);
+                if mask != 0 {
+                    let zero = f32x8::splat(0.0);
+                    hit = nearest(mask, t, zero, zero, &pack.id, hit);
+                    fars = f32x8::splat(hit.t);
+                }
+            }
+            top = drop_far(&reach, top, hit.t);
+            if top == 0 {
+                return hit;
+            }
+            top -= 1;
+            at = stack[top];
+        }
+    }
+
+    /// Does the ray meet anything between `near` and `far`? It looks at the nearest boxes first, as what is in the
+    /// way is mostly near.
+    #[inline(never)]
+    pub fn blocked(&self, o: [f32; 3], d: [f32; 3], near: f32, far: f32) -> bool {
+        if self.root == NOTHING {
+            return false;
+        }
+        let ray = Wide::new(&o, &d, near);
+        let fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut reach = [0.0f32; STACK];
+        let mut top = 0;
+        let mut at = self.root;
+        'walk: loop {
+            if at < LEAF {
+                let node = &self.nodes[at as usize];
+                let (mask, enter) = ray.boxes(node, f32x8::splat(0.0), fars);
+                if mask != 0 {
+                    (at, top) = descend(&node.child, mask, enter, &mut stack, &mut reach, top);
+                    continue;
+                }
+            } else if at < LEAF + BALLS {
+                if ray.triangles(&self.tris[(at - LEAF) as usize], fars).0 != 0 {
+                    return true;
+                }
+            } else if ray.balls(&self.balls[(at - LEAF - BALLS) as usize], fars).0 != 0 {
+                return true;
+            }
+            if top == 0 {
+                return false;
+            }
+            top -= 1;
+            at = stack[top];
+        }
+    }
+}

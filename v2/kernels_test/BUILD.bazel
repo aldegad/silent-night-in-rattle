@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "kernels_test",
+    o3 = True,
+    deps = [
+        "//kernels",
+        "//maths",
+        "@rattle//library/std",
+    ],
+)

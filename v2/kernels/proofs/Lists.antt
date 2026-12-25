@@ -1,0 +1,53 @@
+-- Reading lists, and putting children on the stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.kernels.specs.Tree use IsOneOf, Pushes
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, set
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub listed : {A : Type 0} (list : List A) (i : ℕ) {x : A} → get_elem? list i ≡ some x → i < length list
+listed [] _ found = absurd cc
+listed (_ ∷ _) zero found = grind_qf
+listed (_ ∷ rest) (suc i) found = let below : i < length rest = listed rest i found in grind_qf
+
+pub read : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ some x → get_or list i 0 ≡ x
+read [] _ found = absurd cc
+read (_ ∷ _) zero found = grind_qf
+read (_ ∷ rest) (suc i) found = read rest i found
+
+pub one_of : (list : List ℕ) (k : ℕ) {x : ℕ} → k < 8 → get_elem? list k ≡ some x → IsOneOf list x
+one_of list k small found = (k, (small, sym (read list k found)))
+
+pub pushed_none : {child old : List ℕ} {top at : ℕ} → IsOneOf child at → Pushes child top old at top old
+pushed_none one = record {
+  few = (omega, omega);
+  below = λ i h. refl;
+  pushed = λ i from below. absurd (omega only (from, below));
+  next = one;
+}
+
+pub pushed_one : {child old new : List ℕ} {top at above : ℕ} (put next : ℕ)
+    → Pushes child top old at above new
+    → above < top + 7
+    → above < length new
+    → IsOneOf child put
+    → IsOneOf child next
+    → Pushes child top old next (above + 1) (set new above put)
+pushed_one {child} {old} {new} {top} {at} {above} put next it room inside one onward =
+    let low : top ≤ above = it.few.0 in
+    record {
+      few = (omega, omega);
+      below = λ i h. get_or-set-ne new above i put 0 omega ∙ it.below i h;
+      pushed = λ i from below. elim (same_or_not i above) [
+        | inl same ↦ rw (same, get_or-set_same new above put 0 inside) one
+        | inr apart ↦
+            let own = it.pushed i from omega in
+            let kept : get_or (set new above put) i 0 ≡ get_or new i 0 = get_or-set-ne new above i put 0 omega in
+            (own.0, (own.1.0, kept ∙ own.1.1))
+      ];
+      next = onward;
+    }

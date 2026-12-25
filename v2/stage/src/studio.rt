@@ -1,0 +1,139 @@
+//! A studio: a dark room about a set, with frames of cloth in it that lamps stand behind, and fairy lights at its far
+//! end. The frames are bright in the middle and soft to their edges, and what a ray meets of them is worked out without
+//! anything being built. So a surface can weigh many ways for the light before it follows one, and shining metal, which
+//! is all mirrors, comes out all but free of noise.
+
+use craft::Lamp;
+use maths::{hash2, noise3, sat, step, unit_of, v3, Pose, TAU, V3};
+
+/// The lens that looks into the room, as the fairy lights need to know it.
+#[derive(Clone, Copy, Debug)]
+pub struct Eye {
+    /// Where it is, its right, its up, and the way that it looks.
+    pub pose: Pose,
+    pub focus: f32,
+    pub lens: f32,
+    /// Half the height of its picture, one length ahead.
+    pub tall: f32,
+    /// How brightly the fairy lights burn.
+    pub fairy: f32,
+    pub time: f32,
+}
+
+pub struct Studio {
+    /// The frames, each a pane that shines to its front only. Its `glow` is its light in the middle, and `way` is how
+    /// much darker its foot is than its top.
+    pub frames: Vec<Lamp>,
+    /// The room's own light from above, from about the level, and from below.
+    pub room: [V3; 3],
+    pub eye: Eye,
+}
+
+/// How far apart the fairy lights hang, in radians, and how large each is.
+const APART: f32 = 0.078;
+const OWN: f32 = 0.0046;
+
+/// The colour and strength of the fairy light in a cell of the sky, if there is one. Most of them are on a tree at the
+/// far side of the room, which is dense; the others hang about in strings.
+fn bulb(id: u32, a: f32, e: f32) -> Option<V3> {
+    let u = |k: u32| unit_of(hash2(id, k));
+    let off = (a + 1.90 + TAU * 1.5).rem_euclid(TAU) - TAU * 0.5;
+    let wide = 0.44 * sat((0.56 - e) / 1.02);
+    let tree = off.abs() < wide && e > -0.52;
+    let string = (e - 0.02 - 0.07 * (a * 5.0).sin()).abs() < 0.050 || (e + 0.13 - 0.06 * (a * 3.0 + 1.0).cos()).abs() < 0.050;
+    if u(1) > if tree { 0.80 } else if string { 0.74 } else { 0.10 } {
+        return None;
+    }
+    let hue = u(5);
+    let c = if hue < 0.74 {
+        v3(1.0, 0.47, 0.140).lerp(v3(1.0, 0.64, 0.32), u(6))
+    } else if hue < 0.86 {
+        v3(0.70, 0.050, 0.024)
+    } else if hue < 0.93 {
+        v3(0.07, 0.74, 0.19)
+    } else {
+        // White, but colder than the others.
+        v3(0.36, 0.56, 1.0) * 0.75
+    };
+    Some(c * (0.22 + 1.15 * u(8) * u(8)))
+}
+
+impl Studio {
+    /// What comes from the room along `d` to a point on the set.
+    #[inline]
+    pub fn seen(&self, o: V3, d: V3) -> V3 {
+        let [above, level, below] = self.room;
+        let mut sum = above.lerp(level, step(0.75, -0.10, d.y)).lerp(below, step(-0.05, -0.55, d.y));
+        for l in &self.frames {
+            let c = d.dot(l.n);
+            let far = (l.at - o).dot(l.n);
+            if c > -0.02 || far >= 0.0 {
+                continue;
+            }
+            let q = o + d * (far / c) - l.at;
+            let (x, y) = (q.dot(l.a) / l.a.length2(), q.dot(l.b) / l.b.length2());
+            if x.abs() >= 1.0 || y.abs() >= 1.0 {
+                continue;
+            }
+            let lean = 1.0 - l.way * (0.5 - 0.5 * y);
+            sum += l.glow * (step(1.0, 0.25, x.abs()) * step(1.0, 0.25, y.abs()) * lean);
+        }
+        sum
+    }
+
+    /// What the lens itself sees behind the set: the fairy lights, far out of focus. Lights so small would be discs that
+    /// one ray in sixty finds. So the discs are drawn. A ray tells which place in the picture it belongs to by where it
+    /// crosses the plane of focus, and from that follows by which spot of the lens a light would have come there. If
+    /// that spot is on the lens, it does.
+    pub fn behind(&self, o: V3, d: V3) -> V3 {
+        let e = &self.eye;
+        let (from, d) = (e.pose.back(o), e.pose.back_way(d));
+        if d.z <= 1.0e-3 || e.fairy <= 0.0 {
+            return V3::ZERO;
+        }
+        let sharp = from + d * ((e.focus - from.z) / d.z);
+        let q = (sharp.x / e.focus, sharp.y / e.focus);
+        // The lens's barrel cuts its opening towards the picture's corners.
+        let cut = (-0.30 * 0.56 * e.lens * q.0 / e.tall, -0.30 * 0.56 * e.lens * q.1 / e.tall);
+        let way = e.pose.way(v3(q.0, q.1, 1.0).unit());
+        let row = (way.y.asin() / APART).floor();
+        let wide = e.lens / e.focus;
+        let soft = OWN.min(wide) * 0.5 + 0.0009;
+        let mut sum = V3::ZERO;
+        for j in -1..=1 {
+            let r = row + j as f32;
+            let high = (r + 0.5) * APART;
+            let round = (TAU * high.cos() / APART).floor().max(1.0);
+            let col = (way.x.atan2(way.z) / TAU * round).floor();
+            for i in -1..=1 {
+                let c = (col + i as f32).rem_euclid(round);
+                let id = hash2(r as i32 as u32, c as i32 as u32);
+                let (a, h) = (
+                    (c + 0.5 + 0.86 * (unit_of(hash2(id, 21)) - 0.5)) / round * TAU,
+                    high + 0.86 * (unit_of(hash2(id, 22)) - 0.5) * APART,
+                );
+                let v = e.pose.back_way(v3(h.cos() * a.sin(), h.sin(), h.cos() * a.cos()));
+                if v.z < 0.2 {
+                    continue;
+                }
+                let (x, y) = (q.0 - v.x / v.z, q.1 - v.y / v.z);
+                let off = (x * x + y * y).sqrt();
+                if off > wide + soft {
+                    continue;
+                }
+                let Some(c) = bulb(id, a, h) else {
+                    continue;
+                };
+                let (s, t) = (x * e.focus - cut.0, y * e.focus - cut.1);
+                let edge = off.max((s * s + t * t).sqrt() / e.focus);
+                let inside = step(wide + soft, wide - soft, edge);
+                // Real lenses draw the rim of the disc brighter, and nothing in it is quite even.
+                let rim = 0.84 + 0.36 * (edge / wide.max(1.0e-5)).min(1.0).powi(6) + 0.05 * noise3(v3(x * 260.0, y * 260.0, unit_of(id) * 90.0));
+                let beat = 1.0 + 0.10 * (e.time * (1.1 + 0.9 * unit_of(hash2(id, 77))) + unit_of(id) * 40.0).sin();
+                sum += c * (inside * rim * beat);
+            }
+        }
+        // Spread over its disc, a light is as much dimmer as the disc is larger.
+        sum * (52.0 * e.fairy * OWN * OWN / (OWN * OWN + wide * wide))
+    }
+}

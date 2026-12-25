@@ -1,0 +1,93 @@
+//! Where something out of focus stands before other things, its rim is spread over some pixels, and each of those knows but
+//! one way: to the one or to the others. The air would lie on such a rim like pepper and salt. So here its veil is spread
+//! there as widely as the lens spreads the rim.
+
+use crate::{Shot, Veil};
+use maths::step;
+use post::rows_of;
+
+/// No disc is taken for wider than this, in pixels from its middle.
+const MOST: f32 = 15.0;
+/// Pixels are looked through in squares of this size, and one that has no rim in it or beside it is left alone.
+const SQUARE: usize = 16;
+/// In how many places a disc is looked at.
+const PLACES: usize = 56;
+/// What is nearer by this share stands before the other.
+const BEFORE: f32 = 0.97;
+
+pub fn soft(veil: Vec<Veil>, shot: &Shot) -> Vec<Veil> {
+    let (w, h, far) = (shot.width, shot.height, shot.far);
+    let c = shot.camera();
+    // How far the lens spreads what each pixel shows.
+    let wide = rows_of(0.0f32, w, h, shot.threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let (d, _, _) = shot.way(c, x, y);
+            *o = (c.blur(far[y * w + x] * d.dot(c.f.n), h) * 0.5).min(MOST);
+        }
+    });
+    // The nearest and the farthest in each square, and the widest disc.
+    let (across, down) = (w.div_ceil(SQUARE), h.div_ceil(SQUARE));
+    let mut own = vec![(f32::MAX, 0.0f32, 0.0f32); across * down];
+    for y in 0..h {
+        for x in 0..w {
+            let (s, i) = (&mut own[y / SQUARE * across + x / SQUARE], y * w + x);
+            *s = (s.0.min(far[i]), s.1.max(far[i]), s.2.max(wide[i]));
+        }
+    }
+    let mut about = own.clone();
+    for y in 0..down {
+        for x in 0..across {
+            let s = &mut about[y * across + x];
+            for j in y.saturating_sub(1)..(y + 2).min(down) {
+                for i in x.saturating_sub(1)..(x + 2).min(across) {
+                    let o = own[j * across + i];
+                    *s = (s.0.min(o.0), s.1.max(o.1), s.2.max(o.2));
+                }
+            }
+        }
+    }
+    // They lie as the seeds of a sunflower do.
+    let places: Vec<(f32, f32, f32)> = (0..PLACES)
+        .map(|k| {
+            let (r, a) = (((k as f32 + 0.5) / PLACES as f32).sqrt(), k as f32 * 2.399_963_2);
+            (r * a.cos(), r * a.sin(), r)
+        })
+        .collect();
+    rows_of(Veil::NONE, w, h, shot.threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let i = y * w + x;
+            *o = veil[i];
+            let (near, end, most) = about[y / SQUARE * across + x / SQUARE];
+            if most < 0.7 || end < near * 1.04 {
+                continue;
+            }
+            let at = |p: &(f32, f32, f32), r: f32| {
+                let (px, py) = (x as f32 + p.0 * r + 0.5, y as f32 + p.1 * r + 0.5);
+                (py.max(0.0) as usize).min(h - 1) * w + (px.max(0.0) as usize).min(w - 1)
+            };
+            // The nearest thing whose rim comes as far as this pixel.
+            let (mut first, mut r) = (far[i], wide[i]);
+            for p in &places {
+                let j = at(p, most);
+                if far[j] < first * BEFORE && wide[j] + 0.5 >= p.2 * most {
+                    (first, r) = (far[j], wide[j]);
+                }
+            }
+            if r < 0.7 {
+                continue;
+            }
+            let (mut through, mut light, mut all) = (veil[i].through, veil[i].own, 1.0f32);
+            for p in &places {
+                let j = at(p, r);
+                // What stands before it and is sharp has a rim of its own.
+                if far[j] >= first * BEFORE {
+                    through += veil[j].through;
+                    light += veil[j].own;
+                    all += 1.0;
+                }
+            }
+            let k = step(0.7, 1.6, r);
+            *o = Veil { through: maths::lerp(o.through, through / all, k), own: o.own.lerp(light * (1.0 / all), k) };
+        }
+    })
+}

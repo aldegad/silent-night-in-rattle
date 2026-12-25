@@ -1,0 +1,370 @@
+//! Winds and brass. Each player has a tone of their own, takes a breath before a phrase, tongues or ties the notes, and
+//! grows brighter as they grow louder.
+
+use crate::filter::{Biquad, Drift, Hiss};
+use crate::strings::{Given, Held, Stroke};
+use crate::tone::{Tone, Unrest, MOST, STEP};
+use crate::{db, pitch, rise, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Flute,
+    Oboe,
+    Clarinet,
+    Bassoon,
+    Horn,
+    Trumpet,
+    Trombone,
+    Tuba,
+}
+
+#[derive(Clone, Copy)]
+pub struct Winds {
+    pub kind: Kind,
+    pub players: usize,
+    pub seats: [f64; 4],
+    /// How freely they play: one is in the ranks, two is alone with the tune.
+    pub free: f64,
+    pub seed: u64,
+}
+
+/// How strong the first twelve harmonics are, in decibels, when the player gives little, half and all of what they can.
+/// They are means over many single notes of real players, measured from the recordings which the University of Iowa
+/// gives away; nothing of the recordings themselves is in here. A reed or a flute is told by the number of its harmonics,
+/// and that changes from one register to the next, whose middle is given in hertz.
+type Rows = (f64, [[f64; 12]; 3]);
+
+const FLUTE: [Rows; 4] = [
+    (610.0, [[0.0, -19.0, -20.0, -33.0, -43.0, -50.0, -53.0, -57.0, -62.0, -68.0, -70.0, -72.0], [-1.0, -8.0, -15.0, -24.0, -34.0, -38.0, -43.0, -48.0, -53.0, -55.0, -58.0, -60.0], [-3.0, -3.0, -13.0, -23.0, -24.0, -33.0, -40.0, -43.0, -45.0, -48.0, -54.0, -56.0]]),
+    (860.0, [[0.0, -18.0, -25.0, -45.0, -46.0, -52.0, -57.0, -66.0, -68.0, -69.0, -72.0, -74.0], [0.0, -18.0, -20.0, -34.0, -34.0, -46.0, -46.0, -53.0, -58.0, -59.0, -62.0, -64.0], [0.0, -16.0, -19.0, -33.0, -37.0, -49.0, -49.0, -55.0, -56.0, -58.0, -60.0, -62.0]]),
+    (1_220.0, [[0.0, -25.0, -30.0, -47.0, -47.0, -55.0, -62.0, -62.0, -68.0, -72.0, -76.0, -80.0], [0.0, -15.0, -21.0, -36.0, -36.0, -43.0, -45.0, -50.0, -54.0, -58.0, -62.0, -66.0], [0.0, -15.0, -24.0, -38.0, -40.0, -45.0, -47.0, -49.0, -53.0, -57.0, -61.0, -65.0]]),
+    (1_720.0, [[0.0, -30.0, -40.0, -50.0, -53.0, -56.0, -60.0, -64.0, -68.0, -72.0, -76.0, -80.0], [0.0, -23.0, -30.0, -44.0, -44.0, -48.0, -52.0, -56.0, -60.0, -64.0, -68.0, -72.0], [0.0, -23.0, -30.0, -44.0, -44.0, -48.0, -52.0, -56.0, -60.0, -64.0, -68.0, -72.0]]),
+];
+const OBOE: [Rows; 4] = [
+    (305.0, [[-7.0, -7.0, -9.0, -5.0, -10.0, -34.0, -36.0, -39.0, -39.0, -37.0, -41.0, -46.0], [-16.0, -14.0, -11.0, -4.0, -4.0, -21.0, -29.0, -31.0, -30.0, -29.0, -31.0, -35.0], [-15.0, -13.0, -13.0, -5.0, -5.0, -18.0, -27.0, -28.0, -28.0, -26.0, -27.0, -32.0]]),
+    (430.0, [[-6.0, -5.0, -4.0, -13.0, -26.0, -29.0, -37.0, -41.0, -45.0, -46.0, -49.0, -53.0], [-17.0, -11.0, -3.0, -5.0, -22.0, -25.0, -23.0, -24.0, -29.0, -36.0, -45.0, -50.0], [-16.0, -11.0, -2.0, -11.0, -27.0, -24.0, -21.0, -24.0, -25.0, -26.0, -33.0, -35.0]]),
+    (610.0, [[-3.0, -3.0, -19.0, -32.0, -41.0, -41.0, -44.0, -49.0, -57.0, -59.0, -62.0, -67.0], [-14.0, -1.0, -14.0, -27.0, -29.0, -31.0, -34.0, -42.0, -50.0, -56.0, -61.0, -64.0], [-11.0, -1.0, -20.0, -27.0, -25.0, -22.0, -31.0, -35.0, -40.0, -46.0, -51.0, -57.0]]),
+    (860.0, [[-2.0, -5.0, -21.0, -34.0, -33.0, -47.0, -51.0, -55.0, -58.0, -60.0, -63.0, -65.0], [-7.0, -2.0, -21.0, -22.0, -29.0, -43.0, -54.0, -61.0, -65.0, -66.0, -69.0, -70.0], [-2.0, -6.0, -20.0, -18.0, -20.0, -31.0, -37.0, -50.0, -52.0, -54.0, -56.0, -60.0]]),
+];
+const CLARINET: [Rows; 4] = [
+    (320.0, [[0.0, -37.0, -25.0, -51.0, -51.0, -58.0, -60.0, -61.0, -62.0, -66.0, -66.0, -69.0], [0.0, -35.0, -4.0, -23.0, -20.0, -29.0, -32.0, -39.0, -43.0, -46.0, -48.0, -53.0], [0.0, -36.0, -3.0, -21.0, -12.0, -27.0, -26.0, -29.0, -31.0, -34.0, -39.0, -41.0]]),
+    (465.0, [[0.0, -21.0, -29.0, -43.0, -50.0, -46.0, -50.0, -60.0, -62.0, -64.0, -68.0, -69.0], [0.0, -15.0, -16.0, -26.0, -22.0, -31.0, -36.0, -50.0, -55.0, -60.0, -60.0, -68.0], [0.0, -14.0, -10.0, -17.0, -15.0, -18.0, -33.0, -35.0, -41.0, -47.0, -55.0, -57.0]]),
+    (620.0, [[0.0, -20.0, -40.0, -51.0, -57.0, -59.0, -65.0, -67.0, -68.0, -70.0, -73.0, -76.0], [0.0, -18.0, -20.0, -30.0, -33.0, -41.0, -49.0, -51.0, -58.0, -61.0, -66.0, -68.0], [0.0, -20.0, -15.0, -31.0, -29.0, -30.0, -39.0, -44.0, -51.0, -58.0, -60.0, -62.0]]),
+    (880.0, [[0.0, -17.0, -48.0, -55.0, -66.0, -68.0, -71.0, -75.0, -77.0, -79.0, -81.0, -83.0], [0.0, -17.0, -20.0, -30.0, -41.0, -48.0, -50.0, -54.0, -59.0, -65.0, -68.0, -70.0], [0.0, -19.0, -25.0, -27.0, -32.0, -40.0, -47.0, -50.0, -54.0, -56.0, -60.0, -62.0]]),
+];
+const HORN: [Rows; 4] = [
+    (200.0, [[0.0, -5.5, -12.5, -20.0, -28.0, -38.0, -48.0, -56.0, -63.0, -69.0, -74.0, -78.0], [0.0, -5.4, -11.3, -16.6, -22.5, -30.0, -35.0, -39.0, -43.0, -47.0, -51.0, -55.0], [0.0, -3.6, -8.0, -11.7, -15.7, -21.0, -24.0, -27.0, -29.0, -31.0, -33.0, -35.0]]),
+    (300.0, [[0.0, -9.0, -22.0, -34.0, -46.0, -52.0, -60.0, -69.0, -73.0, -78.0, -82.0, -86.0], [0.0, -8.6, -16.5, -23.0, -29.0, -37.0, -42.0, -46.0, -51.0, -56.0, -60.0, -64.0], [0.0, -5.6, -11.0, -15.0, -19.0, -25.0, -28.0, -31.0, -34.0, -37.0, -40.0, -43.0]]),
+    (435.0, [[0.0, -13.0, -26.0, -36.0, -45.0, -59.0, -66.0, -74.0, -77.0, -80.0, -84.0, -88.0], [0.0, -10.0, -21.0, -26.0, -31.0, -43.0, -48.0, -53.0, -59.0, -63.0, -68.0, -73.0], [0.0, -7.0, -15.0, -17.0, -21.0, -30.0, -32.0, -34.0, -38.0, -41.0, -43.0, -45.0]]),
+    (600.0, [[0.0, -22.0, -36.0, -44.0, -60.0, -69.0, -72.0, -76.0, -80.0, -84.0, -88.0, -92.0], [0.0, -13.0, -22.0, -30.0, -40.0, -53.0, -58.0, -63.0, -68.0, -73.0, -78.0, -83.0], [0.0, -8.0, -14.0, -18.0, -23.0, -31.0, -34.0, -37.0, -41.0, -45.0, -49.0, -53.0]]),
+];
+
+/// The others are told by what their bell or their body lets out at each pitch, given here at so many hertz, and by how
+/// much the first eight harmonics stand out from that.
+type Outline = ([[f64; 12]; 3], [f64; 8]);
+const POINTS: [f64; 12] = [120.0, 250.0, 400.0, 600.0, 850.0, 1_200.0, 1_700.0, 2_400.0, 3_400.0, 4_800.0, 7_000.0, 11_000.0];
+
+const BASSOON: Outline = (
+    [
+        [-3.2, -1.2, 0.0, -5.2, -17.2, -29.1, -42.2, -52.6, -58.8, -66.2, -74.7, -82.6],
+        [-8.2, -3.8, 0.0, -2.1, -9.9, -16.1, -27.9, -40.8, -50.6, -60.1, -68.3, -75.8],
+        [-12.0, -6.0, 0.0, -0.5, -5.0, -9.0, -19.0, -31.0, -41.0, -52.0, -62.0, -72.0],
+    ],
+    [0.0, 2.0, 1.5, 1.0, 0.0, 0.0, 0.0, 0.0],
+);
+const TRUMPET: Outline = (
+    [
+        [-10.7, -6.7, -2.8, -0.9, 0.0, 0.0, -8.3, -25.8, -43.5, -58.6, -74.5, -90.6],
+        [-13.3, -9.0, -4.7, -2.4, -0.8, 0.0, -4.0, -11.9, -22.6, -34.8, -51.0, -72.0],
+        [-13.6, -8.9, -4.2, -1.6, 0.0, 0.0, -3.7, -10.2, -18.9, -30.9, -47.6, -70.6],
+    ],
+    [-6.8, -2.7, 0.5, 1.7, 1.7, 1.2, 1.3, 1.0],
+);
+const TROMBONE: Outline = (
+    [
+        [0.0, -0.8, -1.2, -3.6, -9.6, -22.3, -39.9, -56.2, -67.7, -73.5, -80.0, -90.0],
+        [-2.1, -1.7, 0.0, -0.2, -2.0, -6.7, -13.6, -23.4, -37.0, -53.8, -69.9, -83.2],
+        [-5.0, -3.5, -1.0, 0.0, 0.0, -2.5, -7.5, -14.5, -24.0, -37.0, -54.0, -74.0],
+    ],
+    [-4.6, -1.9, -0.2, 0.1, 0.7, 0.5, 0.4, 0.3],
+);
+const TUBA: Outline = (
+    [
+        [0.0, -3.0, -9.0, -20.0, -32.0, -45.0, -55.0, -62.0, -68.0, -74.0, -80.0, -86.0],
+        [-3.6, -0.2, 0.0, -7.1, -16.9, -29.7, -41.2, -48.0, -54.0, -60.0, -66.0, -72.0],
+        [-11.7, -5.0, -0.3, 0.0, -3.2, -8.6, -16.1, -26.4, -42.6, -57.3, -71.7, -86.0],
+    ],
+    [-4.4, 0.3, 1.4, 2.1, 1.7, 0.5, 0.4, 0.0],
+);
+
+/// Where `x` lies among the three ways to play, as the lower one and how far it is to the next.
+fn between(x: f64) -> (usize, f64) {
+    let u = ((x - 0.30) / 0.32).max(-0.3).min(2.15);
+    let i = if u < 1.0 { 0 } else { 1 };
+    (i, u - i as f64)
+}
+
+/// How strong each harmonic of a note at `f` is, in decibels, when the player gives `x` of what they can.
+fn colour(kind: Kind, f: f64, x: f64, count: usize, to: &mut [f64; MOST]) {
+    let (d, u) = between(x);
+    let mix = |row: &[[f64; 12]; 3], i: usize| row[d][i] + (row[d + 1][i] - row[d][i]) * u;
+    let rows: Option<&[Rows; 4]> = match kind {
+        Kind::Flute => Some(&FLUTE),
+        Kind::Oboe => Some(&OBOE),
+        Kind::Clarinet => Some(&CLARINET),
+        Kind::Horn => Some(&HORN),
+        _ => None,
+    };
+    if let Some(rows) = rows {
+        let mut k = 0;
+        while k < 2 && f > rows[k + 1].0 {
+            k += 1;
+        }
+        let (a, b) = (&rows[k], &rows[k + 1]);
+        let v = ((f / a.0).ln() / (b.0 / a.0).ln()).max(0.0).min(1.0);
+        for (n, o) in to.iter_mut().enumerate().take(count) {
+            let i = n.min(11);
+            let more = -3.0 * (n - i) as f64;
+            *o = mix(&a.1, i) * (1.0 - v) + mix(&b.1, i) * v + more;
+        }
+        return;
+    }
+    let (table, own) = match kind {
+        Kind::Bassoon => &BASSOON,
+        Kind::Trumpet => &TRUMPET,
+        Kind::Trombone => &TROMBONE,
+        _ => &TUBA,
+    };
+    let mut k = 0;
+    for (n, o) in to.iter_mut().enumerate().take(count) {
+        let at = f * (n + 1) as f64;
+        while k < 10 && at > POINTS[k + 1] {
+            k += 1;
+        }
+        let v = ((at / POINTS[k]).ln() / (POINTS[k + 1] / POINTS[k]).ln()).max(-0.5).min(1.5);
+        *o = mix(table, k) * (1.0 - v) + mix(table, k + 1) * v + if n < 8 { own[n] } else { 0.0 };
+    }
+}
+
+/// No two notes of an instrument are of one colour, as every hole and every length of pipe answers in its own way. How far
+/// a harmonic of a key lies from the mean, from about -2 to 2, always the same for the same instrument.
+fn stray(seed: u64, key: f64, n: usize) -> f64 {
+    let roll = |k: u64| {
+        let z = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key.round() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (n as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb) ^ k;
+        let z = (z ^ (z >> 31)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        ((z ^ (z >> 32)) & 0xffff) as f64 / 65_536.0 - 0.5
+    };
+    (roll(1) + roll(2) + roll(3)) * 1.35
+}
+
+/// What else tells them apart: how long a tongued note takes to speak, how far and how often the tone shakes, how much
+/// breath is heard, and where it is heard.
+fn habits(kind: Kind) -> (f64, f64, f64, f64, f64) {
+    match kind {
+        Kind::Flute => (0.055, 14.0, 4.9, 0.040, 2_200.0),
+        Kind::Oboe => (0.034, 13.0, 5.2, 0.006, 3_000.0),
+        Kind::Clarinet => (0.050, 2.5, 4.6, 0.006, 1_800.0),
+        Kind::Bassoon => (0.036, 8.0, 4.9, 0.007, 1_100.0),
+        Kind::Horn => (0.045, 3.0, 4.8, 0.004, 900.0),
+        Kind::Trumpet => (0.024, 6.0, 5.2, 0.004, 2_600.0),
+        Kind::Trombone => (0.036, 4.0, 4.9, 0.004, 1_500.0),
+        Kind::Tuba => (0.060, 3.0, 4.6, 0.005, 600.0),
+    }
+}
+
+/// How loud the tongue is that lets the note go, and at what pitch.
+fn tongue(kind: Kind) -> (f64, f64) {
+    match kind {
+        Kind::Flute => (0.10, 3_200.0),
+        Kind::Oboe => (0.045, 2_600.0),
+        Kind::Clarinet => (0.040, 2_100.0),
+        Kind::Bassoon => (0.040, 1_300.0),
+        Kind::Horn => (0.030, 700.0),
+        Kind::Trumpet => (0.045, 1_900.0),
+        Kind::Trombone => (0.040, 1_100.0),
+        Kind::Tuba => (0.035, 500.0),
+    }
+}
+
+/// How rough the stream of air is, how far the colour goes to and fro as the tone shakes, and how far single harmonics
+/// lie from the mean, in decibels.
+fn grain(kind: Kind) -> (f64, f64, f64) {
+    match kind {
+        Kind::Flute => (0.030, 0.13, 4.0),
+        Kind::Oboe => (0.010, 0.07, 4.5),
+        Kind::Clarinet => (0.007, 0.02, 4.5),
+        Kind::Bassoon => (0.012, 0.05, 4.5),
+        Kind::Horn => (0.016, 0.02, 2.0),
+        Kind::Trumpet => (0.014, 0.03, 2.2),
+        Kind::Trombone => (0.014, 0.02, 2.0),
+        Kind::Tuba => (0.016, 0.02, 2.0),
+    }
+}
+
+fn player(line: &[Held], w: &Winds, dice: &mut Dice, force: &dyn Fn(f64) -> f64) -> (usize, Vec<f64>) {
+    let speed = SPEED as f64;
+    let (speaks, shake, quick, airy, where_air) = habits(w.kind);
+    let brass = matches!(w.kind, Kind::Horn | Kind::Trumpet | Kind::Trombone | Kind::Tuba);
+    let habit = dice.off(0.007) as f64;
+    // When each note begins, and by what it differs from what is written.
+    let starts: Vec<f64> = line.iter().enumerate().map(|(i, n)| n.from + habit + if i == 0 { dice.between(-0.015, 0.025) } else { dice.off(0.012) } as f64 * w.free).collect();
+    let offs: Vec<f64> = line.iter().map(|_| (dice.off(0.03) + dice.off(0.03)) as f64).collect();
+    let miss: Vec<f64> = line.iter().map(|_| dice.off(if brass { 0.22 } else { 0.10 }) as f64).collect();
+    let first = starts[0].max(0.0);
+    let last = line[line.len() - 1].to + dice.off(0.04) as f64;
+    let from = (first * speed) as usize;
+    let ends = ((last + 0.35) * speed) as usize;
+    let mut out = vec![0.0f64; ends.max(from) - from];
+    let mut tone = Tone::new(dice.unit() as f64);
+    let own = dice.off(0.030) as f64;
+    let rate = quick * dice.between(0.90, 1.10) as f64;
+    let deep = shake * dice.between(0.7, 1.3) as f64 * (0.6 + 0.4 * w.free);
+    // When the tone of each note begins to shake, how it goes over from the one before, and where it is fullest.
+    let ripens: Vec<f64> = line.iter().map(|_| dice.between(0.16, 0.42) as f64).collect();
+    let dips: Vec<(f64, f64)> = line.iter().map(|_| (dice.between(0.12, 0.46) as f64, dice.between(0.007, 0.017) as f64)).collect();
+    let fullest: Vec<f64> = line.iter().map(|_| dice.between(0.30, 0.58) as f64).collect();
+    let mut haste = Drift::new(dice.bits() as u64, 1.6);
+    let mut depth = Drift::new(dice.bits() as u64, 1.1);
+    let (strikes, struck) = tongue(w.kind);
+    let mut tip = [Biquad::band(struck, 0.7), Biquad::band(struck * 1.9, 1.1)];
+    let taste = dice.between(0.90, 1.12) as f64;
+    let mut wander = Drift::new(dice.bits() as u64, 0.8);
+    let mut quiver = Drift::new(dice.bits() as u64, 14.0);
+    let mut swell = Drift::new(dice.bits() as u64, 1.5);
+    let mut flutter: Vec<Drift> = (0..24).map(|_| Drift::new(dice.bits() as u64, dice.between(4.0, 13.0) as f64)).collect();
+    let mut fine = Drift::new(dice.bits() as u64, 42.0);
+    let mut unrest = Unrest::new(dice.bits() as u64, if brass { 170.0 } else { 230.0 });
+    let (rough, bends, strays) = grain(w.kind);
+    let nature = dice.bits() as u64;
+    let mut hiss = Hiss::new(dice.bits() as u64);
+    let mut air = [Biquad::band(where_air, 0.8), Biquad::band(where_air * 0.45, 0.9)];
+    let mut turn = dice.unit() as f64;
+    let mut now = 0;
+    let mut e0 = 0.0f64;
+    let mut a0 = 0.0f64;
+    let mut to = [0.0f64; MOST];
+    let mut lit = 0.0f64;
+    for (b, part) in out.chunks_mut(STEP).enumerate() {
+        let t = (from + (b + 1) * STEP) as f64 / speed;
+        while now + 1 < line.len() && t >= starts[now + 1] {
+            now += 1;
+        }
+        let n = &line[now];
+        let since = t - starts[now];
+        let tied = now > 0 && n.stroke != Stroke::Drawn;
+        let was = if now > 0 { line[now - 1].key } else { n.key };
+        let slide = if n.stroke == Stroke::Glide { 0.09 } else if tied { 0.022 } else { 0.004 };
+        let moved = rise(0.0, slide, since);
+        let key = was + (n.key - was) * moved;
+        turn += rate * (1.0 + 0.13 * haste.next(STEP)) * STEP as f64 / speed;
+        let ripe = ripens[now];
+        let warm = rise(ripe, ripe + 0.45, since) * (0.55 + 0.65 * force(t)) * (1.0 + 0.45 * depth.next(STEP));
+        let cents = deep * warm * (turn * TAU).sin() + 3.5 * wander.next(STEP) + 1.0 * quiver.next(STEP) + 0.5 * fine.next(STEP);
+        // The lips find the note a moment after it has begun.
+        let home = miss[now] * (-since.max(0.0) / if tied { 0.020 } else { 0.035 }).exp();
+        let f = pitch(key + own + offs[now] + home + cents * 0.01);
+        let until = if now + 1 < line.len() && n.to > line[now + 1].from - 0.02 { starts[now + 1] } else { n.to.min(last) };
+        let whole = (until - starts[now]).max(0.05);
+        let u = (since / whole).max(0.0).min(1.0);
+        // Each long note grows to its own fullest place and gives way again.
+        let full = fullest[now];
+        let hill = if u < full { rise(0.0, full, u) } else { 1.0 - 0.9 * rise(full, 1.0, u) };
+        let arch = 0.075 * w.free * whole.min(1.2) * (hill - 0.55);
+        let accent = if tied { 0.0 } else { 0.10 * rise(0.45, 0.95, force(t)) * (-since.max(0.0) / 0.20).exp() };
+        // The last note of a breath is let go on the air, not turned down.
+        let lets = if now + 1 == line.len() { 0.16 * w.free * rise(0.45, 1.0, u) } else { 0.0 };
+        let level = (force(t) + n.lean + accent + arch - lets + 0.03 * w.free * swell.next(STEP) + 0.012 * warm * (turn * TAU).sin() * deep / 12.0).max(0.02).min(1.2);
+        // A tongued note stops the one before and speaks in its own time; a tied one only dips.
+        let soft = 1.0 + 1.6 * (1.0 - level.min(1.0));
+        let (dip, wide) = dips[now];
+        let mut gate = if tied { 1.0 - dip * (-((since - 0.004) / wide).powi(2)).exp() } else { rise(0.0, speaks * soft, since) };
+        let next_tongued = now + 1 < line.len() && line[now + 1].stroke == Stroke::Drawn;
+        if next_tongued {
+            gate *= 1.0 - rise(until - 0.045, until - 0.008, t);
+        }
+        if now + 1 == line.len() || line[now + 1].from > n.to + 0.02 {
+            gate *= (1.0 - rise(until - 0.02, until + 0.07 + 0.05 * soft, t)).powf(1.6);
+        }
+        let e = db(-30.0 + 30.0 * level) * gate;
+        // The high ones need more breath than the low ones, so they come after them and go before them.
+        let x = (level * (0.35 + 0.65 * gate) + bends * warm * (turn * TAU + 0.6).sin()).max(0.1).min(1.15) * taste;
+        let count = ((13_000.0 / f) as usize).max(1).min(MOST);
+        colour(w.kind, f, x, count, &mut to);
+        let mut sum = 0.0;
+        for k in 0..count {
+            // The colour of the key before goes over into that of the next.
+            let own = stray(nature, n.key, k) * moved + if moved < 1.0 { stray(nature, was, k) * (1.0 - moved) } else { 0.0 };
+            to[k] = db(to[k] + own * if k == 0 { 1.0 } else { strays });
+            sum += to[k] * to[k];
+        }
+        let g = e / sum.max(1e-9).sqrt();
+        for k in 0..count {
+            to[k] *= g * (1.0 + 0.035 * flutter[k % 24].next(if k < 24 { STEP } else { 0 }));
+        }
+        for k in count..MOST {
+            to[k] = 0.0;
+        }
+        tone.go(f, &to, count, part);
+        for o in part.iter_mut() {
+            *o *= 1.0 + rough * unrest.next();
+        }
+        // Breath: a little all the time, and more as the note is tongued.
+        if !tied && since > 0.0 {
+            lit = lit.max((-since / 0.030).exp() * rise(0.0, 0.008, since));
+        }
+        lit *= 0.93;
+        let a = airy * e.max(0.25 * db(-30.0 + 30.0 * level) * lit) * (1.0 + 5.0 * lit);
+        for (i, o) in part.iter_mut().enumerate() {
+            let g = a0 + (a - a0) * (i + 1) as f64 / STEP as f64;
+            let z = hiss.next();
+            *o += (air[0].next(z) + 0.6 * air[1].next(z)) * g * 3.0;
+            // The tongue leaves the reed, or a key falls on its hole.
+            let s = since + (i as f64 - STEP as f64) / speed;
+            if s >= 0.0 && s < 0.045 {
+                let hit = if tied { 0.30 * dip * (-s / 0.004).exp() } else { (-s / 0.007).exp() } * (1.0 - (-s / 0.000_6).exp());
+                *o += (tip[0].next(z) + 0.5 * tip[1].next(z)) * hit * strikes * w.free * db(-30.0 + 30.0 * level) * (0.5 + level) * 5.0;
+            }
+        }
+        a0 = a;
+        e0 = e;
+    }
+    let _ = e0;
+    (from, out)
+}
+
+/// Everything that they make of their line.
+pub fn blow(line: &[Held], w: &Winds, force: &dyn Fn(f64) -> f64) -> Vec<Given> {
+    let mut all = Vec::new();
+    if line.is_empty() {
+        return all;
+    }
+    for k in 0..w.players {
+        let mut dice = Dice::new(w.seed * 1013 + k as u64 * 37 + 3);
+        let row = if w.players > 1 { k as f64 / (w.players - 1) as f64 } else { 0.0 };
+        let at = [w.seats[0] + (w.seats[2] - w.seats[0]) * row, w.seats[1] + (w.seats[3] - w.seats[1]) * row];
+        let mut sound: Vec<f64> = Vec::new();
+        let mut begin = 0usize;
+        let mut from = 0;
+        for i in 1..line.len() + 1 {
+            if i == line.len() || line[i].from > line[i - 1].to + 0.02 {
+                let (start, part) = player(&line[from..i], w, &mut dice, force);
+                if sound.is_empty() {
+                    begin = start;
+                }
+                let need = start + part.len() - begin;
+                if sound.len() < need {
+                    sound.resize(need, 0.0);
+                }
+                for (o, x) in sound[start - begin..].iter_mut().zip(&part) {
+                    *o += x;
+                }
+                from = i;
+            }
+        }
+        all.push(Given { at, from: begin, sound });
+    }
+    all
+}

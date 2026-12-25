@@ -1,0 +1,12 @@
+//! The things in the film, one by one, each about its own origin.
+#![dialect(Rust)]
+
+pub mod cabin;
+pub mod fir;
+pub mod folk;
+pub mod home;
+pub mod movement;
+pub mod railway;
+pub mod town;
+pub mod train;
+pub mod trim;

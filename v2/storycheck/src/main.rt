@@ -1,0 +1,28 @@
+//! Prints the timeline, and checks that `place` undoes `when`.
+#![dialect(Rust)]
+
+fn main() {
+    for n in 0..=story::BARS {
+        println!("bar {n:2}  {:7.3} s  frame {:.1}", story::bar(n), story::bar(n) * story::RATE as f32);
+    }
+    let mut worst = 0.0f32;
+    let mut back = 0;
+    let mut last = -1.0e9f32;
+    for i in 0..12500 {
+        let t = i as f32 * 0.01;
+        let x = story::place(t);
+        worst = worst.max((story::when(x) - t).abs());
+        if x < last { back += 1; }
+        last = x;
+    }
+    println!("worst round trip {worst} s, {back} steps back");
+    let p = story::chime::plucks();
+    println!("{} pins", p.len());
+    let mut soon = 9.0f32;
+    let mut last = [-9.0f32; story::chime::TEETH];
+    for k in p.iter() {
+        soon = soon.min(k.at - last[k.tooth as usize]);
+        last[k.tooth as usize] = k.at;
+    }
+    println!("a tooth rests for {soon} bars at least");
+}

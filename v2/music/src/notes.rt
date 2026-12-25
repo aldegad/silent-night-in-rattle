@@ -1,0 +1,193 @@
+//! How the music is written down here. A line is a row of words, one for each note:
+//!
+//! `d5:1.5 ~e5:.5 d5:1 | -:3 *a4:3`
+//!
+//! is a D for one and a half eighths, an E in the same bow, a D, and after the bar line a rest and an A with a trembling
+//! bow. A flat is written with an `f` after the letter and a sharp with an `s`: `bf4`, `fs5`. `~` ties to the note
+//! before, `/` glides there, `*` trembles, and `'` and `,` after a note let it stand out or step back. A length counts
+//! in eighths and holds for the notes after it, too. Every bar must have six of them.
+
+use crate::strings::{Held, Stroke};
+
+/// The second of a place in the music, in bars.
+pub fn at(bar: f64) -> f64 {
+    // The story counts in small floats, which is as fine as a hundredth of a millisecond here.
+    story::when(bar as f32) as f64
+}
+
+/// How much later than counted a note comes, by its place in the bar: players lean on the long note of the lilt, and
+/// take the time for it from the short one after. The bar line is where all meet again.
+fn lean(e: f64) -> f64 {
+    let points = [(0.0, 0.0), (1.0, 0.012), (1.5, 0.030), (2.0, 0.026), (3.0, 0.016), (4.0, 0.030), (4.5, 0.048), (5.0, 0.036), (6.0, 0.0)];
+    for k in 1..points.len() {
+        let (a, b) = (points[k - 1], points[k]);
+        if e < b.0 {
+            return a.1 + (b.1 - a.1) * (e - a.0) / (b.0 - a.0);
+        }
+    }
+    0.0
+}
+
+/// The same place as it is played. Where the windows light up on every eighth, there is less room for that.
+fn played(bar: f64) -> f64 {
+    let e = (bar - bar.floor()) * 6.0;
+    let free = if bar >= story::LAMPS_FROM as f64 && bar < story::LAMPS_TO as f64 { 1.1 } else { 2.0 };
+    at(bar) + if e > 5.99 { 0.0 } else { lean(e) * free + sway(bar) * free }
+}
+
+/// The hand that leads them is no clock: within a bar it hurries or waits by a hundredth of a second or so, never twice
+/// the same, and at the bar line it is there.
+fn sway(bar: f64) -> f64 {
+    let point = |k: i64| {
+        let n = (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let n = (n ^ (n >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((n >> 40) as f64 / 16_777_216.0 - 0.5) * 2.0
+    };
+    let x = bar * 3.0;
+    let k = x.floor();
+    let u = x - k;
+    let u = u * u * (3.0 - 2.0 * u);
+    let v = point(k as i64) + (point(k as i64 + 1) - point(k as i64)) * u;
+    let part = bar - bar.floor();
+    0.013 * v * (part * 3.141_592_653_589_793).sin()
+}
+
+/// The MIDI number of a note's name.
+fn key(name: &str) -> Option<f64> {
+    let mut letters = name.chars();
+    let step = match letters.next()? {
+        'c' => 0,
+        'd' => 2,
+        'e' => 4,
+        'f' => 5,
+        'g' => 7,
+        'a' => 9,
+        'b' => 11,
+        _ => return None,
+    };
+    let mut off = 0i32;
+    let mut octave = 0i32;
+    for c in letters {
+        match c {
+            's' => off += 1,
+            'f' => off -= 1,
+            '0'..='9' => octave = octave * 10 + (c as i32 - '0' as i32),
+            _ => return None,
+        }
+    }
+    Some((12 * (octave + 1) + step + off) as f64)
+}
+
+/// Reads a line that starts with bar `first`, and moves it `up` by so many semitones.
+pub fn line(first: usize, up: f64, text: &str) -> Vec<Held> {
+    let mut out: Vec<Held> = Vec::new();
+    let mut long = 1.0f64;
+    let bars: Vec<&str> = text.split('|').map(|b| b.trim()).filter(|b| !b.is_empty()).collect();
+    for (k, words) in bars.iter().enumerate() {
+        let bar = (first + k) as f64;
+        let mut e = 0.0f64;
+        for word in words.split_whitespace() {
+            let mut stroke = Stroke::Drawn;
+            let mut word = word;
+            for (sign, s) in [("~", Stroke::Tied), ("/", Stroke::Glide), ("*", Stroke::Shiver)] {
+                if let Some(rest) = word.strip_prefix(sign) {
+                    stroke = s;
+                    word = rest;
+                }
+            }
+            let mut lean = 0.0;
+            loop {
+                if let Some(rest) = word.strip_suffix("'") {
+                    lean += 0.07;
+                    word = rest;
+                } else if let Some(rest) = word.strip_suffix(",") {
+                    lean -= 0.07;
+                    word = rest;
+                } else {
+                    break;
+                }
+            }
+            let mut parts = word.split(':');
+            let name = parts.next().unwrap_or("");
+            if let Some(n) = parts.next() {
+                match n.parse::<f64>() {
+                    Ok(x) => long = x,
+                    Err(_) => println!("no length: {word}"),
+                }
+            }
+            let (from, to) = (bar + e / 6.0, bar + (e + long) / 6.0);
+            e += long;
+            if name == "-" {
+                continue;
+            }
+            match key(name) {
+                Some(k) => out.push(Held { from: played(from), to: played(to), key: k + up, lean, stroke }),
+                None => println!("no such note: {word}"),
+            }
+        }
+        // Only the last bar may be left early.
+        if (e - 6.0).abs() > 0.01 && (k + 1 < bars.len() || e > 6.0) {
+            println!("bar {bar} has {e} eighths: {words}");
+        }
+    }
+    out
+}
+
+/// A curve through points, each a place in bars and a height, smooth between them. Over it lie the phrases.
+#[derive(Clone)]
+pub struct Curve {
+    points: Vec<(f64, f64)>,
+    phrases: Vec<Phrase>,
+}
+
+/// One breath of the music: where it begins, where it is fullest, where it ends, and how far it swells.
+#[derive(Clone, Copy)]
+pub struct Phrase {
+    pub from: f64,
+    pub top: f64,
+    pub to: f64,
+    pub deep: f64,
+}
+
+pub fn curve(points: &[(f64, f64)]) -> Curve {
+    Curve { points: points.iter().map(|p| (at(p.0), p.1)).collect(), phrases: Vec::new() }
+}
+
+/// The same, but told in seconds.
+pub fn seconds(points: &[(f64, f64)]) -> Curve {
+    Curve { points: points.to_vec(), phrases: Vec::new() }
+}
+
+impl Curve {
+    /// With every phrase swelling to its fullest place and giving way after it, `much` as far as is written.
+    pub fn breathing(mut self, phrases: &[(f64, f64, f64, f64)], much: f64) -> Curve {
+        self.phrases = phrases.iter().map(|p| Phrase { from: at(p.0), top: at(p.1), to: at(p.2), deep: p.3 * much }).collect();
+        self
+    }
+
+    pub fn get(&self, t: f64) -> f64 {
+        self.base(t) + self.phrases.iter().map(|p| {
+            if t < p.from || t >= p.to {
+                0.0
+            } else {
+                p.deep * (2.0 * crate::rise(p.from, p.top, t) * (1.0 - crate::rise(p.top, p.to, t)) - 1.0) * crate::rise(p.from, p.from + 0.05, t) * (1.0 - crate::rise(p.to - 0.05, p.to, t))
+            }
+        }).sum::<f64>()
+    }
+
+    fn base(&self, t: f64) -> f64 {
+        let p = &self.points;
+        if p.is_empty() {
+            return 0.0;
+        }
+        if t <= p[0].0 {
+            return p[0].1;
+        }
+        for k in 1..p.len() {
+            if t < p[k].0 {
+                return p[k - 1].1 + (p[k].1 - p[k - 1].1) * crate::rise(p[k - 1].0, p[k].0, t);
+            }
+        }
+        p[p.len() - 1].1
+    }
+}

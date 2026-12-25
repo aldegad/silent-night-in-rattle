@@ -1,0 +1,208 @@
+//! The walk of a ray through a whole set: a tree of boxes about things, each of which stands somewhere and has a model,
+//! which has a tree of its own.
+//!
+//! `Upper::seal` looks once at every reference in the upper tree and at every thing's model. No ray can then be led
+//! astray on either level: each step lands on a node or a thing that is there, each thing's model is there, no stack
+//! overflows, and every walk ends.
+
+use crate::tree::{descend, drop_far, rank_of, ranks, Hit, Node, Tree, Wide, LEAF, NOTHING, STACK};
+use std::simd::prelude::*;
+
+/// What has a tree.
+pub trait Shape {
+    ghost shown: { Self → types.tree-Tree };
+
+    fn tree(&self) -> &Tree
+        ensures { result.now ≡ shown self.now };
+}
+
+/// Which model a thing is, and where it stands. A point `p` of the model is at `at + size * (s * p.x + t * p.y + n * p.z)`
+/// for three ways `s`, `t` and `n` at right angles, each of length one.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    /// The x of `s`, `t`, `n` and `at`, and then the y of each and the z.
+    pub x: [f32; 4],
+    pub y: [f32; 4],
+    pub z: [f32; 4],
+    pub size: f32,
+    /// One over the size.
+    pub inverse: f32,
+    pub model: u32,
+    /// Casts no shadow.
+    pub thin: bool,
+}
+
+/// What a ray met: how far off, where on which triangle or ball, and of which thing, or `NOTHING`.
+#[derive(Clone, Copy)]
+pub struct Meet {
+    pub t: f32,
+    pub hit: Hit,
+    pub place: u32,
+}
+
+/// A tree over things whose every reference has been looked at.
+#[derive(Drop)]
+pub struct Upper {
+    nodes: Vec<Node>,
+    spots: Vec<Spot>,
+    /// How many steps down the tree goes on from each node. No ray reads this: it's what the proofs count with.
+    rank: Vec<u8>,
+    root: u32,
+    /// Every thing's model is below this.
+    models: usize,
+    ghost ranked: { specs.AreRanked rank (length nodes) },
+    ghost woven: { specs.AreAllWoven nodes rank (length spots) 0 },
+    ghost modelled: { specs.AreAllModelled models spots },
+    ghost rooted: { (root ≡ specs.NOTHING) ⊎ specs.Leads rank (length spots) 0 root },
+}
+
+/// A product that may be no number, as one lane's is.
+#[inline(always)]
+fn times(a: f32, b: f32) -> f32 {
+    (f32x4::splat(a) * f32x4::splat(b)).to_array()[0]
+}
+
+impl Spot {
+    /// How much there is of `x`, `y` and `z` along each of the thing's own three ways.
+    #[inline(always)]
+    fn along(&self, x: f32x4, y: f32x4, z: f32x4) -> f32x4 {
+        f32x4::from_array(self.x) * x + f32x4::from_array(self.y) * y + f32x4::from_array(self.z) * z
+    }
+
+    /// A direction, as the model sees it.
+    #[inline(always)]
+    fn way(&self, d: &[f32; 3]) -> [f32; 3] {
+        let [x, y, z, _] = self.along(f32x4::splat(d[0]), f32x4::splat(d[1]), f32x4::splat(d[2])).to_array();
+        [x, y, z]
+    }
+
+    /// A point, as the model sees it.
+    #[inline(always)]
+    fn point(&self, p: &[f32; 3]) -> [f32; 3] {
+        let x = f32x4::splat(p[0]) - f32x4::splat(self.x[3]);
+        let y = f32x4::splat(p[1]) - f32x4::splat(self.y[3]);
+        let z = f32x4::splat(p[2]) - f32x4::splat(self.z[3]);
+        let [x, y, z, _] = (self.along(x, y, z) * f32x4::splat(self.inverse)).to_array();
+        [x, y, z]
+    }
+}
+
+impl Upper {
+    /// Looks at every reference and every thing's model, once. It gives nothing if a child comes before its parent, a
+    /// reference leads past the end, a path is longer than `DEEPEST`, or a thing's model isn't below `models`.
+    pub fn seal(nodes: Vec<Node>, root: u32, spots: Vec<Spot>, models: usize) -> Option<Upper>
+        ensures {
+            (it : _) → result ≡ Some it
+            → (it.nodes ≡ nodes) × (it.spots ≡ spots) × (it.root ≡ root) × (it.models ≡ models)
+        }
+    {
+        let mut i = 0;
+        'spots: while i < spots.len() {
+            if spots[i].model as usize >= models {
+                return None;
+            }
+            i += 1;
+        }
+        let rank = ranks(&nodes, spots.len(), 0)?;
+        if root != NOTHING {
+            rank_of(&rank, spots.len(), 0, 0, root)?;
+        }
+        Some(Upper { nodes, spots, rank, root, models })
+    }
+
+    pub fn nodes(&self) -> &[Node]
+        ensures { result.now ≡ self.now.nodes }
+    {
+        &self.nodes
+    }
+
+    pub fn root(&self) -> u32
+        ensures { result ≡ self.now.root }
+    {
+        self.root
+    }
+
+    /// The first thing that the ray from `o` along `d`, of length one, meets between `near` and `far`. It meets nothing
+    /// if there are fewer models than the tree was sealed for.
+    #[inline(never)]
+    pub fn closest<M: Shape>(&self, models: &[M], o: [f32; 3], d: [f32; 3], near: f32, far: f32) -> Meet
+        ensures { specs.IsMet M-Shape.shown models.now self.now.spots result.place result.hit.id }
+    {
+        let mut met = Meet { t: far, hit: Hit { t: far, u: 0.0, v: 0.0, id: NOTHING }, place: NOTHING };
+        if self.root == NOTHING || self.models > models.len() {
+            return met;
+        }
+        let ray = Wide::new(&o, &d, near);
+        let mut fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut reach = [0.0f32; STACK];
+        let mut top = 0;
+        let mut at = self.root;
+        'walk: loop {
+            if at < LEAF {
+                let node = &self.nodes[at as usize];
+                let (mask, enter) = ray.boxes(node, ray.near, fars);
+                if mask != 0 {
+                    (at, top) = descend(&node.child, mask, enter, &mut stack, &mut reach, top);
+                    continue;
+                }
+            } else {
+                let spot = &self.spots[(at - LEAF) as usize];
+                let tree = models[spot.model as usize].tree();
+                let k = spot.inverse;
+                let hit = tree.closest(spot.point(&o), spot.way(&d), times(near, k), times(met.t, k));
+                if hit.id != NOTHING {
+                    met = Meet { t: times(hit.t, spot.size), hit, place: at - LEAF };
+                    if met.t <= near {
+                        return met;
+                    }
+                    fars = f32x8::splat(met.t);
+                }
+            }
+            top = drop_far(&reach, top, met.t);
+            if top == 0 {
+                return met;
+            }
+            top -= 1;
+            at = stack[top];
+        }
+    }
+
+    /// Does anything that casts a shadow stand between `near` and `far`?
+    #[inline(never)]
+    pub fn blocked<M: Shape>(&self, models: &[M], o: [f32; 3], d: [f32; 3], near: f32, far: f32) -> bool {
+        if self.root == NOTHING || self.models > models.len() {
+            return false;
+        }
+        let ray = Wide::new(&o, &d, near);
+        let fars = f32x8::splat(far);
+        let mut stack = [0u32; STACK];
+        let mut reach = [0.0f32; STACK];
+        let mut top = 0;
+        let mut at = self.root;
+        'walk: loop {
+            if at < LEAF {
+                let node = &self.nodes[at as usize];
+                let (mask, enter) = ray.boxes(node, ray.near, fars);
+                if mask != 0 {
+                    (at, top) = descend(&node.child, mask, enter, &mut stack, &mut reach, top);
+                    continue;
+                }
+            } else {
+                let spot = &self.spots[(at - LEAF) as usize];
+                if !spot.thin {
+                    let tree = models[spot.model as usize].tree();
+                    let k = spot.inverse;
+                    if tree.blocked(spot.point(&o), spot.way(&d), times(near, k), times(far, k)) {
+                        return true;
+                    }
+                }
+            }
+            if top == 0 {
+                return false;
+            }
+            top -= 1;
+            at = stack[top];
+        }
+    }
+}

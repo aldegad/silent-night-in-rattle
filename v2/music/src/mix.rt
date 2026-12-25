@@ -1,0 +1,605 @@
+//! Puts it all together: who sits where on the floor of the hall, how loud each is, and what becomes of it all on the
+//! way through the glass.
+
+use crate::filter::{through, Biquad, Drift, Sweep};
+use crate::fourier::{answered, convolve, Pair};
+use crate::hall::{self, HALL};
+use crate::metal::{self, Blow};
+use crate::notes::at;
+use crate::organ;
+use crate::ring::{self, Sound};
+use crate::strings::{self, Given, Group};
+use crate::voice::{self, Choir};
+use crate::wind::{self, Kind, Winds};
+use crate::{body, db, light, master, rise, scenes, score, silence, Track, SPEED};
+use maths::Dice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// The parts of the sound with their names, as they stand in the mix.
+pub type Stems = Vec<(String, Track)>;
+
+/// How loud the whole is, and where its peaks end.
+const LOUD: f64 = -19.0;
+const PEAK: f64 = -2.0;
+
+/// Does each of `n` jobs once, on some threads. What they make is taken in their order, whoever is done first, so that
+/// the sum is always the same to the last bit.
+fn share<T: Send>(n: usize, threads: usize, job: impl Fn(usize) -> T + Sync, take: impl FnMut(T) + Send) {
+    let next = AtomicUsize::new(0);
+    let waiting: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    let desk = Mutex::new((0usize, take));
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1).min(n) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let made = job(i);
+                waiting.lock().unwrap().push((i, made));
+                let mut desk = desk.lock().unwrap();
+                loop {
+                    let turn = desk.0;
+                    let ready = {
+                        let mut row = waiting.lock().unwrap();
+                        row.iter().position(|w| w.0 == turn).map(|k| row.swap_remove(k).1)
+                    };
+                    match ready {
+                        Some(x) => {
+                            (desk.1)(x);
+                            desk.0 += 1;
+                        }
+                        None => break,
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Adds `x`, as strongly as `gain` says from moment to moment.
+pub fn add(out: &mut Track, x: &Track, gain: impl Fn(f64) -> f64) {
+    let speed = SPEED as f64;
+    let mut g = gain(0.0);
+    for (i, block) in out.chunks_mut(32).enumerate() {
+        let from = i * 32;
+        let to = gain((from + 32) as f64 / speed);
+        for (k, o) in block.iter_mut().enumerate() {
+            let e = (g + (to - g) * k as f64 / 32.0) as f32;
+            o[0] += x[from + k][0] * e;
+            o[1] += x[from + k][1] * e;
+        }
+        g = to;
+    }
+}
+
+pub fn scaled(x: &Track, gain: impl Fn(f64) -> f64) -> Track {
+    let mut out = silence();
+    add(&mut out, x, gain);
+    out
+}
+
+/// Everything above a moving pitch is taken away.
+pub fn muffle(x: &Track, roof: impl Fn(f64) -> f64) -> Track {
+    let speed = SPEED as f64;
+    let mut f = [[Sweep::new(), Sweep::new()], [Sweep::new(), Sweep::new()]];
+    let mut out = Vec::with_capacity(x.len());
+    let mut top = 20_000.0;
+    for (i, s) in x.iter().enumerate() {
+        if i % 16 == 0 {
+            top = roof(i as f64 / speed);
+        }
+        let mut o = [0.0f32; 2];
+        for ch in 0..2 {
+            // Two in a row, set so that together they are flat up to the roof.
+            let a = f[ch][0].next(s[ch] as f64, top, 0.541).0;
+            o[ch] = f[ch][1].next(a, top, 1.307).0 as f32;
+        }
+        out.push(o);
+    }
+    out
+}
+
+/// Each side through the same filters.
+pub fn shaped(x: &Track, by: &[Biquad]) -> Track {
+    let mut row = [by.to_vec(), by.to_vec()];
+    x.iter().map(|s| [through(&mut row[0], s[0] as f64) as f32, through(&mut row[1], s[1] as f64) as f32]).collect()
+}
+
+/// What some players give, as it stands on the floor of the hall: which part it belongs to, the first sample, what comes
+/// straight and by the nearest walls, and what goes out into the hall.
+pub struct Piece {
+    pub part: &'static str,
+    pub from: usize,
+    pub near: Track,
+    pub bus: Vec<f32>,
+}
+
+/// Everybody at their own place, `up` metres above the floor. `gain` is in decibels, and `wet` how much of them the hall
+/// gets, against what it would get of a sound that goes out to all sides alike.
+pub fn seat(part: &'static str, given: &[Given], up: f64, gain: f64, wet: f64) -> Piece {
+    let from = given.iter().filter(|p| !p.sound.is_empty()).map(|p| p.from).min().unwrap_or(0);
+    let ends = given.iter().map(|p| p.from + p.sound.len()).max().unwrap_or(0) + SPEED / 5;
+    let n = ends.min(crate::samples()).max(from) - from;
+    let (mut near, mut bus) = (vec![[0.0f32; 2]; n], vec![0.0f32; n]);
+    let g = db(gain);
+    for p in given {
+        if p.sound.is_empty() || p.from - from >= n {
+            continue;
+        }
+        let clap = hall::near(&HALL, p.at[0], p.at[1], up);
+        for (o, x) in near[p.from - from..].iter_mut().zip(&answered(&p.sound, &clap)) {
+            o[0] += (x[0] * g) as f32;
+            o[1] += (x[1] * g) as f32;
+        }
+        // It reaches the hall a little later from the back of the stage.
+        let late = p.from - from + (p.at[1].max(0.0) / 343.0 * SPEED as f64) as usize;
+        for (o, x) in bus[late.min(n)..].iter_mut().zip(&p.sound) {
+            *o += (x * g * wet) as f32;
+        }
+    }
+    Piece { part, from, near, bus }
+}
+
+/// Single sounds of one instrument, which stands at `at`.
+pub fn heap(sounds: Vec<Sound>, at: [f64; 2]) -> Vec<Given> {
+    let from = sounds.iter().map(|s| s.from).min().unwrap_or(0);
+    let ends = sounds.iter().map(|s| s.from + s.at.len()).max().unwrap_or(0);
+    let mut sound = vec![0.0f64; ends - from];
+    for s in &sounds {
+        for (o, x) in sound[s.from - from..].iter_mut().zip(&s.at) {
+            *o += x;
+        }
+    }
+    vec![Given { at, from, sound }]
+}
+
+/// The harp with these notes: when, which string, and how strong.
+fn strung(notes: &[score::Note], seed: u64) -> Vec<Given> {
+    let mut dice = Dice::new(seed);
+    let board = body::board(95.0, 6_000.0, 70, 15.0, 900.0, 47);
+    let mut all = Vec::new();
+    for &(t, key, level) in notes {
+        let level = level * db(dice.off(2.2) as f64);
+        all.push(ring::harp(t + dice.between(-0.012, 0.018) as f64, key, level, &mut dice));
+    }
+    let mut given = heap(all, [-7.4, 6.2]);
+    let mut straight = given[0].sound.clone();
+    // The strings that nobody touches: two in a semitone's reach would be too many, so they are those of the keys in use.
+    let keys: Vec<f64> = (31..92).filter(|k| [0, 2, 4, 5, 7, 9, 10, 11].contains(&(k % 12))).map(|k| k as f64).collect();
+    let hum = ring::haze(&straight, &keys, 3.2, -19.0);
+    for (o, x) in straight.iter_mut().zip(&hum) {
+        *o += x;
+    }
+    given[0].sound = crate::fourier::through(&straight, &board);
+    for (o, x) in given[0].sound.iter_mut().zip(&straight) {
+        *o += x * 0.55;
+    }
+    given
+}
+
+fn celesta() -> Vec<Given> {
+    let mut dice = Dice::new(1886);
+    let all = score::celesta().into_iter().map(|(t, key, level)| ring::celesta(t + dice.between(-0.006, 0.003) as f64, key, level * db(dice.off(1.0) as f64), &mut dice)).collect();
+    // Its hammers are of felt, and it stands behind the violins.
+    let mut out = heap(all, [-4.6, 8.4]);
+    for g in out.iter_mut() {
+        let mut row = [Biquad::bell(4_200.0, 0.7, -2.5)];
+        g.sound.iter_mut().for_each(|x| *x = through(&mut row, *x));
+    }
+    out
+}
+
+fn chimes() -> Vec<Given> {
+    let mut dice = Dice::new(2512);
+    let all = score::chimes().into_iter().map(|(t, key, level)| ring::chime(t + dice.between(-0.003, 0.004) as f64, key, level, 2.6, 0.30, &mut dice)).collect();
+    heap(all, [-3.4, 11.4])
+}
+
+fn sleigh() -> Vec<Given> {
+    let mut dice = Dice::new(77);
+    let all = score::sleigh().into_iter().map(|(t, level)| ring::sleigh(t + dice.off(0.006) as f64, level * db(dice.off(1.5) as f64), &mut dice)).collect();
+    heap(all, [2.6, 12.4])
+}
+
+fn drums() -> Vec<Given> {
+    let mut dice = Dice::new(1791);
+    let (strokes, rolls) = score::drums();
+    let mut all: Vec<Sound> = strokes.into_iter().map(|(t, key, level)| ring::drum(t, key, level, &mut dice)).collect();
+    for (a, b, key, soft, loud) in rolls {
+        let (from, to) = (at(a), at(b));
+        let mut t = from;
+        while t < to {
+            let x = (t - from) / (to - from);
+            let level = soft + (loud - soft) * x * x;
+            all.push(ring::drum(t, key, level * 0.62 * db(dice.off(1.6) as f64), &mut dice));
+            // Two sticks, a little quicker as it grows.
+            t += (0.078 - 0.016 * x) * dice.between(0.88, 1.12) as f64;
+        }
+    }
+    for (t, level) in [(at(27.0), 1.05), (at(31.0), 0.45), (at(32.5), 0.95)] {
+        all.push(ring::thud(t, level, &mut dice));
+    }
+    heap(all, [0.4, 9.4])
+}
+
+/// The rolls come first, then the clashes.
+fn cymbals(k: usize) -> Vec<Given> {
+    let (rolls, clashes) = score::cymbals();
+    let mut dice = Dice::new(1665 + k as u64);
+    let (plate, y) = if k < rolls.len() {
+        let (a, b, loud) = rolls[k];
+        let (from, to) = (at(a), at(b));
+        let mut blows = Vec::new();
+        let mut t = from;
+        while t < to {
+            let x = (t - from) / (to - from);
+            blows.push(Blow { at: t, force: loud * (0.05 + 0.95 * x.powf(1.8)) * 0.42 * db(dice.off(2.0) as f64), soft: 0.006 });
+            t += dice.between(0.045, 0.075) as f64;
+        }
+        (metal::plate(from - 0.01, to + 5.0, &blows, 6.0, 40 + k as u64), 12.6)
+    } else {
+        let (x, force) = clashes[k - rolls.len()];
+        let t = at(x);
+        let blows = [Blow { at: t, force, soft: 0.0012 }, Blow { at: t + 0.004, force: force * 0.7, soft: 0.002 }];
+        (metal::plate(t - 0.002, t + 8.0, &blows, 8.5, 50 + k as u64), 12.8)
+    };
+    // On the way through the air their finest hiss gets lost.
+    plate
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut row = [Biquad::bell(9_500.0, 0.6, -3.5)];
+            Given { at: [-2.9 + 0.9 * i as f64, y], from: s.from, sound: s.at.iter().map(|x| through(&mut row, *x)).collect() }
+        })
+        .collect()
+}
+
+fn tower() -> Vec<Given> {
+    let mut dice = Dice::new(1220);
+    let all = score::tower().into_iter().map(|(t, key, level)| ring::tower(t, key, level, 13.0, &mut dice)).collect();
+    heap(all, [0.0, 16.0])
+}
+
+/// The box: near together as it is heard across a table, and wide apart as it is from among its teeth.
+fn comb() -> [Track; 2] {
+    let mut narrow = silence();
+    let mut wide = silence();
+    let mut dice = Dice::new(1818);
+    // The little box it is screwed to cannot move the air of low tones, and gives each tooth another colour.
+    let wood = body::board(270.0, 8_500.0, 70, 13.0, 1_500.0, 1818);
+    let pins = story::chime::plucks();
+    // The first time round it stops where the music turns away from its key; at the end it plays its last line twice.
+    let mut all: Vec<(f64, story::chime::Pluck)> = Vec::new();
+    for p in &pins {
+        if p.at < 12.0 {
+            all.push((at(p.at as f64), *p));
+        }
+        if p.at >= 10.0 {
+            all.push((at(p.at as f64 + 24.0), *p));
+        }
+    }
+    // Before that a light has run over the teeth.
+    for (t, key, weight) in light::over_the_comb() {
+        if let Some(tooth) = story::chime::KEYS.iter().position(|k| *k == key) {
+            all.push((t, story::chime::Pluck { at: 0.0, tooth: tooth as u32, key, weight: weight as f32 }));
+        }
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (i, (t, p)) in all.iter().enumerate() {
+        let next = all[i + 1..].iter().filter(|n| n.1.tooth == p.tooth).map(|n| n.0).next().unwrap_or(999.0);
+        let key = p.key as f64;
+        // A barrel is turned by hand-made wheels, and pins are set by eye: in a real box the notes stray by eight
+        // thousandths of a second.
+        let t = (t + dice.off(0.008) as f64).max(0.0);
+        // The maker files each tooth until it speaks like its neighbours, in its main tone and in those above.
+        let [a, b, c] = ring::modes_of(key).map(|f| (0.6 + body::strength(&wood, f)).max(0.1));
+        let small = db(-0.55 * (69.0 - key).max(0.0));
+        // The tune stands before what goes with it, and has a shape over each two bars.
+        let u = (p.at as f64 * 0.5).fract();
+        let arc = db(if p.weight > 0.9 { -2.0 + 3.0 * (3.1416 * (0.22 + 0.76 * u)).sin() } else { -2.2 });
+        let voice = [p.weight as f64 * arc * small * db((dice.off(2.1) + dice.off(2.1)) as f64) * a.powf(-0.85), (a / b).powf(0.75) / small.sqrt(), (a / c).powf(0.75) / small.sqrt()];
+        let more = if t > at(37.0) - 0.1 { 1.7 } else { 1.0 };
+        let s = ring::tooth(t, key, p.tooth as u64, voice, next, more, &mut dice);
+        let place = (p.tooth as f64 / (story::chime::TEETH - 1) as f64) * 2.0 - 1.0;
+        s.lay(&mut narrow, 1.0, 0.16 * place);
+        s.lay(&mut wide, 1.0, 0.80 * place);
+    }
+    let pairs: Vec<Pair> = wood.iter().map(|x| [*x, 0.0]).collect();
+    let mut near = convolve(&narrow, &pairs);
+    add(&mut near, &narrow, |_| 0.60);
+    let mut among = scaled(&convolve(&wide, &pairs), |_| 0.9);
+    add(&mut among, &wide, |_| 0.54);
+    // While one tooth sings, those of its kin that are at rest hum along.
+    let keys: Vec<f64> = story::chime::KEYS.iter().map(|k| *k as f64).collect();
+    let hum = ring::sympathy(&narrow, &keys, 1.9, -31.0);
+    add(&mut near, &hum, |_| 0.8);
+    add(&mut among, &hum, |_| 1.0);
+    let mut out = [&near, &among].map(|x| shaped(x, &[Biquad::high(46.0, 0.7), Biquad::bell(4_100.0, 0.6, -4.0)]));
+    // A pluck is over in a thousandth of a second, but stands far above its tone. A room rounds that off, and so do we.
+    for x in out.iter_mut() {
+        master::limit(x, 0.95, 0.000_7, 0.008);
+    }
+    out
+}
+
+/// The strings that play before the box begins and those that play under the card, a desk or two of each, as far away as the
+/// other end of the hall.
+fn before_and_after(threads: usize) -> Track {
+    let bow = score::before_bow();
+    let (first, last) = (score::before(), score::once_more());
+    let begin = [(strings::violins(8, false), -5.5), (strings::violins(8, true), -6.5), (strings::violas(6), -6.0), (strings::cellos(6), -5.0)];
+    let end = [(strings::violins(6, false), -22.0), (strings::violins(6, true), -23.0), (strings::violas(4), -24.0), (strings::cellos(4), -21.0)];
+    let (mut out, mut bus) = (silence(), vec![0.0f64; crate::samples()]);
+    share(10, threads, |i| {
+        if i == 9 {
+            return seat("alone", &strings::play(&score::it_stays(), &strings::violins(6, false), &score::stays_bow), 1.1, -13.0, 2.6);
+        }
+        if i == 8 {
+            return seat("harp", &strung(&score::once_more_harp(), 1811), 1.2, -5.0, 2.0);
+        }
+        let k = i % 4;
+        if i < 4 {
+            return seat("alone", &strings::play(&first[k], &begin[k].0, &|t| bow.get(t)), 1.1, begin[k].1, 2.1);
+        }
+        seat("alone", &strings::play(&last[k], &end[k].0, &score::once_more_bow), 1.1, end[k].1, 2.2)
+    }, |p: Piece| {
+        for (o, x) in out[p.from..].iter_mut().zip(&p.near) {
+            *o = [o[0] + x[0], o[1] + x[1]];
+        }
+        for (o, x) in bus[p.from..].iter_mut().zip(&p.bus) {
+            *o += *x as f64;
+        }
+    });
+    for (o, x) in out.iter_mut().zip(&answered(&bus, &hall::far(&HALL))) {
+        *o = [o[0] + x[0] as f32, o[1] + x[1] as f32];
+    }
+    out
+}
+
+/// The parts in the order in which they are written down, for whoever wants to hear them alone.
+const PARTS: [&str; 20] = [
+    "violins 1", "violins 2", "violas", "cellos", "basses", "alone", "pizzicato", "winds", "horns", "trumpets", "trombones", "choir", "organ", "harp", "celesta", "chimes",
+    "sleigh", "drums", "cymbals", "tower",
+];
+
+/// So many players of the strings are one job.
+const DESK: usize = 4;
+
+type Job<'a> = Box<dyn Fn() -> Piece + Sync + 'a>;
+
+/// Every part at its place and its strength.
+pub fn stems(threads: usize) -> Stems {
+    // They all breathe together.
+    let mut sway = Drift::new(5, 0.4);
+    let sways: Vec<f64> = (0..story::LENGTH as usize * 10 + 11).map(|_| 1.0 + 0.03 * sway.next(SPEED / 10)).collect();
+    let bows = score::bows();
+    let press = |t: f64| -> f64 {
+        let x = t * 10.0;
+        let i = (x as usize).min(sways.len() - 2);
+        bows.get(t) * (sways[i] + (sways[i + 1] - sways[i]) * (x - i as f64).min(1.0))
+    };
+    let (breath, lips, voices, mouths, finger, alone) = (score::breath(), score::lips(), score::voices(), score::mouths(), score::finger(), score::alone_bow());
+    let (lines, winds, brass, choir, organ, plucked, solo) = (score::strings(), score::winds(), score::brass(), score::choir(), score::organ(), score::plucked(), score::alone());
+    let groups: [(Group, f64); 5] = [(strings::violins(12, false), -12.0), (strings::violins(10, true), -13.0), (strings::violas(8), -14.0), (strings::cellos(8), -12.5), (strings::basses(5), -4.0)];
+    let blown = [
+        (Winds { kind: Kind::Flute, players: 2, seats: [-1.4, 7.6, -0.6, 7.6], free: 1.0, seed: 21 }, -5.5),
+        (Winds { kind: Kind::Oboe, players: 1, seats: [0.5, 7.6, 0.5, 7.6], free: 1.0, seed: 22 }, -6.5),
+        (Winds { kind: Kind::Clarinet, players: 2, seats: [-1.5, 9.0, -0.7, 9.0], free: 1.0, seed: 23 }, -1.0),
+        (Winds { kind: Kind::Bassoon, players: 1, seats: [0.7, 9.0, 0.7, 9.0], free: 1.0, seed: 24 }, -3.0),
+    ];
+    let deep = score::low_cellos();
+    let full = |t: f64| 0.30 + 0.70 * rise(at(26.6), at(27.0), t) - 0.50 * rise(at(28.7), at(29.0), t) + 0.50 * rise(at(30.5), at(31.0), t);
+    let above = score::high_violins();
+    let mut jobs: Vec<Job> = Vec::new();
+    for i in 0..5 {
+        let mut first = 0;
+        while first < groups[i].0.players {
+            let (groups, lines, press) = (&groups, &lines, &press);
+            jobs.push(Box::new(move || {
+                let (g, gain) = &groups[i];
+                seat(PARTS[i], &strings::some(&lines[i], g, press, first, first + DESK), 1.1, *gain, 1.0)
+            }));
+            first += DESK;
+        }
+    }
+    jobs.push(Box::new(|| seat("violins 1", &strings::play(&above, &Group { seats: [-2.2, 1.6, -3.4, 2.6], seed: 17, ..strings::violins(4, false) }, &press), 1.1, -15.0, 1.1)));
+    jobs.push(Box::new(|| seat("alone", &strings::play(&solo, &strings::soloist(), &|t| alone.get(t)), 0.9, 0.0, 0.7)));
+    jobs.push(Box::new(|| seat("cellos", &strings::play(&deep, &Group { seats: [4.6, 5.2, 6.8, 6.6], seed: 16, ..strings::cellos(4) }, &press), 1.1, -9.0, 1.0)));
+    let flute = score::flute_alone();
+    let plays = score::flute_breath();
+    jobs.push(Box::new(move || seat("winds", &wind::blow(&flute, &Winds { kind: Kind::Flute, players: 1, seats: [-1.0, 7.0, -1.0, 7.0], free: 2.0, seed: 29 }, &|t| plays.get(t)), 1.2, -2.0, 1.1)));
+    let sung = score::oboe_alone();
+    let sings = score::oboe_breath();
+    jobs.push(Box::new(move || seat("winds", &wind::blow(&sung, &Winds { kind: Kind::Oboe, players: 1, seats: [0.3, 4.6, 0.3, 4.6], free: 2.0, seed: 27 }, &|t| sings.get(t)), 1.2, -1.5, 1.0)));
+    let along = score::with_the_oboe();
+    let sings = score::oboe_breath();
+    jobs.push(Box::new(move || seat("alone", &strings::play(&along, &strings::violins(6, false), &|t| 0.80 * sings.get(t)), 1.1, -8.5, 1.2)));
+    jobs.push(Box::new(|| seat("pizzicato", &strings::pluck(&plucked[0], &strings::cellos(8), &|t| finger.get(t)), 1.0, 2.0, 1.0)));
+    jobs.push(Box::new(|| seat("pizzicato", &strings::pluck(&plucked[0], &strings::basses(5), &|t| finger.get(t)), 1.0, 5.0, 1.0)));
+    jobs.push(Box::new(|| seat("pizzicato", &strings::pluck(&plucked[1], &strings::violas(8), &|t| finger.get(t)), 1.1, 0.0, 1.0)));
+    for k in 0..4 {
+        let (blown, winds, breath) = (&blown, &winds, &breath);
+        jobs.push(Box::new(move || seat("winds", &wind::blow(&winds[k], &blown[k].0, &|t| breath.get(t)), 1.2, blown[k].1, 1.0)));
+    }
+    for k in 0..2 {
+        let (brass, lips) = (&brass, &lips);
+        let x = -5.6 + 1.5 * k as f64;
+        jobs.push(Box::new(move || seat("horns", &wind::blow(&brass[k], &Winds { kind: Kind::Horn, players: 2, seats: [x, 10.2, x + 0.7, 10.2], free: 1.0, seed: 31 + k as u64 }, &|t| lips.get(t)), 1.0, -2.5, 1.5)));
+    }
+    jobs.push(Box::new(|| seat("trumpets", &wind::blow(&brass[2], &Winds { kind: Kind::Trumpet, players: 3, seats: [1.2, 11.2, 2.8, 11.2], free: 1.0, seed: 33 }, &|t| lips.get(t)), 1.3, -9.0, 1.4)));
+    for k in 3..7 {
+        let (brass, lips) = (&brass, &lips);
+        let x = 3.2 + 0.8 * (k - 3) as f64;
+        let kind = if k == 6 { Kind::Tuba } else { Kind::Trombone };
+        jobs.push(Box::new(move || seat("trombones", &wind::blow(&brass[k], &Winds { kind, players: 1, seats: [x, 11.4, x, 11.4], free: 1.0, seed: 34 + k as u64 }, &|t| lips.get(t)), 1.2, -3.7, 1.25)));
+    }
+    for k in 0..4 {
+        for half in 0..2 {
+            let (choir, voices, mouths) = (&choir, &voices, &mouths);
+            let left = -6.4 + 3.3 * k as f64 + 1.5 * half as f64;
+            jobs.push(Box::new(move || {
+                let voice = Choir { part: k, singers: 8, seats: [left, 14.0, left + 1.5, 16.0], seed: 51 + 10 * half as u64 + k as u64 };
+                seat("choir", &voice::sing(&choir[k], &voice, &|t| voices.get(t), &|t| mouths.get(t)), 1.9, -13.0, 1.3)
+            }));
+        }
+    }
+    let full = &full;
+    let organ = &organ;
+    jobs.push(Box::new(move || seat("organ", &organ::organ(&organ[0], &organ::MANUAL, full, [0.0, 17.0], 61), 6.0, -16.5, 1.0)));
+    jobs.push(Box::new(move || seat("organ", &organ::organ(&organ[1], &organ::PEDAL, full, [0.0, 17.0], 62), 5.0, -7.5, 1.0)));
+    jobs.push(Box::new(|| seat("harp", &strung(&score::harp(), 1810), 1.2, -4.0, 1.0)));
+    jobs.push(Box::new(|| seat("celesta", &celesta(), 1.0, 1.0, 1.35)));
+    jobs.push(Box::new(|| seat("chimes", &chimes(), 1.2, 1.0, 1.0)));
+    jobs.push(Box::new(|| seat("sleigh", &sleigh(), 1.2, 6.0, 1.0)));
+    jobs.push(Box::new(|| seat("drums", &drums(), 1.0, 12.6, 0.5)));
+    for k in 0..8 {
+        jobs.push(Box::new(move || seat("cymbals", &cymbals(k), 1.4, 11.4, 0.7)));
+    }
+    jobs.push(Box::new(|| seat("tower", &tower(), 8.0, 10.0, 1.0)));
+    let mut out: Stems = PARTS.iter().map(|p| (p.to_string(), Vec::new())).collect();
+    let mut bus = vec![0.0f64; crate::samples()];
+    // The lantern touches the sky. Bows, lips and voices stop, a hand is laid on whatever rings, and the hall goes on.
+    let touch = at(story::TOUCH as f64);
+    share(jobs.len(), threads, |i| {
+        let mut p = (jobs[i])();
+        let rings = ["harp", "celesta", "chimes", "sleigh", "drums", "cymbals", "tower"].contains(&p.part);
+        let first = (touch * SPEED as f64) as usize;
+        for i in first.max(p.from)..p.from + p.near.len() {
+            let t = i as f64 / SPEED as f64 - touch;
+            let e = if p.part == "tower" { (-t / 3.0).exp() } else if rings { (-t / 1.2).exp() } else { (1.0 - rise(0.0, 0.17, t)).powf(1.4) } as f32;
+            let k = i - p.from;
+            p.near[k] = [p.near[k][0] * e, p.near[k][1] * e];
+            p.bus[k] *= e;
+        }
+        p
+    }, |p: Piece| {
+        for (o, x) in bus[p.from..].iter_mut().zip(&p.bus) {
+            *o += *x as f64;
+        }
+        if let Some(k) = PARTS.iter().position(|n| *n == p.part) {
+            if out[k].1.is_empty() {
+                out[k].1 = silence();
+            }
+            for (o, x) in out[k].1[p.from..].iter_mut().zip(&p.near) {
+                *o = [o[0] + x[0], o[1] + x[1]];
+            }
+        }
+    });
+    // The box. We are among its teeth at first; then it is a small thing far down on the stage.
+    let [near, among] = comb();
+    let away = |t: f64| rise(at(1.8), at(4.4), t);
+    let gone = |t: f64| rise(at(32.9), at(33.0), t);
+    // While the cello sings, the box is only a memory of the tune.
+    let under = |t: f64| 1.0 - 0.40 * rise(at(9.7), at(10.1), t);
+    let mut first = silence();
+    add(&mut first, &among, |t| 0.40 * (1.0 - away(t)) * (1.0 - gone(t)));
+    // Down there it has walls about it like everybody else, and the way through the air takes its glitter.
+    let one: Vec<f64> = near.iter().map(|s| (s[0] + s[1]) as f64 * 0.5).collect();
+    let far = answered(&one, &hall::near(&HALL, 0.5, 5.6, 1.0));
+    let far: Track = far.iter().take(crate::samples()).map(|s| [s[0] as f32, s[1] as f32]).collect();
+    let far = shaped(&far, &[Biquad::low(6_200.0, 0.6)]);
+    add(&mut first, &far, |t| 0.98 * away(t) * under(t) * (1.0 - gone(t)));
+    // At first it stands in the same small room as the key and the fire. The hall opens as we go in.
+    add(&mut first, &scenes::cosy(&near), |t| 0.55 * (1.0 - away(t)));
+    for (i, (o, s)) in bus.iter_mut().zip(&near).enumerate() {
+        let t = i as f64 / SPEED as f64;
+        *o += (s[0] + s[1]) as f64 * 0.5 * (0.20 + 0.34 * rise(at(0.8), at(3.4), t) + 0.60 * away(t)) * under(t) * (1.0 - gone(t));
+    }
+    out.push(("box".to_string(), first));
+    // What else sounds in there.
+    let stage = scenes::stage();
+    for (o, s) in bus.iter_mut().zip(&stage.bus) {
+        *o += (s[0] + s[1]) as f64 * 0.5;
+    }
+    out.push(("scenes".to_string(), stage.near));
+    // The last chord is thrown out into the hall, so that it stands there when they have stopped.
+    for (i, o) in bus.iter_mut().enumerate().skip(((touch - 0.7) * SPEED as f64) as usize) {
+        *o *= 1.0 + 1.9 * rise(touch - 0.6, touch - 0.05, i as f64 / SPEED as f64);
+    }
+    let mut halls: Track = answered(&bus, &hall::far(&HALL)).iter().take(crate::samples()).map(|s| [s[0] as f32, s[1] as f32]).collect();
+    halls.resize(crate::samples(), [0.0; 2]);
+    // Its woolly tones are taken back where the drums and the bell fill them, and all of it, as if the microphones went
+    // nearer there, so that one blow is not drowned by the last.
+    let halls = shaped(&halls, &[Biquad::bell(290.0, 0.8, -1.6)]);
+    let clean = shaped(&halls, &[Biquad::bell(280.0, 0.8, -1.4)]);
+    let great = |t: f64| rise(at(26.5), at(27.0), t) * (1.0 - rise(touch, touch + 0.3, t));
+    let mut halls = scaled(&halls, |t| 1.0 - great(t));
+    add(&mut halls, &clean, great);
+    let halls = scaled(&halls, |t| 1.0 - 0.28 * rise(at(26.6), at(27.0), t) * (1.0 - rise(touch - 0.5, touch, t)));
+    // The globe is of glass, and the last chord goes round in it for a long time.
+    let mut last = vec![0.0f64; bus.len()];
+    for i in ((touch - 1.2) * SPEED as f64) as usize..((touch + 0.4) * SPEED as f64) as usize {
+        let t = i as f64 / SPEED as f64;
+        last[i] = bus[i] * rise(touch - 1.2, touch - 0.4, t) * (1.0 - rise(touch + 0.1, touch + 0.4, t));
+    }
+    let globe: Track = answered(&last, &hall::far(&hall::GLOBE)).iter().take(crate::samples()).map(|s| [s[0] as f32, s[1] as f32]).collect();
+    out.push(("hall".to_string(), halls));
+    // What the hall still holds is now on the other side of the glass.
+    let roof = |t: f64| 19_500.0 * (-1.9 * rise(touch, touch + 0.45, t) - 1.3 * rise(touch + 0.6, touch + 3.6, t)).exp();
+    for (_, x) in out.iter_mut() {
+        *x = scaled(&muffle(x, roof), |t| (1.0 - 0.26 * rise(touch + 0.01, touch + 0.40, t)) * (1.0 - rise(touch + 1.6, touch + 6.0, t)));
+    }
+    let mut round = silence();
+    add(&mut round, &globe, |t| 0.40 * rise(touch, touch + 0.6, t) * (1.0 - rise(at(35.0), at(36.0), t)));
+    out.push(("globe".to_string(), round));
+    out.extend(scenes::rooms(&near));
+    out.push(("pen".to_string(), scenes::halled(&crate::pen::pen(0.030, 0.013), 1.3)));
+    out.push(("once more".to_string(), before_and_after(threads)));
+    let mut way = scenes::halled(&light::first_flight(), 0.85);
+    add(&mut way, &scenes::halled(&light::flight(), 1.5), |_| 1.0);
+    add(&mut way, &scenes::halled(&light::opens(touch), 0.35), |_| 1.0);
+    out.push(("light".to_string(), way));
+    out
+}
+
+/// The whole sound of the film.
+pub fn film(threads: usize) -> Track {
+    gather(stems(threads))
+}
+
+/// Adds the stems up and gives the whole its last shape.
+pub fn gather(stems: Stems) -> Track {
+    let mut out = silence();
+    for (_, p) in stems {
+        add(&mut out, &p, |_| 1.0);
+    }
+    // The soft parts come a little nearer, so that small speakers have them too, and the loud ones keep their room.
+    let (touch, glass) = (at(story::TOUCH as f64), at(story::GLASS as f64));
+    let ride = |t: f64| {
+        let first = rise(at(3.8), at(4.6), t) * (1.0 - rise(at(21.0), at(22.3), t));
+        let hush = rise(at(22.9), at(23.6), t) * (1.0 - rise(at(25.4), at(26.9), t));
+        db(2.5 * first + 2.5 * hush + 4.6 * rise(touch + 1.0, glass, t))
+    };
+    // Out of silence at the start, and into it at the end.
+    let end = story::LENGTH as f64;
+    let fade = |t: f64| {
+        let x = ((t - story::CLOSE as f64) / (end - 0.01 - story::CLOSE as f64)).max(0.0).min(1.0);
+        // What is left is as quiet as a room at night, but it is there.
+        0.03 + 0.97 * (1.0 - x * x).powf(2.2)
+    };
+    // The box is taken as it is, but for the edge of its pins. While there are few of them, the orchestra has less of what
+    // is below the cellos; then they come nearer to the ear. When all of them are loud, they speak less through the nose
+    // and shine more, as real ones do.
+    let out = shaped(&out, &[Biquad::high(16.0, 0.7), Biquad::bell(245.0, 0.9, -1.8)]);
+    let small = shaped(&out, &[Biquad::bell(3_900.0, 0.8, -2.0)]);
+    let few = shaped(&out, &[Biquad::bell(84.0, 0.55, -4.0), Biquad::bell(1_600.0, 0.9, 2.8), Biquad::bell(300.0, 0.8, -1.0)]);
+    let clear = shaped(&out, &[Biquad::bell(2_250.0, 0.65, 2.6)]);
+    let late = shaped(&out, &[Biquad::bell(2_250.0, 0.65, 1.2), Biquad::bell(300.0, 0.8, -1.8)]);
+    let loud = |t: f64| rise(at(26.5), at(27.0), t) * (1.0 - rise(touch, touch + 0.8, t));
+    let calm = shaped(&out, &[Biquad::bell(3_000.0, 0.7, -3.0), Biquad::bell(300.0, 0.7, -3.2), Biquad::bell(760.0, 1.1, -3.8), Biquad::bell(1_550.0, 0.9, 3.4)]);
+    let mut out = scaled(&calm, loud);
+    let after = |t: f64| rise(touch, touch + 0.8, t);
+    let begun = |t: f64| rise(at(3.6), at(4.6), t);
+    let all = |t: f64| rise(at(9.3), at(10.0), t);
+    add(&mut out, &small, |t| 1.0 - begun(t));
+    add(&mut out, &late, after);
+    add(&mut out, &few, |t| begun(t) - all(t));
+    add(&mut out, &clear, |t| all(t) - loud(t) - after(t));
+    let mut open = scaled(&out, |t| rise(0.0, 0.001, t) * fade(t) * ride(t));
+    master::finish(&mut open, LOUD, PEAK);
+    open
+}

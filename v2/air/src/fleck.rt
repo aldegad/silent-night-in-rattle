@@ -1,0 +1,163 @@
+//! Small things that no ray would find often enough: flakes of snow, sparks, stars. Each is a disc as wide as the lens
+//! blurs it, on its way while the shutter is open, and as faint as it is spread.
+
+use crate::Shot;
+use craft::Lamp;
+use maths::{sat, V3};
+use post::by_rows;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fleck {
+    /// Where it is when the shutter opens and when it closes.
+    pub at: V3,
+    pub to: V3,
+    pub r: f32,
+    /// The light that comes from its face.
+    pub light: V3,
+    /// Whether it hides what is behind it: one for snow, nought for what only shines.
+    pub hides: f32,
+    /// The share of the open time that is over when it comes. `at` is where it is then.
+    pub since: f32,
+}
+
+/// How much of the lens's blur is left to sparks. With all of it they would look like confetti.
+const FINE: f32 = 0.36;
+
+/// A fleck on the picture: the middle of its disc at the start and end, the disc's radius, and how much of it there is.
+#[derive(Clone, Copy)]
+struct Spot {
+    a: (f32, f32),
+    b: (f32, f32),
+    r: f32,
+    much: f32,
+    far: f32,
+    light: V3,
+    hides: f32,
+    /// Its place in the picture from -1 to 1, for the shape that the barrel gives a disc.
+    x: f32,
+    y: f32,
+}
+
+/// The light that falls on a small thing in the air from all lamps, over that which it sends on every way.
+pub fn shine(p: V3, lamps: &[Lamp]) -> V3 {
+    let mut sum = V3::ZERO;
+    for l in lamps {
+        let to = l.at - p;
+        let d2 = to.length2();
+        if d2 > 9.0 {
+            continue;
+        }
+        let much = if l.r > 0.0 {
+            // A lamp with a cone shines nowhere else.
+            maths::PI * l.r * l.r * if l.beam.0 < -1.5 { 1.0 } else { maths::step(l.beam.1, l.beam.0, -to.dot(l.n) / d2.sqrt().max(1e-6)) }
+        } else {
+            // A pane shines to its own side only.
+            l.area() * sat(-to.dot(l.n) / d2.sqrt().max(1e-6))
+        };
+        // Lamps far off are left out softly.
+        sum += l.glow * (much * (1.0 - d2 * (1.0 / 9.0)) / (d2 + 0.0004));
+    }
+    sum * 0.0796
+}
+
+/// Beyond this all is sky.
+pub const SKY: f32 = 5.0e3;
+
+pub fn lay(light: Vec<V3>, shot: &Shot, flecks: &[Fleck]) -> Vec<V3> {
+    if flecks.is_empty() {
+        return light;
+    }
+    let (w, h) = (shot.width, shot.height);
+    let end = shot.cameras.len() - 1;
+    let last = &shot.cameras[end];
+    let mut spots = Vec::with_capacity(flecks.len());
+    for f in flecks {
+        let first = &shot.cameras[((f.since * end as f32 + 0.5) as usize).min(end)];
+        let (va, vb) = (first.view(f.at), last.view(f.to));
+        if va.z < 1e-5 || vb.z < 1e-5 {
+            continue;
+        }
+        let (Some(a), Some(b)) = (first.pixel(f.at, w, h), last.pixel(f.to, w, h)) else {
+            continue;
+        };
+        let far = (f.at - first.eye).length();
+        let blur = first.blur(va.z, h) * 0.5 * if f.hides > 0.0 || far > SKY { 1.0 } else { FINE };
+        let own = f.r / (va.z * first.tall) * h as f32 * 0.5;
+        // No disc is smaller than what a pixel can hold.
+        let r = (blur * blur + own * own + 0.55).sqrt();
+        let long = ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt();
+        if a.0.min(b.0) > w as f32 + r + 1.0 || a.1.min(b.1) > h as f32 + r + 1.0 || a.0.max(b.0) < -r - 1.0 || a.1.max(b.1) < -r - 1.0 {
+            continue;
+        }
+        let much = (own * own) / (r * r);
+        // A spark that flies by right before the glass would look like a thick rod, so it fades on its way there.
+        let much = if f.hides > 0.0 || f.since > 0.0 { much } else { much * maths::step(0.005, 0.015, va.z) };
+        // What no eye can see is left out.
+        if much * r / (r + 0.6366 * long) * f.light.most().max(0.01 * f.hides) < 2.0e-6 {
+            continue;
+        }
+        let (x, y) = (a.0 / w as f32 * 2.0 - 1.0, 1.0 - a.1 / h as f32 * 2.0);
+        spots.push(Spot { a, b, r, much: much.min(1.0) * (1.0 - f.since), far, light: f.light, hides: f.hides, x, y });
+    }
+    spots.sort_by(|a, b| b.far.partial_cmp(&a.far).unwrap_or(std::cmp::Ordering::Equal));
+    let first = &shot.cameras[0];
+    let lens = first.lens;
+    by_rows(w, h, shot.threads, |y, out| {
+        let row = y * w;
+        out.copy_from_slice(&light[row..row + w]);
+        let py = y as f32 + 0.5;
+        for s in &spots {
+            let reach = s.r + 1.0;
+            if py < s.a.1.min(s.b.1) - reach || py > s.a.1.max(s.b.1) + reach {
+                continue;
+            }
+            let x0 = (s.a.0.min(s.b.0) - reach).max(0.0) as usize;
+            let x1 = (s.a.0.max(s.b.0) + reach).max(0.0) as usize;
+            let (dx, dy) = (s.b.0 - s.a.0, s.b.1 - s.a.1);
+            let long = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = if long > 1e-3 { (dx / long, dy / long) } else { (1.0, 0.0) };
+            let edge = (0.5 + s.r * 0.10).max(0.75);
+            // The way that the disc goes, and no less than what makes its edge soft.
+            let way = long.max(edge);
+            let before = (way - long) * 0.5;
+            for x in x0..(x1 + 1).min(w) {
+                let px = x as f32 + 0.5;
+                let along = (px - s.a.0) * ux + (py - s.a.1) * uy;
+                let aside = (py - s.a.1) * ux - (px - s.a.0) * uy;
+                let side = sat((s.r - aside.abs()) / edge + 0.5);
+                if side <= 0.0 {
+                    continue;
+                }
+                // For how much of the time the disc is over this pixel.
+                let half = (s.r * s.r - aside * aside).max(0.04 * s.r * s.r).sqrt();
+                let at = along + before;
+                let mut c = side * sat((way.min(at + half) - (at - half).max(0.0)) / way);
+                if c <= 0.0 {
+                    continue;
+                }
+                let k = along.max(0.0).min(long);
+                let (ex, ey) = (px - s.a.0 - ux * k, py - s.a.1 - uy * k);
+                let d = (ex * ex + ey * ey).sqrt();
+                // Where glass lies before other things the ways differ from pixel to pixel, so those about it vote.
+                let (mut open, mut all) = (0.0f32, 0.0f32);
+                for j in y.saturating_sub(1)..(y + 2).min(h) {
+                    for i in x.saturating_sub(1)..(x + 2).min(w) {
+                        open += if shot.far[j * w + i] < s.far { 0.0 } else { 1.0 };
+                        all += 1.0;
+                    }
+                }
+                c *= maths::step(0.25, 0.60, open / all);
+                if c <= 0.0 {
+                    continue;
+                }
+                if s.r > 5.0 {
+                    // A disc is the lens's opening turned about, and a little brighter at its rim.
+                    let g = lens / s.r;
+                    c *= first.barrel(s.x, s.y, -ex * g, ey * g, lens * 0.12) * (0.86 + 0.28 * (d / s.r) * (d / s.r));
+                }
+                let m = c * s.much;
+                out[x] = out[x] * (1.0 - m * s.hides) + s.light * m;
+            }
+        }
+    })
+}

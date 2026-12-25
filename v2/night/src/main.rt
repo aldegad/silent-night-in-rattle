@@ -1,0 +1,321 @@
+//! SILENT NIGHT IN RATTLE, the second: a music box, a train, a village and a bell, made and lit and filmed by this one
+//! program.
+#![dialect(Rust)]
+
+mod reel;
+
+use maths::{v3, Dice};
+use post::tone::Grade;
+use render::{expose, Camera, Film, Plan};
+use std::time::Instant;
+use world::{Act, View};
+
+/// The shutter is open for half of the time from one picture to the next.
+const OPEN: f32 = 0.5 / story::RATE as f32;
+const POSES: usize = 16;
+const WIDE: f32 = 16.0 / 9.0;
+
+fn word(at: usize) -> String {
+    std::env::args().nth(at).unwrap_or_default()
+}
+
+fn number(at: usize, otherwise: f32) -> f32 {
+    std::env::args().nth(at).and_then(|s| s.parse::<f32>().ok()).unwrap_or(otherwise)
+}
+
+fn camera(v: &View) -> Camera {
+    Camera::new(v.eye, v.to, v.roll, v.angle, WIDE, v.focus, v.lens)
+}
+
+fn plan(width: usize, mean: f32, threads: usize, frame: u32, exposure: f32) -> Plan {
+    Plan {
+        width,
+        height: width * 9 / 16,
+        base: (mean * 0.6).max(1.0) as u32,
+        most: (mean * 5.0).max(2.0) as u32,
+        mean,
+        rough: 0.0,
+        frame,
+        threads,
+        limit: 10.0,
+        bounces: 2,
+        exposure,
+    }
+}
+
+fn picture(film: &Film, view: &View, threads: usize, out: &str) {
+    let (w, h) = (film.width, film.height);
+    let grade = Grade { exposure: view.exposure, vignette: 0.3, grain: 0.0, colour: 1.05 };
+    let glow = post::bloom::bloom(&film.plain(), w, h, threads, 1.5 / view.exposure, 0.35);
+    let rgb = post::tone::bytes(&post::tone::develop(&glow, w, h, threads, &grade, 0), w, 0);
+    if let Err(e) = std::fs::write(out, post::png::png(&rgb, w, h)) {
+        eprintln!("{out}: {e}");
+    }
+}
+
+/// `night still ACT WIDTH SAMPLES THREADS DIR SECOND..`: single pictures as they come from the lens.
+fn still<A: Act>(act: &A) {
+    let (width, mean, threads, dir) = (number(3, 960.0) as usize, number(4, 16.0), number(5, 8.0) as usize, word(6));
+    let sign = world::sign();
+    for t in std::env::args().skip(7).filter_map(|s| s.parse::<f32>().ok()) {
+        let begun = Instant::now();
+        let view = act.view(t);
+        let moments = 4;
+        let times: Vec<f32> = (0..moments).map(|k| t + OPEN * (k as f32 + 0.5) / moments as f32).collect();
+        let stage = world::set(act, &sign, &times, width, threads);
+        let cameras: Vec<Camera> = (0..POSES).map(|k| camera(&act.view(t + OPEN * (k as f32 + 0.5) / POSES as f32))).collect();
+        let set = begun.elapsed().as_secs_f64();
+        let (film, rays) = expose(&stage, &cameras, &plan(width, mean, threads, (t * 30.0) as u32, view.exposure));
+        let took = begun.elapsed().as_secs_f64() - set;
+        picture(&film, &view, threads, &format!("{dir}/t{t:07.3}.png"));
+        println!("{t:.3} s: set {set:.2} s, light {took:.2} s, {:.1} million rays, {:.1} million/s, noise {:.1}", rays as f64 * 1e-6, rays as f64 * 1e-6 / took, film.noise());
+    }
+}
+
+/// How long rays take, by kind: from the lens, off the first surface at random, and to a lamp.
+fn bench(stage: &stage::Stage, camera: &Camera, threads: usize) {
+    let n = 200_000usize;
+    let results = std::sync::Mutex::new([0.0f64; 8]);
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let results = &results;
+            scope.spawn(move || {
+                let mut dice = Dice::new(t as u64 + 9);
+                let m = &stage.moments[0];
+                let mut hits = Vec::new();
+                let a = Instant::now();
+                for i in 0..n {
+                    let x = ((i % 480) as f32 / 480.0) * 2.0 - 1.0;
+                    let y = ((i / 480) as f32 / (n / 480) as f32) * 2.0 - 1.0;
+                    let (o, d) = camera.ray(x, y, (dice.unit(), dice.unit()));
+                    let h = m.closest(stage.models, o, d, 1e-5, 100.0);
+                    if h.place != u32::MAX {
+                        hits.push((o, d, h));
+                    }
+                }
+                let t1 = a.elapsed().as_secs_f64() / n as f64;
+                let a = Instant::now();
+                let mut sum = 0.0f32;
+                let mut spots = Vec::new();
+                for (o, d, h) in &hits {
+                    let s = stage::look::look(stage, &m.places[h.place as usize], h, *o, *d, true);
+                    sum += s.base.x;
+                    spots.push(s);
+                }
+                let t2 = a.elapsed().as_secs_f64() / hits.len() as f64;
+                let a = Instant::now();
+                let mut met = 0usize;
+                for s in &spots {
+                    let f = maths::Frame::about(s.n);
+                    let (sn, c) = maths::turn(dice.unit());
+                    let u = dice.unit();
+                    let d = f.out(v3(u.sqrt() * c, u.sqrt() * sn, (1.0 - u).sqrt()));
+                    if m.closest(stage.models, s.p + s.ng * 3e-5, d, 1e-5, 100.0).place != u32::MAX {
+                        met += 1;
+                    }
+                }
+                let t3 = a.elapsed().as_secs_f64() / spots.len() as f64;
+                let a = Instant::now();
+                let mut shares = stage::lamps::Shares::none();
+                let mut asks = Vec::new();
+                for s in &spots {
+                    stage.lamps.shares(s.p, s.n, false, false, &mut shares);
+                    if let Some((i, _)) = stage.lamps.pick(&shares, dice.unit()) {
+                        if let Some(k) = stage::lamps::sample(&stage.lamps.all[i], s.p, (dice.unit(), dice.unit())) {
+                            asks.push((s.p + s.ng * 3e-5, k.d, k.far));
+                        }
+                    }
+                }
+                let t4 = a.elapsed().as_secs_f64() / spots.len() as f64;
+                let a = Instant::now();
+                for (o, d, far) in &asks {
+                    if m.blocked(stage.models, *o, *d, 1e-5, far.min(30.0)) {
+                        met += 1;
+                    }
+                }
+                let t5 = a.elapsed().as_secs_f64() / asks.len() as f64;
+                if t == 0 {
+                    // The same rays in small lots, twice over: what they take when all that they need is at hand.
+                    let (mut cold, mut warm, mut sum) = (0.0f64, 0.0f64, 0.0f32);
+                    for lot in hits.chunks(64) {
+                        for time in [&mut cold, &mut warm] {
+                            let a = Instant::now();
+                            for (o, d, _) in lot {
+                                sum += m.closest(stage.models, *o, *d, 1e-5, 100.0).t;
+                            }
+                            *time += a.elapsed().as_secs_f64();
+                        }
+                    }
+                    let n = hits.len() as f64 * 1e-9;
+                    println!("first time {:.0} ns, again {:.0} ns {}", cold / n, warm / n, sum as u32 % 2);
+                    let (mut a, mut b) = (0usize, 0usize);
+                    for (o, d, h) in hits.iter().step_by(20) {
+                        let c = m.count(stage.models, *o, *d, 1e-5, h.t);
+                        (a, b) = (a + c.0, b + c.1);
+                    }
+                    let n = (hits.len() / 20) as f64;
+                    println!("a ray of the lens visits {:.1} nodes and {:.1} packs", a as f64 / n, b as f64 / n);
+                }
+                let mut visits = 0usize;
+                for (o, d, h) in &hits {
+                    m.visits(*o, *d, 1e-5, h.t, &mut visits);
+                }
+                let mut r = results.lock().unwrap();
+                for (k, x) in [t1, t2, t3, t4, t5, met as f64 * 1e-9, visits as f64 / hits.len() as f64 * 1e-9, sum as f64 * 1e-20].into_iter().enumerate() {
+                    r[k] += x * 1e9 / threads as f64;
+                }
+            });
+        }
+    });
+    let r = results.into_inner().unwrap();
+    println!("{threads} threads: lens {:.0} ns, look {:.0} ns, bounce {:.0} ns, pick {:.0} ns, shadow {:.0} ns; boxes entered {:.1}", r[0], r[1], r[2], r[3], r[4], r[6]);
+}
+
+/// `night look WIDTH SAMPLES THREADS DIR SECOND NAME EYE TO ANGLE FOCUS LENS [NAME ..]`: the valley from anywhere, in the
+/// village's own measures. EYE and TO are three numbers each, and more views may follow. A focus of nought is on TO.
+fn views() {
+    let valley = world::valley::Valley::new();
+    let (width, mean, threads, dir, t) = (number(2, 960.0) as usize, number(3, 16.0), number(4, 8.0) as usize, word(5), number(6, 100.0));
+    println!("{} triangles and balls", valley.count());
+    if width == 1 {
+        let all: Vec<String> = world::Act::models(&valley).iter().enumerate().map(|(i, m)| format!("{i}: {}k", m.count() / 1000)).collect();
+        println!("{}", all.join(", "));
+    }
+    let sign = world::sign();
+    let begun = Instant::now();
+    let stage = world::set(&valley, &sign, &[t], width.max(960), threads);
+    println!("set in {:.3} s: {} things, {} lamps", begun.elapsed().as_secs_f64(), stage.moments[0].places.len(), stage.lamps.all.len());
+    let mut k = 7;
+    while !word(k + 9).is_empty() {
+        let f = |i: usize| number(k + i, 0.0);
+        let (eye, to) = (maths::v3(f(1), f(2), f(3)), maths::v3(f(4), f(5), f(6)));
+        let focus = if f(8) > 0.0 { f(8) } else { (to - eye).length() };
+        let view = View { eye: valley.at(eye), to: valley.at(to), roll: 0.0, angle: f(7), focus, lens: f(9), exposure: 3.0, shot: 0 };
+        if width == 1 {
+            bench(&stage, &camera(&view), threads);
+            k += 10;
+            continue;
+        }
+        let begun = Instant::now();
+        let (film, rays) = expose(&stage, &[camera(&view)], &plan(width, mean, threads, 1, 3.0));
+        let took = begun.elapsed().as_secs_f64();
+        let name = word(k);
+        picture(&film, &view, threads, &format!("{dir}/{name}.png"));
+        println!("{name}: {took:.2} s, {:.1} million rays, {:.1} million/s, noise {:.1}", rays as f64 * 1e-6, rays as f64 * 1e-6 / took, film.noise());
+        k += 10;
+    }
+}
+
+/// `night light FROM TO WIDTH SAMPLES THREADS DIR` films pictures, and `night develop FROM TO STEP THREADS DIR [OUT]`
+/// makes them ready for a screen: files in OUT, or one stream of video.
+fn film(developing: bool) {
+    let (from, to) = (number(2, 0.0) as u32, (number(3, 0.0) as u32).min(story::FRAMES));
+    let run = if developing {
+        reel::Run { from, to, step: number(4, 1.0) as u32, width: 0, mean: 0.0, threads: number(5, 8.0) as usize, dir: word(6) }
+    } else {
+        reel::Run { from, to, step: 1, width: number(4, 960.0) as usize, mean: number(5, 8.0), threads: number(6, 8.0) as usize, dir: word(7) }
+    };
+    let way = if word(7).is_empty() { reel::Way::Stream } else { reel::Way::Files(word(7)) };
+    let whole = reel::Whole::new();
+    if developing { reel::develop(&whole, &run, &way) } else { reel::light(&whole, &run) }
+}
+
+/// `night quick WIDTH SAMPLES THREADS DIR SECOND..`: single pictures, finished at once. `count` in place of `quick` only
+/// tells what they cost. `FROM:TO:STEP` stands for all
+/// the seconds in between.
+fn quick() {
+    let run = reel::Run { from: 0, to: 0, step: 1, width: number(2, 960.0) as usize, mean: number(3, 12.0), threads: number(4, 8.0) as usize, dir: word(5) };
+    let mut seconds: Vec<f32> = Vec::new();
+    for s in std::env::args().skip(6) {
+        let n: Vec<f32> = s.split(':').filter_map(|k| k.parse::<f32>().ok()).collect();
+        match n[..] {
+            [t] => seconds.push(t),
+            [from, to, step] if step > 0.0 => seconds.extend((0..((to - from) / step) as usize).map(|i| from + i as f32 * step)),
+            _ => eprintln!("{s}: not a second"),
+        }
+    }
+    if word(1) == "count" { reel::count(&reel::Whole::new(), &run, &seconds) } else { reel::quick(&reel::Whole::new(), &run, &seconds) }
+}
+
+/// `night room FROM TO STEP THREADS`: how much room the lens has. For every picture: its number, its second, its shot, how
+/// far the nearest thing is in any direction, how far off the picture is sharp, and which shares of the picture are taken
+/// up by things nearer than a quarter of that, and than two thirds.
+fn room() {
+    let (from, to, step, threads) = (number(2, 0.0) as u32, (number(3, 0.0) as u32).min(story::FRAMES), number(4, 1.0).max(1.0) as u32, number(5, 8.0) as u32);
+    let whole = reel::Whole::new();
+    let next = std::sync::atomic::AtomicU32::new(from);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let f = next.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
+                if f >= to {
+                    break;
+                }
+                let t = reel::second(f) + OPEN * 0.5;
+                let act = whole.at(t);
+                let view = act.view(t);
+                let m = stage::Moment::new(act.models(), act.places(t));
+                let mut near = 1.0e9f32;
+                for i in 0..2000 {
+                    // Ways spread evenly over a ball.
+                    let y = 1.0 - (i as f32 + 0.5) / 1000.0;
+                    let (s, c) = maths::turn((i as f32 * 0.618_034).fract());
+                    let r = (1.0 - y * y).max(0.0).sqrt();
+                    let h = m.closest(act.models(), view.eye, v3(r * c, y, r * s), 1e-7, near.min(1.0e3));
+                    if h.place != u32::MAX {
+                        near = near.min(h.t);
+                    }
+                }
+                let lens = camera(&View { lens: 0.0, ..view });
+                let (mut shut, mut hid) = (0, 0);
+                for i in 0..64 * 36 {
+                    let (o, d) = lens.ray((i % 64) as f32 / 32.0 - 0.984, (i / 64) as f32 / 18.0 - 0.972, (0.5, 0.0));
+                    shut += u32::from(m.blocked(act.models(), o, d, 1e-7, view.focus * 0.25));
+                    hid += u32::from(m.blocked(act.models(), o, d, 1e-7, view.focus * 0.66));
+                }
+                println!("{f} {t:.3} {} {near:.5} {:.4} {:.3} {:.3}", view.shot, view.focus, shut as f32 / 2304.0, hid as f32 / 2304.0);
+            });
+        }
+    });
+}
+
+/// `night pen`: when the pen sets out on every stroke of the two lines of writing, and where that is, in letters.
+fn pen() {
+    for (first, second, [from, to]) in [("Silent", "Night", story::FIRST_LINE), ("Merry", "Christmas", story::LAST_LINE)] {
+        let line = letters::script::line(first, second, 1.35);
+        for s in &line.strokes {
+            let (a, b) = (s[0], s[s.len() - 1]);
+            println!("{first} {:.3} to {:.3}: {:.2},{:.2} to {:.2},{:.2}", maths::lerp(from, to, a.at), maths::lerp(from, to, b.at), a.x, a.y, b.x, b.y);
+        }
+        if let Some(s) = line.strokes.last() {
+            // The sweep: where it turns back, at its farthest left.
+            let turn = s.iter().fold(s[0], |k, t| if t.x < k.x { *t } else { k });
+            println!("{first} turns back at {:.3}", maths::lerp(from, to, turn.at));
+        }
+    }
+}
+
+/// `night sound OUT.wav THREADS`: the film's sound.
+fn sound() {
+    let begun = Instant::now();
+    let sound = music::film(number(3, 8.0).max(1.0) as usize);
+    if let Err(e) = std::fs::write(word(2), music::wav(&sound)) {
+        eprintln!("{}: {e}", word(2));
+    }
+    println!("{} samples: {:.2} LUFS, {:.2} dBTP, {:.2} s", sound.len(), music::loudness(&sound), music::true_peak(&sound), begun.elapsed().as_secs_f64());
+}
+
+fn main() {
+    let begun = Instant::now();
+    match (word(1).as_str(), word(2).as_str()) {
+        ("look", _) => views(),
+        ("still", "valley") => still(&world::valley::Valley::new()),
+        ("quick" | "count", _) => quick(),
+        ("room", _) => room(),
+        ("pen", _) => pen(),
+        ("light", _) => film(false),
+        ("develop", _) => film(true),
+        ("sound", _) => sound(),
+        _ => println!("night still ACT WIDTH SAMPLES THREADS DIR SECOND.. ({:.1} s)", begun.elapsed().as_secs_f64()),
+    }
+}

@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "post",
+    const_eval = True,
+    deps = [
+        "//kernels",
+        "//maths",
+        "//render",
+        "@rattle//library/std",
+    ],
+)

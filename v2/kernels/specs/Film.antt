@@ -1,0 +1,26 @@
+-- Tiles, and the place of each pixel.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+
+abbrev pub TILE : ℕ
+TILE = 24
+
+abbrev pub IsGrid : (w h : ℕ) → Type 0
+IsGrid w h = (0 < w) × (w ≤ 65536) × (0 < h) × (h ≤ 65536)
+
+abbrev pub tiles_across : (w : ℕ) → ℕ
+tiles_across w = (w + 23) / 24
+
+abbrev pub IsInside : (x y x0 y0 x1 y1 : ℕ) → Type 0
+IsInside x y x0 y0 x1 y1 = (x0 ≤ x) × (x < x1) × (y0 ≤ y) × (y < y1)
+
+-- A tile lies in the picture and has a pixel, and what it has are just the pixels that belong to it.
+abbrev pub IsTile : (w h i x0 y0 x1 y1 : ℕ) → Type 0
+IsTile w h i x0 y0 x1 y1 =
+    (x0 < x1) × (x1 ≤ w) × (y0 < y1) × (y1 ≤ h)
+    × ((x y : ℕ) → IsInside x y x0 y0 x1 y1 → i ≡ y / TILE * tiles_across w + x / TILE)
+    × ((x y : ℕ) → x < w → y < h → i ≡ y / TILE * tiles_across w + x / TILE → IsInside x y x0 y0 x1 y1)
+
+abbrev pub IsPlace : (w h x y place : ℕ) → Type 0
+IsPlace w h x y place = (place < w * h) × (x < w → y < h → place ≡ y * w + x)

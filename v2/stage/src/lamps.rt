@@ -1,0 +1,481 @@
+//! What shines, and how a point picks a lamp to ask about: by how much each would give it if nothing stood between.
+//!
+//! The lamps form a tree of crowds within crowds. The world is cut into cells, and each cell knows a cut through that
+//! tree: near lamps one by one, and far ones as a crowd that is taken for a single light. So a village of a thousand
+//! lamps costs a ray no more than a street of twenty, and none of them is ever left out.
+
+use craft::Lamp;
+use maths::{sat, step, turn, v3, Frame, PI, TAU, V3};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// A way to a lamp, and what comes along it.
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub d: V3,
+    pub far: f32,
+    pub glow: V3,
+    /// The chance of this direction, per steradian, given the lamp.
+    pub pdf: f32,
+}
+
+/// The share of its light that a lamp with a beam sends along `d`.
+#[inline(always)]
+pub fn beam(l: &Lamp, d: V3) -> f32 {
+    if l.beam.0 < -1.5 { 1.0 } else { step(l.beam.1, l.beam.0, d.dot(l.n)) }
+}
+
+pub fn sample(l: &Lamp, p: V3, u: (f32, f32)) -> Option<Ask> {
+    if l.r > 0.0 {
+        let to = l.at - p;
+        let d2 = to.length2();
+        let r2 = l.r * l.r;
+        if d2 <= r2 * 1.0001 {
+            return None;
+        }
+        let sin2 = r2 / d2;
+        let most = (1.0 - sin2).sqrt();
+        // One minus the cosine, without the loss of taking it from one.
+        let span = sin2 / (1.0 + most);
+        let drop = span * u.0;
+        let c = 1.0 - drop;
+        let s = (drop * (2.0 - drop)).max(0.0).sqrt();
+        let (sa, ca) = turn(u.1);
+        let dist = d2.sqrt();
+        let f = Frame::about(to * (1.0 / dist));
+        let d = f.s * (s * ca) + f.t * (s * sa) + f.n * c;
+        let far = dist * c - (r2 - d2 * s * s).max(0.0).sqrt();
+        let far = if l.clear > 0.0 { dist - l.clear } else { far };
+        let k = beam(l, -d);
+        if k <= 0.0 {
+            return None;
+        }
+        Some(Ask { d, far, glow: l.glow * k, pdf: 1.0 / (TAU * span) })
+    } else {
+        let q = l.at + l.a * (2.0 * u.0 - 1.0) + l.b * (2.0 * u.1 - 1.0);
+        let to = q - p;
+        let d2 = to.length2();
+        let far = d2.sqrt();
+        let d = to * (1.0 / far.max(1e-9));
+        let c = -d.dot(l.n);
+        if c <= 1e-5 {
+            return None;
+        }
+        Some(Ask { d, far: far - l.clear, glow: l.glow, pdf: d2 / (l.area() * c) })
+    }
+}
+
+/// The chance, per steradian, that `sample` picks the way `d` from `p`, which meets the lamp `far` away.
+#[inline]
+pub fn chance(l: &Lamp, p: V3, d: V3, far: f32) -> f32 {
+    if l.r > 0.0 {
+        let d2 = (l.at - p).length2();
+        let sin2 = l.r * l.r / d2;
+        if sin2 >= 1.0 {
+            return 0.0;
+        }
+        (1.0 + (1.0 - sin2).sqrt()) / (TAU * sin2)
+    } else {
+        let c = -d.dot(l.n);
+        if c <= 1e-5 {
+            return 0.0;
+        }
+        far * far / (l.area() * c)
+    }
+}
+
+/// One lamp, or a crowd of them.
+#[derive(Clone, Copy)]
+struct Node {
+    /// The middle of its light, by power, and how far it reaches about that.
+    at: V3,
+    wide: f32,
+    power: f32,
+    /// How much of its light comes from panes, which shine to one side only, and the mean of their ways.
+    flat: f32,
+    n: V3,
+    /// The two crowds that it is made of. For a single lamp the first is `ONE` and the second the lamp's number.
+    kids: [u32; 2],
+    /// Which lamps, in the order of the tree, are in it.
+    from: u32,
+    to: u32,
+}
+
+const ONE: u32 = u32::MAX;
+
+/// The most crowds that a cell remembers, and the most that a small one does. Within a room, right beside a lamp, it takes
+/// more steps down the tree to come to that lamp.
+const KEPT: usize = 24;
+const NEAR: usize = 96;
+
+/// The crowds that a point may ask, and what each would give it.
+pub struct Shares {
+    ids: [u16; NEAR],
+    w: [f32; NEAR],
+    count: usize,
+    sum: f32,
+    p: V3,
+    n: V3,
+    both: bool,
+}
+
+impl Shares {
+    pub fn none() -> Shares {
+        Shares { ids: [0; NEAR], w: [0.0; NEAR], count: 0, sum: 0.0, p: V3::ZERO, n: V3::UP, both: false }
+    }
+}
+
+/// A part of the world cut into cells.
+struct Grid {
+    lo: V3,
+    hi: V3,
+    per: V3,
+    n: [usize; 3],
+    /// The crowds of all cells, `kept` for each, and how many of them each has.
+    kept: usize,
+    ids: Vec<u16>,
+    count: Vec<u8>,
+}
+
+pub struct Lamps {
+    pub all: Vec<Lamp>,
+    nodes: Vec<Node>,
+    /// Where each lamp stands in the order of the tree, or `ONE` if it is out.
+    rank: Vec<u32>,
+    wide: Grid,
+    /// Smaller cells for parts of the world that the lens comes close to. Where two hold a point, the first is asked.
+    close: Vec<Grid>,
+}
+
+fn gather(nodes: &mut Vec<Node>, order: &mut [u32], leaves: &[Node], first: u32) -> u32 {
+    let at = nodes.len() as u32;
+    if order.len() == 1 {
+        nodes.push(Node { from: first, to: first + 1, ..leaves[order[0] as usize] });
+        return at;
+    }
+    let (mut lo, mut hi) = (V3::all(f32::INFINITY), V3::all(f32::NEG_INFINITY));
+    for i in order.iter() {
+        lo = lo.min(leaves[*i as usize].at);
+        hi = hi.max(leaves[*i as usize].at);
+    }
+    let size = hi - lo;
+    let axis = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 };
+    order.sort_unstable_by(|a, b| {
+        leaves[*a as usize].at.part(axis).partial_cmp(&leaves[*b as usize].at.part(axis)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Where the gap between neighbours is widest, away from the ends: crowds part where there is room.
+    let n = order.len();
+    let mut cut = n / 2;
+    let mut best = -1.0f32;
+    for k in 1..n {
+        let gap = leaves[order[k] as usize].at.part(axis) - leaves[order[k - 1] as usize].at.part(axis);
+        let even = (k.min(n - k) as f32 / n as f32 * 2.0).max(0.02);
+        let score = gap * even + 1e-9 * even;
+        if score > best {
+            best = score;
+            cut = k;
+        }
+    }
+    nodes.push(leaves[order[0] as usize]);
+    let (a, b) = order.split_at_mut(cut);
+    let ka = gather(nodes, a, leaves, first);
+    let kb = gather(nodes, b, leaves, first + cut as u32);
+    let (x, y) = (nodes[ka as usize], nodes[kb as usize]);
+    let power = x.power + y.power;
+    let k = x.power / power;
+    let mid = x.at * k + y.at * (1.0 - k);
+    let (fx, fy) = (x.flat * x.power, y.flat * y.power);
+    let flat = fx + fy;
+    let way = if flat > 0.0 { (x.n * fx + y.n * fy) * (1.0 / flat) } else { V3::ZERO };
+    nodes[at as usize] = Node {
+        at: mid,
+        wide: ((x.at - mid).length() + x.wide).max((y.at - mid).length() + y.wide),
+        power,
+        flat: flat / power,
+        n: way,
+        kids: [ka, kb],
+        from: first,
+        to: first + n as u32,
+    };
+    at
+}
+
+impl Lamps {
+    /// `lo` and `hi` are the corners of the part of the world that matters, and `cell` is the size of a cell.
+    pub fn new(all: Vec<Lamp>, lo: V3, hi: V3, cell: f32, threads: usize) -> Lamps {
+        assert!(all.len() < 32_000);
+        let mut leaves = Vec::with_capacity(all.len());
+        for (i, l) in all.iter().enumerate() {
+            let pane = l.r <= 0.0;
+            let power = l.glow.luma() * if pane { l.area() } else { PI * l.r * l.r };
+            if power > 0.0 {
+                let wide = if pane { (l.a.length2() + l.b.length2()).sqrt() } else { l.r };
+                let flat = if pane { 1.0 } else { 0.0 };
+                leaves.push(Node { at: l.at, wide, power, flat, n: l.n, kids: [ONE, i as u32], from: 0, to: 0 });
+            }
+        }
+        let mut nodes = Vec::with_capacity(leaves.len() * 2);
+        let mut rank = vec![ONE; all.len()];
+        if !leaves.is_empty() {
+            let mut order: Vec<u32> = (0..leaves.len() as u32).collect();
+            gather(&mut nodes, &mut order, &leaves, 0);
+            for (k, i) in order.iter().enumerate() {
+                rank[leaves[*i as usize].kids[1] as usize] = k as u32;
+            }
+        }
+        let none = Grid { lo, hi, per: V3::ONE, n: [1; 3], kept: 0, ids: Vec::new(), count: Vec::new() };
+        let mut out = Lamps { all, nodes, rank, wide: none, close: Vec::new() };
+        out.wide = out.grid(lo, hi, cell, KEPT, threads);
+        out
+    }
+
+    /// Cuts the part from `lo` to `hi` into cells of the size `cell`, smaller than those of the rest. If it is `right`
+    /// beside lamps, they remember more.
+    pub fn closer(mut self, lo: V3, hi: V3, cell: f32, right: bool, threads: usize) -> Lamps {
+        let grid = self.grid(lo, hi, cell, if right { NEAR } else { KEPT }, threads);
+        self.close.push(grid);
+        self
+    }
+
+    fn grid(&self, lo: V3, hi: V3, cell: f32, kept: usize, threads: usize) -> Grid {
+        let size = hi - lo;
+        let parts = |x: f32| ((x / cell).ceil() as usize).clamp(1, 96);
+        let n = [parts(size.x), parts(size.y), parts(size.z)];
+        let wide = v3(size.x / n[0] as f32, size.y / n[1] as f32, size.z / n[2] as f32);
+        let per = v3(1.0 / wide.x, 1.0 / wide.y, 1.0 / wide.z);
+        let count = n[0] * n[1] * n[2];
+        let blank = (vec![0u16; count * kept], vec![0u8; count]);
+        if self.nodes.is_empty() {
+            return Grid { lo, hi, per, n, kept, ids: blank.0, count: blank.1 };
+        }
+        let half = wide.length() * 0.5;
+        let row = n[0];
+        let rows = n[1] * n[2];
+        let next = AtomicUsize::new(0);
+        let done = Mutex::new(blank);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.max(1) {
+                scope.spawn(|| {
+                    let mut part = (vec![0u16; row * kept], vec![0u8; row]);
+                    loop {
+                        let r = next.fetch_add(1, Ordering::Relaxed);
+                        if r >= rows {
+                            break;
+                        }
+                        let (y, z) = (r % n[1], r / n[1]);
+                        for x in 0..row {
+                            let mid = lo + v3((x as f32 + 0.5) * wide.x, (y as f32 + 0.5) * wide.y, (z as f32 + 0.5) * wide.z);
+                            part.1[x] = self.cut(mid, half, &mut part.0[x * kept..(x + 1) * kept]);
+                        }
+                        let mut all = done.lock().unwrap();
+                        all.0[r * row * kept..(r + 1) * row * kept].copy_from_slice(&part.0);
+                        all.1[r * row..(r + 1) * row].copy_from_slice(&part.1);
+                    }
+                });
+            }
+        });
+        let (ids, count) = done.into_inner().unwrap();
+        Grid { lo, hi, per, n, kept, ids, count }
+    }
+
+    /// The cut for a cell: the crowd that would mislead the most is parted until there are enough, or none misleads. Gives
+    /// how many there are.
+    fn cut(&self, mid: V3, half: f32, out: &mut [u16]) -> u8 {
+        let judge = |i: u32| -> (f32, f32) {
+            let c = &self.nodes[i as usize];
+            let far = ((c.at - mid).length() - half * 0.7).max(half * 0.35);
+            let near = (far - c.wide).max(half * 0.35);
+            let w = c.power / (far * near);
+            (w, if c.kids[0] == ONE { 0.0 } else { w * (c.wide / far).min(3.0) })
+        };
+        let mut ids = [0u32; NEAR];
+        let mut at = [(0.0f32, 0.0f32); NEAR];
+        at[0] = judge(0);
+        let mut n = 1usize;
+        while n < out.len() {
+            let (mut worst, mut pick, mut sum) = (0.0f32, 0usize, 0.0f32);
+            for k in 0..n {
+                sum += at[k].0;
+                if at[k].1 > worst {
+                    worst = at[k].1;
+                    pick = k;
+                }
+            }
+            if worst <= sum * 0.002 {
+                break;
+            }
+            let [a, b] = self.nodes[ids[pick] as usize].kids;
+            ids[pick] = a;
+            at[pick] = judge(a);
+            ids[n] = b;
+            at[n] = judge(b);
+            n += 1;
+        }
+        for k in 0..n {
+            out[k] = ids[k] as u16;
+        }
+        n as u8
+    }
+
+    /// The crowds that the cell about `p` remembers. The `paper` of a lantern asks the wide cells also where there are small
+    /// ones that remember more, so that a lantern that rises out of those has the same shine all over.
+    #[inline(always)]
+    fn cell(&self, p: V3, paper: bool) -> &[u16] {
+        let at = |x: f32, lo: f32, per: f32, n: usize| -> usize {
+            let k = (x - lo) * per;
+            if k > 0.0 { (k as usize).min(n - 1) } else { 0 }
+        };
+        let within = |g: &Grid| p.x >= g.lo.x && p.y >= g.lo.y && p.z >= g.lo.z && p.x < g.hi.x && p.y < g.hi.y && p.z < g.hi.z;
+        let g = self.close.iter().find(|g| within(g) && !(paper && g.kept == NEAR)).unwrap_or(&self.wide);
+        let (x, y, z) = (at(p.x, g.lo.x, g.per.x, g.n[0]), at(p.y, g.lo.y, g.per.y, g.n[1]), at(p.z, g.lo.z, g.per.z, g.n[2]));
+        let k = (z * g.n[1] + y) * g.n[0] + x;
+        &g.ids[k * g.kept..k * g.kept + g.count[k] as usize]
+    }
+
+    /// What a crowd or a lamp would give a surface at `p` with the normal `n`, if nothing stood between.
+    #[inline(always)]
+    fn weigh(&self, c: &Node, p: V3, n: V3, both: bool) -> f32 {
+        let to = c.at - p;
+        let d2 = to.length2().max(c.wide * c.wide);
+        let inv = 1.0 / d2.sqrt();
+        let near = c.wide * inv;
+        let facing = n.dot(to) * inv;
+        let facing = if both { facing.abs() + 0.1 } else { facing };
+        let facing = sat(facing + near);
+        let shine = if c.flat > 0.0 {
+            // Panes that look all ways give a quarter each way. Those that look one way give by the cosine.
+            let k = -c.n.dot(to) * inv;
+            let even = 1.0 - c.n.length2();
+            let one = if k > 0.0 { k } else { 0.0 };
+            1.0 - c.flat + c.flat * (one + 0.25 * even + if c.kids[0] == ONE { 0.0 } else { 0.10 * near.min(1.0) })
+        } else {
+            1.0
+        };
+        let mut w = c.power * facing * shine * inv * inv;
+        if c.kids[0] == ONE {
+            let l = &self.all[c.kids[1] as usize];
+            if l.beam.0 >= -1.5 {
+                w *= beam(l, to * -inv);
+            }
+        }
+        w
+    }
+
+    /// `n` is the surface's normal, and `both` is set if light from behind it counts too. `paper` is that about a flame.
+    #[inline]
+    pub fn shares(&self, p: V3, n: V3, both: bool, paper: bool, out: &mut Shares) {
+        let ids = self.cell(p, paper);
+        out.count = ids.len();
+        (out.p, out.n, out.both) = (p, n, both);
+        let mut sum = 0.0f32;
+        for (k, id) in ids.iter().enumerate() {
+            let w = self.weigh(&self.nodes[*id as usize], p, n, both);
+            out.ids[k] = *id;
+            out.w[k] = w;
+            sum += w;
+        }
+        out.sum = sum;
+    }
+
+    /// The share of the first of two crowds.
+    #[inline(always)]
+    fn first(&self, kids: [u32; 2], s: &Shares) -> f32 {
+        let (x, y) = (&self.nodes[kids[0] as usize], &self.nodes[kids[1] as usize]);
+        let (a, b) = (self.weigh(x, s.p, s.n, s.both), self.weigh(y, s.p, s.n, s.both));
+        // A little by power alone, so that no lamp is ever out of reach.
+        let even = x.power / (x.power + y.power);
+        if a + b > 0.0 { 0.96 * a / (a + b) + 0.04 * even } else { even }
+    }
+
+    /// Picks a lamp by its share. Gives its number and the chance that it had.
+    #[inline]
+    pub fn pick(&self, s: &Shares, u: f32) -> Option<(usize, f32)> {
+        if !(s.sum > 0.0) || s.count == 0 {
+            return None;
+        }
+        let mut x = u * s.sum;
+        let mut k = 0;
+        while k + 1 < s.count && x >= s.w[k] {
+            x -= s.w[k];
+            k += 1;
+        }
+        while k > 0 && !(s.w[k] > 0.0) {
+            k -= 1;
+        }
+        if !(s.w[k] > 0.0) {
+            return None;
+        }
+        let mut odds = s.w[k] / s.sum;
+        // What is left of the number after a choice serves for the next.
+        let mut u = (x / s.w[k]).clamp(0.0, 0.999_999);
+        let mut c = &self.nodes[s.ids[k] as usize];
+        while c.kids[0] != ONE {
+            let a = self.first(c.kids, s);
+            if u < a {
+                u /= a;
+                odds *= a;
+                c = &self.nodes[c.kids[0] as usize];
+            } else {
+                u = (u - a) / (1.0 - a);
+                odds *= 1.0 - a;
+                c = &self.nodes[c.kids[1] as usize];
+            }
+            u = u.min(0.999_999);
+        }
+        if odds > 0.0 { Some((c.kids[1] as usize, odds)) } else { None }
+    }
+
+    /// The chance that `pick` gives this lamp.
+    pub fn odds(&self, s: &Shares, lamp: usize) -> f32 {
+        let r = self.rank[lamp];
+        if r == ONE || !(s.sum > 0.0) {
+            return 0.0;
+        }
+        for k in 0..s.count {
+            let mut c = &self.nodes[s.ids[k] as usize];
+            if r < c.from || r >= c.to {
+                continue;
+            }
+            let mut odds = s.w[k] / s.sum;
+            while c.kids[0] != ONE {
+                let a = self.first(c.kids, s);
+                let x = &self.nodes[c.kids[0] as usize];
+                if r < x.to {
+                    odds *= a;
+                    c = x;
+                } else {
+                    odds *= 1.0 - a;
+                    c = &self.nodes[c.kids[1] as usize];
+                }
+            }
+            return odds;
+        }
+        0.0
+    }
+
+    /// The light that falls on a speck at `p` from all sides with nothing in the way, and where most of it comes from.
+    pub fn about(&self, p: V3) -> (V3, V3) {
+        let (mut sum, mut way) = (V3::ZERO, V3::ZERO);
+        for id in self.cell(p, false) {
+            let node = &self.nodes[*id as usize];
+            let to = node.at - p;
+            let d2 = to.length2().max(node.wide * node.wide * 2.0);
+            let d = to * (1.0 / d2.sqrt());
+            let one = sat(-node.n.dot(d)) + 0.25 * (1.0 - node.n.length2());
+            // A crowd has the colour of its strongest lamp.
+            let mut m = node;
+            while m.kids[0] != ONE {
+                let (a, b) = (&self.nodes[m.kids[0] as usize], &self.nodes[m.kids[1] as usize]);
+                m = if a.power >= b.power { a } else { b };
+            }
+            let l = &self.all[m.kids[1] as usize];
+            let mut w = node.power * (1.0 - node.flat + node.flat * one) / d2;
+            if node.kids[0] == ONE {
+                w *= beam(l, -d);
+            }
+            sum += l.glow * (w / l.glow.luma().max(1e-9));
+            way += d * w;
+        }
+        (sum, way)
+    }
+}

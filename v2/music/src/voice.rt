@@ -1,0 +1,218 @@
+//! A choir without words. Each singer has a throat of their own, which lets some pitches through and holds others back,
+//! and that is all that a vowel is. They slide a little into their notes, their voices shake each at its own pace, and
+//! where a high note outruns the first of the throat's pitches they open the mouth and take it along.
+
+use crate::filter::{Biquad, Drift, Hiss};
+use crate::strings::{Given, Held};
+use crate::tone::{Tone, Unrest, MOST, STEP};
+use crate::{db, pitch, rise, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// The five pitches that a throat favours: where, how strong in decibels, and how wide.
+type Vowel = [(f64, f64, f64); 5];
+
+/// For each part, from high to low: a closed "oo", an "oh" and an open "ah". The first two make the vowel. The others
+/// stand close together near three thousand, and between them and the first two there is little.
+const VOWELS: [[Vowel; 3]; 4] = [
+    [
+        [(350.0, 0.0, 70.0), (720.0, -12.0, 90.0), (2_700.0, -40.0, 260.0), (3_300.0, -43.0, 300.0), (3_900.0, -48.0, 320.0)],
+        [(470.0, 0.0, 85.0), (830.0, -6.0, 110.0), (2_750.0, -32.0, 260.0), (3_300.0, -34.0, 300.0), (3_900.0, -40.0, 320.0)],
+        [(780.0, 0.0, 110.0), (1_120.0, -3.0, 130.0), (2_800.0, -24.0, 280.0), (3_350.0, -26.0, 300.0), (3_950.0, -33.0, 320.0)],
+    ],
+    [
+        [(340.0, 0.0, 70.0), (700.0, -11.0, 90.0), (2_550.0, -38.0, 260.0), (3_150.0, -41.0, 300.0), (3_750.0, -47.0, 320.0)],
+        [(460.0, 0.0, 85.0), (800.0, -6.0, 110.0), (2_600.0, -30.0, 260.0), (3_150.0, -33.0, 300.0), (3_750.0, -40.0, 320.0)],
+        [(720.0, 0.0, 110.0), (1_080.0, -3.0, 130.0), (2_700.0, -23.0, 280.0), (3_200.0, -26.0, 300.0), (3_800.0, -34.0, 320.0)],
+    ],
+    [
+        [(330.0, 0.0, 60.0), (630.0, -12.0, 85.0), (2_450.0, -34.0, 230.0), (2_900.0, -35.0, 250.0), (3_400.0, -41.0, 300.0)],
+        [(430.0, 0.0, 75.0), (780.0, -6.0, 100.0), (2_500.0, -27.0, 230.0), (2_900.0, -28.0, 250.0), (3_400.0, -35.0, 300.0)],
+        [(640.0, 0.0, 95.0), (1_050.0, -3.0, 115.0), (2_550.0, -20.0, 240.0), (2_950.0, -21.0, 260.0), (3_450.0, -29.0, 300.0)],
+    ],
+    [
+        [(320.0, 0.0, 60.0), (600.0, -11.0, 85.0), (2_300.0, -36.0, 230.0), (2_700.0, -37.0, 250.0), (3_200.0, -43.0, 300.0)],
+        [(410.0, 0.0, 75.0), (740.0, -6.0, 100.0), (2_350.0, -29.0, 230.0), (2_700.0, -30.0, 250.0), (3_200.0, -37.0, 300.0)],
+        [(600.0, 0.0, 95.0), (1_000.0, -4.0, 115.0), (2_400.0, -22.0, 240.0), (2_750.0, -23.0, 260.0), (3_250.0, -31.0, 300.0)],
+    ],
+];
+
+pub struct Choir {
+    /// Nought for the sopranos, then altos, tenors and basses.
+    pub part: usize,
+    pub singers: usize,
+    pub seats: [f64; 4],
+    pub seed: u64,
+}
+
+/// What a throat does at a moment: its first two pitches, how strong the second is, and how strong the group near three
+/// thousand, in decibels.
+#[derive(Clone, Copy)]
+struct Throat {
+    f1: f64,
+    f2: f64,
+    a2: f64,
+    up: f64,
+}
+
+/// With the mouth open so far.
+fn mouth(part: usize, open: f64) -> Throat {
+    let i = if open < 1.0 { 0 } else { 1 };
+    let x = (open - i as f64).max(0.0).min(1.0);
+    let (a, b) = (&VOWELS[part][i], &VOWELS[part][i + 1]);
+    let mix = |p: f64, q: f64| p + (q - p) * x;
+    Throat { f1: mix(a[0].0, b[0].0), f2: mix(a[1].0, b[1].0), a2: mix(a[1].1, b[1].1), up: mix(a[2].1, b[2].1) }
+}
+
+/// The five hills of a throat of that size, over a tone at `f0`: where, how high, and one over how wide.
+fn hills(part: usize, throat: &Throat, size: f64, f0: f64) -> [(f64, f64, f64); 5] {
+    let row = &VOWELS[part][2];
+    let wide = 1.0 + f0 / 900.0;
+    let first = (throat.f1 * size).max(f0 * 1.02);
+    let second = (throat.f2 * size).max(f0 * 1.75);
+    let mut out = [(first, 1.0, 1.0 / ((50.0 + 0.075 * first) * wide)), (second, db(throat.a2), 1.0 / ((55.0 + 0.065 * second) * wide)), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)];
+    for k in 2..5 {
+        out[k] = (row[k].0 * size, db(throat.up + row[k].1 - row[2].1), 1.0 / (row[k].2 * wide));
+    }
+    out
+}
+
+/// How strong a harmonic comes out.
+fn through(hills: &[(f64, f64, f64); 5], f: f64) -> f64 {
+    let mut sum = 0.0;
+    for (at, a, sharp) in hills {
+        let u = (f - at) * sharp;
+        let u2 = u * u;
+        // Below its middle a hill comes down to a plain, and above it, it falls away.
+        sum += a / if f < *at { (1.0 + u2.min(9.0)).sqrt() } else { (1.0 + u2).powf(0.62) };
+    }
+    let high = f / 3_900.0;
+    let h2 = high * high;
+    sum / (1.0 + h2 * h2 * h2)
+}
+
+fn singer(line: &[Held], c: &Choir, dice: &mut Dice, force: &dyn Fn(f64) -> f64, open: &dyn Fn(f64) -> f64) -> (usize, Vec<f64>) {
+    let speed = SPEED as f64;
+    let habit = dice.off(0.028) as f64;
+    let starts: Vec<f64> = line.iter().enumerate().map(|(i, n)| n.from + habit + if i == 0 { dice.between(-0.05, 0.09) } else { dice.off(0.042) } as f64).collect();
+    let offs: Vec<f64> = line.iter().map(|_| (dice.off(0.038) + dice.off(0.038)) as f64).collect();
+    let slides: Vec<f64> = line.iter().map(|_| dice.between(0.05, 0.13) as f64).collect();
+    let first = starts[0].max(0.0);
+    let last = line[line.len() - 1].to + dice.off(0.12) as f64;
+    let from = (first * speed) as usize;
+    let ends = ((last + 0.6) * speed) as usize;
+    let mut out = vec![0.0f64; ends.max(from) - from];
+    let mut tone = Tone::new(dice.unit() as f64);
+    let size = 1.0 + dice.off(0.07) as f64;
+    let own = dice.off(0.035) as f64;
+    let rate = dice.between(4.7, 6.3) as f64;
+    let deep = dice.between(10.0, 38.0) as f64;
+    let begins = dice.between(0.0, 0.30) as f64;
+    let begin = dice.between(0.11, 0.24) as f64;
+    let scoop = dice.between(0.15, 0.7) as f64;
+    let tilt = dice.between(-1.5, 1.5) as f64;
+    let loud = db(dice.off(2.0) as f64);
+    let mut wander = Drift::new(dice.bits() as u64, 0.6);
+    let mut quiver = Drift::new(dice.bits() as u64, 11.0);
+    let mut fine = Drift::new(dice.bits() as u64, 38.0);
+    let mut swell = Drift::new(dice.bits() as u64, 1.2);
+    let mut haste = Drift::new(dice.bits() as u64, 0.7);
+    let mut lips = Drift::new(dice.bits() as u64, 0.9);
+    let mut turn = dice.unit() as f64;
+    // The breath that goes along with the tone, and what the throat makes of it.
+    let mut unrest = Unrest::new(dice.bits() as u64, 260.0);
+    let mut hiss = Hiss::new(dice.bits() as u64);
+    let mut air = [Biquad::band(700.0, 1.2), Biquad::band(3_000.0, 1.6)];
+    let mut a0 = 0.0f64;
+    let mut now = 0;
+    let mut to = [0.0f64; MOST];
+    for (b, part) in out.chunks_mut(STEP).enumerate() {
+        let t = (from + (b + 1) * STEP) as f64 / speed;
+        while now + 1 < line.len() && t >= starts[now + 1] - slides[now + 1] * 0.5 {
+            now += 1;
+        }
+        let n = &line[now];
+        let since = t - starts[now];
+        let was = if now > 0 { line[now - 1].key } else { n.key - scoop };
+        let key = was + (n.key - was) * rise(-slides[now] * 0.5, slides[now] * if now > 0 { 0.5 } else { 1.2 }, since);
+        turn += (rate + 0.4 * haste.next(STEP)) * STEP as f64 / speed;
+        let warm = rise(begins, begins + 0.5, since);
+        let shake = (turn * TAU).sin();
+        let cents = deep * (0.25 + 0.75 * warm) * shake + 6.0 * wander.next(STEP) + 3.5 * quiver.next(STEP) + 3.5 * fine.next(STEP);
+        let f = pitch(key + own + offs[now] + cents * 0.01);
+        let level = (force(t) + n.lean + 0.045 * swell.next(STEP) + 0.02 * warm * shake).max(0.02).min(1.2);
+        let gate = rise(first, first + begin * (1.4 - 0.6 * level), t) * (1.0 - rise(last, last + 0.28, t));
+        // The same note again is only a push from below.
+        let again = if now > 0 && (n.key - line[now - 1].key).abs() < 0.5 { 0.45 } else { 0.10 };
+        let dip = if now > 0 { 1.0 - again * (-((since + 0.01) / 0.045).powi(2)).exp() } else { 1.0 };
+        let whole = db(-26.0 + 26.0 * level) * gate * loud;
+        let open = (open(t) + 0.16 * lips.next(STEP)).max(0.0).min(2.0);
+        let throat = mouth(c.part, open);
+        let e = whole * dip;
+        // Loud voices have more of the high harmonics.
+        let slope = (level - 0.95) * 8.0 + tilt - 4.5;
+        let count = ((6_500.0 / f) as usize).max(2).min(MOST);
+        let hills = hills(c.part, &throat, size, f);
+        let mut sum = 0.0;
+        for k in 0..count {
+            let g = f * (k + 1) as f64;
+            let a = through(&hills, g) * db(slope * (g / 700.0).max(0.7).log2_nearest() * 0.55);
+            sum += a * a;
+            to[k] = a;
+        }
+        let g = e / sum.max(1e-9).sqrt();
+        for a in to[..count].iter_mut() {
+            *a *= g;
+        }
+        for a in to[count..].iter_mut() {
+            *a = 0.0;
+        }
+        tone.go(f, &to, count, part);
+        let airy = e * (0.017 + 0.010 * open);
+        for (i, o) in part.iter_mut().enumerate() {
+            let z = hiss.next();
+            let g = a0 + (airy - a0) * (i + 1) as f64 / STEP as f64;
+            *o = *o * (1.0 + 0.030 * unrest.next()) + (air[0].next(z) + 0.55 * air[1].next(z)) * g * 2.0;
+        }
+        a0 = airy;
+    }
+    (from, out)
+}
+
+/// Everything that a part sings. `open` tells how far the mouths are open.
+pub fn sing(line: &[Held], c: &Choir, force: &dyn Fn(f64) -> f64, open: &dyn Fn(f64) -> f64) -> Vec<Given> {
+    let mut all = Vec::new();
+    if line.is_empty() {
+        return all;
+    }
+    for k in 0..c.singers {
+        let mut dice = Dice::new(c.seed * 1019 + k as u64 * 41 + 5);
+        let row = if c.singers > 1 { k as f64 / (c.singers - 1) as f64 } else { 0.0 };
+        let at = [
+            c.seats[0] + (c.seats[2] - c.seats[0]) * row + dice.off(0.3) as f64,
+            c.seats[1] + (c.seats[3] - c.seats[1]) * (k % 3) as f64 / 2.0 + dice.off(0.3) as f64,
+        ];
+        let mut sound: Vec<f64> = Vec::new();
+        let mut begin = 0usize;
+        let mut from = 0;
+        for i in 1..line.len() + 1 {
+            if i == line.len() || line[i].from > line[i - 1].to + 0.02 {
+                let (start, part) = singer(&line[from..i], c, &mut dice, force, open);
+                if sound.is_empty() {
+                    begin = start;
+                }
+                let need = start + part.len() - begin;
+                if sound.len() < need {
+                    sound.resize(need, 0.0);
+                }
+                for (o, x) in sound[start - begin..].iter_mut().zip(&part) {
+                    *o += x;
+                }
+                from = i;
+            }
+        }
+        all.push(Given { at, from: begin, sound });
+    }
+    all
+}

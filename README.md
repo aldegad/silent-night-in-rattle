@@ -2,23 +2,85 @@
 
 # Silent Night in Rattle
 
-**A 25-second 1080p 3D Christmas short film rendered from a single 1.92 MB pure Rattle binary.**
+**Pure-Rattle 3D Christmas short films rendered from single standalone binaries with formally proved kernels.**
 
-*0 external 3D engines | 0 downloaded assets | 0 external libraries | 507 billion rays traced | 17 formally proved kernels*
+*0 external 3D engines | 0 downloaded assets | 0 external libraries | Whole-program UB-free verdict*
 
 <br>
 
-<img src="docs/highlight.webp" alt="Camera flying through the glass dome of the snow globe and peering through the cabin window into the recursive room" width="800">
+<img src="docs/v2-the-sky-was-glass.webp" alt="Lanterns rising to the top of the night sky, revealing it is glass with the bear looking in from outside the snow globe" width="800">
 
-*One continuous shot entering the snow globe and looking through the cabin window into the room where the same globe sits on a table.*
+*Silent Night in Rattle v2 (125 s, 1080p 30fps): hundreds of paper lanterns rise until they meet the glass dome of the snow globe, revealing the bear looking in from the room outside.*
 
 </div>
 
 ---
 
-## What It Is
+## v2 — The Second Film (`v2/`, 125 seconds)
 
-One standalone program written entirely in **Rattle (`.rt`)** generates the geometry, path-traced lighting, glass refraction, optical recursion, camera motion, temporal denoiser, procedural stroke typeface, and the 25-second *Silent Night* soundtrack (music box, strings, hearth, and room hall).
+One standalone **7.79 MB** binary written entirely in **Rattle (`.rt`)** renders a 5-act, 19-shot, 125-second 1080p 3D short film to the full *Silent Night* (Gruber, 1818) — geometry, two-level BVH path tracing, glass refraction, optical recursion, temporal denoising, 3D molten-gold calligraphy, and a synthesized full orchestra, choir, organ, and music box.
+
+It reads no image, no 3D mesh, no font, and no audio sample. Everything in the film is pure arithmetic across 14 crates (~33,000 lines of `.rt` + 2,313 lines of formal specs and proofs).
+
+<div align="center">
+  <img src="docs/v2-silent-night.webp" alt="A line of molten gold writing Silent Night over the village ice beneath the aurora" width="720">
+  <br><sub>Act IV: 3D molten-gold calligraphy lighting the snow and ice directly inside the path-traced world</sub>
+</div>
+
+<br>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/v2-still-train.webp" alt="Steam locomotive bursting out of the tunnel onto a line of molten gold">
+      <br><sub>Act II: Locomotive bursting out of the mountain tunnel</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/v2-still-silent-night.webp" alt="Silent Night written in glowing gold over the snowy village">
+      <br><sub>Act IV: "Silent Night" written over the village beneath the aurora</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/v2-still-glass.webp" alt="The night sky revealed as glass with the giant bear looking in">
+      <br><sub>Act IV climax: the sky turns out to be glass</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/v2-still-finale.webp" alt="Merry Christmas signed in 3D gold calligraphy by Kuma Studio and @darkest_alex">
+      <br><sub>Act V finale: 3D gold signature over the recursive valley</sub>
+    </td>
+  </tr>
+</table>
+
+<div align="center">
+  <img src="docs/v2-merry-christmas-signed.webp" alt="Merry Christmas and Kuma Studio signature drawn in 3D gold strokes above the snow village" width="720">
+  <br><sub>Act V finale: "Merry Christmas" signed in 3D geometry — no 2D overlays or compositing</sub>
+</div>
+
+### v2 Measured Numbers
+
+| Metric | Value |
+|---|---|
+| Output video | `1920x1080`, `30 fps`, 3,750 frames (`125.0 s`), Rec. 709 (`bt709`), 48 kHz 24-bit stereo |
+| Standalone binary | `7,793,624 bytes` (`7.79 MB`), zero shared runtime libraries |
+| Rays traced | `505,755,100,000` (~505.8 billion rays total across renders; ~326.5 billion in the final 3,750 frames) |
+| Procedural scene | ~`16.2M` valley triangles + `593k` music-box triangles (instanced firs and houses counted once) |
+| Codebase | 14 Rattle crates (~33,000 lines of `.rt` + 2,313 lines of formal specs and proofs) in [`v2/`](v2/README.md) |
+| Formal verification | 26 proved kernels (19 with postconditions), whole-program UB-free verdict, `57/57` planted faults rejected |
+| Proof boundary | See [`v2/kernels/PROVED.md`](v2/kernels/PROVED.md) for exact proved vs. tested boundaries and planted-fault log |
+
+---
+
+## v1 — The First Film (root `.`, 25 seconds)
+
+<div align="center">
+  <img src="docs/highlight.webp" alt="Camera flying through the glass dome of the snow globe and peering through the cabin window into the recursive room" width="720">
+  <br><sub>One continuous 25-second shot entering the snow globe and looking through the cabin window into the room holding the same globe.</sub>
+</div>
+
+### What v1 Is
+
+One standalone program (`1.92 MB`) written entirely in **Rattle (`.rt`)** generates the geometry, path-traced lighting, glass refraction, optical recursion, camera motion, temporal denoiser, procedural stroke typeface, and the 25-second *Silent Night* soundtrack (music box, strings, hearth, and room hall).
 
 It reads no image, no 3D mesh, no font, and no audio sample. Everything in the film is pure arithmetic inside these ten crates.
 
@@ -128,7 +190,8 @@ This repository collects our Christmas 2026 pure-Rattle shorts together:
 
 | Folder | Film | Format | Codebase |
 |---|---|---|---|
-| `.` (root) | **Silent Night in Rattle (v1)** — Recursive snow-globe 3D path-traced short | `25.0 s`, `1920x1080` 30fps | 10 crates (~10,800 lines `.rt` + 17 proved kernels) |
+| [`v2/`](v2/README.md) | **Silent Night in Rattle (v2)** — 5-act 19-shot 3D path-traced short with 3D gold calligraphy & full orchestra | `125.0 s`, `1920x1080` 30fps | 14 crates (~33,000 lines `.rt` + 26 proved kernels, `57/57` faults rejected) |
+| `.` (root) | **Silent Night in Rattle (v1)** — Recursive snow-globe 3D path-traced short | `25.0 s`, `1920x1080` 30fps | 10 crates (~10,800 lines `.rt` + 17 proved kernels, `22/22` faults rejected) |
 | [`claudecy-calligraphy-v1/`](claudecy-calligraphy-v1/README.md) | **Claudecy Calligraphy Christmas (v1)** — 2.5D golden calligraphy & procedural *Deck the Halls* | `38.0 s`, `1920x1080` 30fps | 8 crates (5,665 lines `.rt`) |
 | [`claudecy-cinematic-v2/`](claudecy-cinematic-v2/README.md) | **Claudecy 3D Christmas Cinematic (v2)** — 3D path-traced valley (13,839 firs, 74 houses), wireframe breakdown wipe, seamless loop | `46.0 s`, native `16:9` & `9:16` 30fps | 12 crates (12,006 lines `.rt`) |
 

@@ -1,0 +1,850 @@
+//! The engine: all of it that doesn't turn or swing. Number 1818, the year of the carol, and named for it.
+
+use super::tools::*;
+use super::wheels::*;
+use super::{BLOCK, MOTION, ROCKER};
+use crate::cabin::{pillow, Spot};
+use craft::mesh::{Mesh, Stuff, CAPPED};
+use craft::Lamp;
+use maths::{clamp, lerp, noise3, sat, step, v3, Dice, Frame, PI, TAU, V3};
+
+/// The leading bogie: its middle, half the way between its axles, and its wheels' radius.
+pub const BOGIE: f32 = -0.124;
+pub const BOGIE_BASE: f32 = 0.050;
+pub const BOGIE_WHEEL: f32 = 0.032;
+/// Where the tender's front is, from the engine's buffers.
+pub const LONG_ENGINE: f32 = 0.775;
+
+pub const CHIMNEY: V3 = v3(0.0, 0.342, -0.124);
+/// Where steam jets from the cylinders' cocks: on the left; the right mirrors it.
+pub const COCKS: [(V3, V3); 2] = [(v3(0.0870, 0.0400, -0.0760), v3(0.62, -0.30, 0.72)), (v3(0.0870, 0.0400, -0.1700), v3(0.88, -0.34, 0.30))];
+/// The middle of the headlight's glass.
+pub const HEADLIGHT: V3 = v3(0.0, 0.2875, -0.0600);
+
+/// The boiler's middle, the running boards' top, and where the cab's front is.
+const MID: f32 = 0.2080;
+const DECK: f32 = 0.1515;
+const CAB: f32 = -0.640;
+/// The cylinders: across, and up; and the chests of the valves above them.
+const CYLINDER: (f32, f32) = (0.0740, 0.0700);
+const CHEST: (f32, f32) = (0.0810, 0.1135);
+
+const GREEN: Stuff = stuff(ENAMEL, 2);
+
+pub fn body() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut l = Vec::new();
+    let mut dice = Dice::new(1818);
+    head(&mut m, &mut l, &mut dice);
+    frames(&mut m, &mut l);
+    for hand in [1.0f32, -1.0] {
+        cylinder(&mut m, hand);
+        guides(&mut m, hand);
+        boards(&mut m, &mut l, hand, &mut dice);
+        brakes(&mut m, hand);
+    }
+    smokebox(&mut m, &mut l, &mut dice);
+    boiler(&mut m);
+    mountings(&mut m, &mut dice);
+    cab(&mut m, &mut l, &mut dice);
+    (m, l)
+}
+
+/// The barrel's radius.
+fn girth(z: f32) -> f32 {
+    if z > -0.179 { 0.0612 } else { lerp(0.0600, 0.0632, sat((-0.180 - z) / 0.290)) }
+}
+
+/// Buffers and beam, the hook between them, the plough below, and what stands on the front deck.
+fn head(m: &mut Mesh, l: &mut Vec<Lamp>, dice: &mut Dice) {
+    let red = RED;
+    brick(m, v3(0.0, 0.0890, -0.0325), &FLAT, v3(0.0985, 0.0205, 0.0025), 0.0007, red);
+    let face = spot(v3(0.0, 0.0890, -0.02985), Z, Y);
+    line(m, &face, &oblong(0.0, 0.0, 0.0955, 0.0176, 0.0040, 5), true, 0.00045, LEAF);
+    for (x, t) in [(-0.0335f32, "18"), (0.0335, "18")] {
+        words(m, &Spot { at: face.p(x, 0.0, 0.0), f: face.f }, t, 0.0180, 0.0013, 0.0007, LEAF);
+    }
+    for hand in [-1.0f32, 1.0] {
+        // The lamps at either end of the beam.
+        lantern(m, l, v3(hand * 0.0800, 0.1235, -0.0370), Z, 0.0074, v3(1.0, 0.60, 0.24) * 1300.0, role::LANTERN, BRIGHT);
+        pillow(m, &Spot { at: v3(hand * 0.0800, 0.1385, -0.0370), f: FLAT }, V3::ZERO, v3(0.0056, 0.0030, 0.0056), hand * 7.0);
+        // A hose for the brakes, with its dolly.
+        let x = hand * 0.0118;
+        tube(m, &[v3(x, 0.1000, -0.0310), v3(x, 0.1060, -0.0250), v3(x, 0.1180, -0.0235), v3(x, 0.1230, -0.0180), v3(x, 0.1140, -0.0120), v3(x, 0.0980, -0.0115), v3(x * 0.9, 0.0800, -0.0165)], 6, 0.0021, 10, stuff(LEATHER, 0));
+        for y in [0.1095f32, 0.1135] {
+            lathe(m, v3(x, y, -0.0243), &facing(Y, Z), &[(-0.0008, 0.0020, 0.0), (-0.0008, 0.0028, 0.0003), (0.0008, 0.0028, 0.0003), (0.0008, 0.0020, 0.0)], 12, BRIGHT);
+        }
+    }
+    buffers(m, 0.0, 1.0, BLACK);
+    // The hook, its shackle and the screw.
+    plate(m, v3(0.0, 0.0880, -0.0200), &SIDE, &bend(&[(-0.0100, -0.0042, 0.001), (0.0060, -0.0060, 0.004), (0.0125, -0.0010, 0.003), (0.0128, 0.0070, 0.002), (0.0092, 0.0072, 0.001), (0.0070, 0.0010, 0.002), (0.0030, 0.0030, 0.002), (-0.0100, 0.0044, 0.001)], true, 4), 0.0017, 0.0006, ROUND);
+    lathe(m, v3(0.0, 0.0880, -0.0300), &AHEAD, &[(0.0, 0.0080, 0.0), (0.0015, 0.0080, 0.0006), (0.0018, 0.0, 0.0)], 20, BLACK);
+    for x in [-0.0036f32, 0.0036] {
+        tube(m, &[v3(x * 0.6, 0.0880, -0.0180), v3(x, 0.0760, -0.0155), v3(x, 0.0640, -0.0150)], 6, 0.0011, 8, ROUND);
+        tube(m, &[v3(x * 1.1, 0.0630, -0.0150), v3(x * 1.2, 0.0500, -0.0165), v3(0.0, 0.0440, -0.0170)], 6, 0.0011, 8, ROUND);
+    }
+    rod(m, v3(-0.0062, 0.0636, -0.0150), v3(0.0062, 0.0636, -0.0150), 0.0019, 12, ROUND);
+    plough(m, dice);
+    // The deck in front of the smokebox, and the snow that lies on it.
+    brick(m, v3(0.0, 0.1105, -0.0560), &FLAT, v3(0.0480, 0.0014, 0.0260), 0.0005, BLACK);
+    blanket(m, 60, 18, 0.0085, 4.0, 1.0, 46.0, Y, |u, v| v3(lerp(-0.0960, 0.0960, u), 0.1118 - 0.0012 * (2.0 * v - 1.0) * (2.0 * v - 1.0), lerp(-0.0800, -0.0312, 1.0 - v)));
+    // A step and handles at either corner.
+    for hand in [-1.0f32, 1.0] {
+        tube(m, &[v3(hand * 0.0500, 0.1110, -0.0400), v3(hand * 0.0505, 0.1380, -0.0420), v3(hand * 0.0520, 0.1500, -0.0560), v3(hand * 0.0520, 0.1520, -0.0740)], 6, 0.0011, 8, ROUND);
+    }
+}
+
+/// A plough of bent plate, bright along its cutting edge, with snow packed on it.
+fn plough(m: &mut Mesh, dice: &mut Dice) {
+    let wide = 0.1000f32;
+    let blade = |x: f32, h: f32, off: f32| -> V3 {
+        let back = (x * x + 0.00018).sqrt();
+        let z = 0.0165 - 0.52 * back - 0.040 * h + 0.034 * h * h;
+        v3(x, lerp(0.0052, 0.0680, h), z + off)
+    };
+    let (nu, nv) = (72usize, 14usize);
+    for (off, side) in [(0.0f32, 1.0f32), (-0.0018, -1.0)] {
+        grid(m, nu, nv, false, RED, |j, i| blade(lerp(-wide, wide, i as f32 / nu as f32), lerp(0.10, 1.0, j as f32 / nv as f32), off));
+        let _ = side;
+    }
+    grid(m, nu, 3, false, stuff(OILED, 0), |j, i| blade(lerp(-wide, wide, i as f32 / nu as f32), lerp(0.0, 0.112, j as f32 / 3.0), 0.0007));
+    grid(m, nu, 1, false, stuff(OILED, 0), |j, i| blade(lerp(-wide, wide, i as f32 / nu as f32), 0.0, 0.0007 - 0.0030 * j as f32));
+    // Its rims: along the top, down the ends, and the nose.
+    let top: Vec<V3> = (0..=nu).map(|i| blade(lerp(-wide, wide, i as f32 / nu as f32), 1.0, -0.0010)).collect();
+    m.pipe(&top, 8, CAPPED, BLACK, |_, _| 0.0014);
+    for hand in [-1.0f32, 1.0] {
+        let end: Vec<V3> = (0..=nv).map(|j| blade(hand * wide, j as f32 / nv as f32, -0.0010)).collect();
+        m.pipe(&end, 8, CAPPED, BLACK, |_, _| 0.0014);
+        for h in [0.24f32, 0.93] {
+            let row: Vec<V3> = (0..=30).map(|i| blade(hand * lerp(0.0030, wide - 0.0040, i as f32 / 30.0), h, 0.00025)).collect();
+            m.sheet(1, 30, craft::SHEET, LEAF, |u, v| row[(v * 30.0 + 0.5) as usize] + Y * ((u - 0.5) * 0.0009));
+        }
+        // Stays behind it.
+        bar(m, blade(hand * 0.060, 0.75, -0.002), v3(hand * 0.0500, 0.0740, -0.0320), Y, 0.0020, 0.0032, BLACK);
+        bar(m, blade(hand * 0.035, 0.30, -0.002), v3(hand * 0.0345, 0.0560, -0.0560), Y, 0.0020, 0.0032, BLACK);
+        for k in 0..9 {
+            rivet(m, blade(hand * (0.0100 + 0.0105 * k as f32), 0.165, 0.0001), Z, 0.0009, RED);
+        }
+    }
+    // Snow that it has gathered, thick at the nose and in its hollow. It ends in a torn edge with holes and islands, for
+    // where the layer is spent the sheet goes on behind the plate.
+    m.sheet(230, 74, craft::SHEET, stuff(CRUST, 0), |u, v| {
+        let (x, h) = (lerp(wide * 0.992, -wide * 0.992, u), lerp(0.03, 0.985, v));
+        let k = x.abs() / wide;
+        let q = v3(x, h * 0.0628, 3.0);
+        let broad = noise3(v3(x * 17.0, h * 0.9, 5.0));
+        let mid = 0.40 + 0.07 * broad;
+        let far = if h > mid { (h - mid) / lerp(0.34, 0.20, k) } else { (mid - h) / 0.25 };
+        let load = (1.0 - far * far) * lerp(1.0, 0.66, k) * step(1.0, 0.93, k);
+        let torn = 0.34 * noise3(q * 48.0) + 0.24 * noise3(q * 118.0) + 0.13 * noise3(q * 290.0);
+        let thick = load + torn - 0.16;
+        let body = 0.0074 * thick.max(0.0).powf(0.8) * (1.0 + 0.16 * noise3(q * 160.0));
+        blade(x, h, lerp(-0.0011, 0.0008, step(-0.03, 0.05, thick)) + body)
+    });
+    for _ in 0..46 {
+        let x = dice.off(wide * 0.95);
+        let at = blade(x, dice.between(0.12, 0.92), 0.0004);
+        let r = 0.0007 + 0.0024 * dice.unit().powi(3);
+        let seed = dice.unit() * 40.0;
+        m.lump(at, 9, 6, stuff(CRUST, 0), |d| d * (r * (1.0 + 0.4 * noise3(d * 2.0 + V3::all(seed)))));
+    }
+    // And what lies along its top edge.
+    m.sheet(12, 90, CAPPED, stuff(CRUST, 0), |u, v| {
+        let x = lerp(-wide * 0.99, wide * 0.99, v);
+        let a = u * TAU;
+        let k = (0.55 + 0.75 * noise3(v3(x * 44.0, 2.0, 7.0)) + 0.2 * noise3(v3(x * 130.0, 2.0, 7.0))).max(0.03);
+        let c = blade(x, 1.0, -0.0012);
+        v3(c.x, c.y + (0.0005 + 0.0040 * k * (1.0 + a.sin()) * 0.5) * (1.0 - (2.0 * v - 1.0).powi(12)), c.z + 0.0030 * a.cos() * k.min(1.0).sqrt())
+    });
+}
+
+/// The two plates that everything hangs on, what goes between them, and the pan under the fire.
+fn frames(m: &mut Mesh, l: &mut Vec<Lamp>) {
+    let rim = bend(&[
+        (-0.7600, 0.1400, 0.0), (-0.7600, 0.0720, 0.004), (-0.6900, 0.0640, 0.010), (-0.6400, 0.0420, 0.012), (-0.5520, 0.0420, 0.012), (-0.5350, 0.0560, 0.008), (-0.5050, 0.0560, 0.008), (-0.4880, 0.0420, 0.010),
+        (-0.4000, 0.0420, 0.010), (-0.3830, 0.0560, 0.008), (-0.3530, 0.0560, 0.008), (-0.3360, 0.0420, 0.010), (-0.2480, 0.0420, 0.010), (-0.2280, 0.0800, 0.014), (-0.0400, 0.0800, 0.008), (-0.0340, 0.0740, 0.0), (-0.0340, 0.1080, 0.0),
+        (-0.0800, 0.1300, 0.010), (-0.2000, 0.1380, 0.010),
+    ], true, 5);
+    let holes: Vec<Vec<(f32, f32)>> = [(-0.3680f32, 0.0220f32), (-0.5200, 0.0220), (-0.6800, 0.0280)].iter().map(|(z, w)| oblong(*z, 0.1020, *w, 0.0150, 0.0090, 5)).collect();
+    for hand in [-1.0f32, 1.0] {
+        pierced(m, X * (hand * 0.0340), &SIDE, &rim, &holes, 0.0016, 0.0005, stuff(ENAMEL, 16 * 3));
+        // Horns about the axles, and springs over them, which show between the spokes.
+        for z in super::AXLES {
+            brick(m, v3(hand * 0.0362, 0.0700, z), &FLAT, v3(0.0010, 0.0130, 0.0125), 0.0005, SOOT);
+        }
+    }
+    for z in [-0.2350f32, -0.3680, -0.5200, -0.7000] {
+        brick(m, v3(0.0, 0.1180, z), &FLAT, v3(0.0330, 0.0120, 0.0020), 0.0006, BLACK);
+    }
+    // Under the boiler it is all dark: lagging, pipes and the pan that the ashes fall into.
+    lathe(m, v3(0.0, 0.1560, 0.0), &AHEAD, &[(-0.4700, 0.0, 0.0), (-0.4700, 0.0300, 0.0), (-0.1700, 0.0300, 0.0), (-0.1700, 0.0, 0.0)], 20, SOOT);
+    warped(m, v3(0.0, 0.0960, -0.5900), &FLAT, v3(0.0300, 0.0480, 0.0850), 0.0020, SOOT, |p| v3(p.x * lerp(0.80, 1.0, sat(p.y / 0.06 + 0.5)), p.y, p.z));
+    let glow = v3(1.0, 0.34, 0.060);
+    let at = v3(0.0, 0.0474, -0.5900);
+    let (a, b) = (X * 0.0200, Z * 0.0600);
+    m.quad([at - a - b, at + a - b, at + a + b, at - a + b], stuff(EMBER, l.len() as u16));
+    l.push(Lamp::pane(at, a, b, -Y, glow * 26.0, role::FIRE));
+    brick(m, v3(0.0, 0.1230, -0.7620), &FLAT, v3(0.0900, 0.0190, 0.0025), 0.0007, BLACK);
+}
+
+/// One cylinder with its valve's chest, cased in green, and all that is bolted to it.
+fn cylinder(m: &mut Mesh, hand: f32) {
+    let z = BOGIE;
+    let (cx, cy) = (hand * CYLINDER.0, CYLINDER.1);
+    let (vx, vy) = (hand * CHEST.0, CHEST.1);
+    let up = v3(vx - cx, vy - cy, 0.0);
+    let tall = up.length();
+    let up = up * (1.0 / tall);
+    let f = Frame { s: up.cross(Z), t: up, n: Z };
+    let at = v3(cx, cy, z);
+    plate(m, at, &f, &link(0.0238, 0.0152, tall, 26), 0.0375, 0.0010, GREEN);
+    for e in [-0.0330f32, 0.0330] {
+        // Straps of brass about the casing.
+        let hoop = link(0.0241, 0.0155, tall, 26);
+        let n = hoop.len();
+        grid(m, n, 1, true, BRIGHT, |j, i| {
+            let (x, y) = hoop[i % n];
+            at + f.s * x + f.t * y + Z * (e + 0.0016 * (j as f32 * 2.0 - 1.0))
+        });
+    }
+    // Lining on the outer side.
+    let out = X * hand;
+    // The covers, with their nuts.
+    for side in [1.0f32, -1.0] {
+        let g = facing(Z * side, Y);
+        lathe(m, at, &g, &[(0.0365, 0.0, 0.0), (0.0365, 0.0222, 0.0), (0.0405, 0.0222, 0.0006), (0.0405, 0.0150, 0.0004), (0.0414, 0.0140, 0.0006), (0.0432, 0.0080, 0.0020), (0.0438, 0.0, 0.0)], 44, ROUND);
+        for k in 0..12 {
+            let a = (k as f32 + 0.5) / 12.0 * TAU;
+            nut(m, at + v3(a.cos() * 0.0190, a.sin() * 0.0190, side * 0.0405), Z * side, 0.0016, a, TURNED);
+        }
+        let v = v3(vx, vy, z);
+        lathe(m, v, &g, &[(0.0365, 0.0, 0.0), (0.0365, 0.0140, 0.0), (0.0420, 0.0136, 0.0006), (0.0420, 0.0080, 0.0004), (0.0450, 0.0060, 0.0006), (0.0452, 0.0, 0.0)], 32, ROUND);
+        for k in 0..8 {
+            let a = k as f32 / 8.0 * TAU;
+            nut(m, v + v3(a.cos() * 0.0110, a.sin() * 0.0110, side * 0.0420), Z * side, 0.0014, a, TURNED);
+        }
+    }
+    // The glands that the rods go through.
+    lathe(m, at, &facing(-Z, Y), &[(0.0430, 0.0072, 0.0), (0.0480, 0.0072, 0.0006), (0.0482, 0.0050, 0.0003), (0.0512, 0.0050, 0.0005), (0.0512, 0.0030, 0.0)], 20, BUSH);
+    lathe(m, v3(vx, vy, z), &facing(-Z, Y), &[(0.0440, 0.0052, 0.0), (0.0500, 0.0050, 0.0006), (0.0502, 0.0020, 0.0)], 16, BUSH);
+    // It is cast in one with a flange towards the frames.
+    brick(m, v3(hand * 0.0480, 0.0920, z), &FLAT, v3(0.0150, 0.0270, 0.0340), 0.0020, SOOT);
+    // Cocks beneath, and their pipes ahead.
+    for (k, dz) in [0.0310f32, -0.0310].into_iter().enumerate() {
+        let at = v3(cx, cy - 0.0236, z + dz);
+        lathe(m, at, &facing(-Y, Z), &[(-0.0010, 0.0030, 0.0), (0.0020, 0.0030, 0.0004), (0.0024, 0.0020, 0.0), (0.0060, 0.0020, 0.0004), (0.0060, 0.0, 0.0)], 12, BRIGHT);
+        let (end, way) = COCKS[k];
+        let end = v3(end.x * hand, end.y, end.z);
+        let way = v3(way.x * hand, way.y, way.z);
+        tube(m, &[at - Y * 0.0045, at + v3(hand * 0.0040, -0.0070, 0.0040), end - way * 0.0050, end], 6, 0.0013, 8, PIPES);
+    }
+    rod(m, v3(cx, cy - 0.0282, z - 0.0360), v3(cx, cy - 0.0282, z + 0.0360), 0.0009, 8, ROUND);
+    // The steam's way from the smokebox.
+    let p = [v3(hand * 0.0440, 0.2280, z - 0.004), v3(hand * 0.0640, 0.2140, z - 0.004), v3(hand * 0.0770, 0.1880, z - 0.002), v3(hand * 0.0805, 0.1560, z), v3(hand * CHEST.0, 0.1240, z)];
+    tube(m, &p, 8, 0.0092, 24, SOOT);
+    lathe(m, p[4], &facing(Y, Z), &[(0.0, 0.0125, 0.0), (0.0050, 0.0125, 0.0006), (0.0052, 0.0090, 0.0)], 24, SOOT);
+    for k in 0..6 {
+        let a = k as f32 / 6.0 * TAU;
+        nut(m, p[4] + v3(a.cos() * 0.0108, 0.0050, a.sin() * 0.0108), Y, 0.0012, a, SOOT);
+    }
+    // Snow has lodged on top.
+    pillow(m, &Spot { at: v3(vx + hand * 0.0020, vy + 0.0135, z + 0.022), f: FLAT }, V3::ZERO, v3(0.0100, 0.0042, 0.0150), hand * 11.0);
+    pillow(m, &Spot { at: v3(vx + hand * 0.0015, vy + 0.0135, z - 0.024), f: FLAT }, V3::ZERO, v3(0.0090, 0.0034, 0.0130), hand * 12.0);
+    let _ = out;
+}
+
+/// The bars that the crosshead slides between, and what holds them and the slotted link.
+fn guides(m: &mut Mesh, hand: f32) {
+    let x = hand * MAIN;
+    for y in [-1.0f32, 1.0] {
+        brick(m, v3(x, DRIVER + y * 0.0142, -0.2225), &FLAT, v3(0.0064, 0.0018, 0.0530), 0.0005, LONG);
+        for z in [-0.1735f32, -0.2715] {
+            nut(m, v3(x, DRIVER + y * 0.0160, z), Y * y, 0.0016, 0.4, TURNED);
+        }
+        brick(m, v3(x, DRIVER + y * 0.0142, -0.1700), &FLAT, v3(0.0050, 0.0034, 0.0030), 0.0006, SOOT);
+    }
+    // The bracket: it comes down from the running board, inside the rods, and takes both bars.
+    let f = Frame { s: X * hand, t: Y, n: Z * hand };
+    let shape = bend(&[
+        (0.0655, 0.1490, 0.0), (0.0655, 0.0530, 0.0010), (0.0800, 0.0530, 0.0010), (0.0800, 0.0562, 0.0008), (0.0692, 0.0562, 0.0020), (0.0692, 0.0838, 0.0020), (0.0800, 0.0838, 0.0008), (0.0800, 0.0880, 0.0020), (0.0752, 0.1000, 0.0060), (0.0752, 0.1210, 0.0080), (0.0960, 0.1330, 0.0060), (0.0965, 0.1490, 0.0),
+    ], true, 4);
+    plate(m, Z * -0.2720, &f, &shape, 0.0014, 0.0004, RED);
+    plate(m, Z * -0.2720, &f, &bend(&[(0.0660, 0.1488, 0.0), (0.0660, 0.0890, 0.001), (0.0672, 0.0890, 0.001), (0.0672, 0.1488, 0.0)], true, 2), 0.0052, 0.0004, RED);
+    // Cheeks on both sides of the link, with the bearings of its trunnions.
+    let (rz, ry) = (ROCKER.0 as f32, ROCKER.1 as f32);
+    for dx in [-0.0086f32, 0.0086] {
+        let shape = bend(&[(rz - 0.0062, ry - 0.0050, 0.004), (rz + 0.0062, ry - 0.0050, 0.004), (rz + 0.0080, ry + 0.0100, 0.004), (rz + 0.0230, 0.1490, 0.0), (rz - 0.0230, 0.1490, 0.0), (rz - 0.0080, ry + 0.0100, 0.004)], true, 4);
+        plate(m, X * (hand * (GEAR + dx)), &SIDE, &shape, 0.0011, 0.0004, RED);
+        let g = facing(X * hand, Y);
+        lathe(m, v3(hand * (GEAR + dx), ry, rz), &g, &[(-0.0020, 0.0, 0.0), (-0.0020, 0.0054, 0.0004), (0.0020, 0.0054, 0.0005), (0.0024, 0.0030, 0.0003), (0.0024, 0.0, 0.0)], 20, BUSH);
+        for (z, y) in [(-0.0130f32, 0.0240f32), (0.0130, 0.0240)] {
+            nut(m, v3(hand * (GEAR + dx) + hand * 0.0011, ry + y, rz + z), X * hand, 0.0013, z * 90.0, TURNED);
+        }
+    }
+    bar(m, v3(hand * 0.0940, 0.1420, -0.2720), v3(hand * 0.0940, 0.1420, rz), Y, 0.0011, 0.0050, RED);
+    // The rod from the cab that sets how far the valves go.
+    if hand < 0.0 {
+        let y = 0.1625;
+        rod(m, v3(hand * 0.0830, y + 0.012, CAB), v3(hand * 0.0830, y, rz - 0.010), 0.0014, 10, ROUND);
+        plate(m, X * (hand * 0.0830), &SIDE, &bend(&[(rz - 0.0135, y - 0.0140, 0.002), (rz - 0.0065, y - 0.0140, 0.002), (rz - 0.0080, y + 0.0036, 0.002), (rz - 0.0120, y + 0.0036, 0.002)], true, 3), 0.0012, 0.0004, ROUND);
+    }
+    let _ = BLOCK;
+}
+
+/// The running board of one side, with its valance and lines, the snow on it, the lights under it, and its boxes.
+fn boards(m: &mut Mesh, l: &mut Vec<Lamp>, hand: f32, dice: &mut Dice) {
+    let way = bend(&[(CAB, DECK, 0.0), (-0.0800, DECK, 0.0200), (-0.0480, 0.1118, 0.0160), (-0.0310, 0.1118, 0.0)], false, 10);
+    let mut path: Vec<(f32, f32)> = Vec::new();
+    for w in way.windows(2) {
+        let long = ((w[1].0 - w[0].0) * (w[1].0 - w[0].0) + (w[1].1 - w[0].1) * (w[1].1 - w[0].1)).sqrt();
+        let n = (long / 0.04).ceil().max(1.0) as usize;
+        for k in 0..n {
+            path.push((lerp(w[0].0, w[1].0, k as f32 / n as f32), lerp(w[0].1, w[1].1, k as f32 / n as f32)));
+        }
+    }
+    path.push(way[way.len() - 1]);
+    let (a, b) = (0.0460f32, 0.0996f32);
+    let two = |p: f32, q: f32| if hand > 0.0 { (p, q) } else { (-q, -p) };
+    let (x0, x1) = two(a, b);
+    strip(m, &path, x0, x1, -0.0022, 0.0, 0.0006, BLACK);
+    let (x0, x1) = two(0.0972, 0.0990);
+    strip(m, &path, x0, x1, -0.0106, -0.0016, 0.0004, RED);
+    let n = path.len();
+    for off in [-0.0034f32, -0.0090] {
+        let ring: Vec<V3> = (0..n)
+            .map(|i| {
+                let (p, q) = (path[i.max(1) - 1], path[(i + 1).min(n - 1)]);
+                let (z, y) = (q.0 - p.0, q.1 - p.1);
+                let l = (z * z + y * y).sqrt();
+                v3(hand * 0.09908, path[i].1 + z / l * off, path[i].0 - y / l * off)
+            })
+            .collect();
+        m.sheet(1, n - 1, craft::SHEET, LEAF, |u, v| ring[(v * (n - 1) as f32 + 0.5) as usize] + Y * ((u - 0.5) * 0.0008));
+    }
+    for i in 0..44 {
+        let z = lerp(CAB + 0.006, -0.0900, i as f32 / 43.0);
+        rivet(m, v3(hand * 0.0989, DECK - 0.0062, z), X * hand, 0.0007, RED);
+    }
+    // Snow, blown thin at the front and heaped against the boiler.
+    let seed = 20.0 + hand;
+    m.sheet(14, 150, craft::SHEET, stuff(SNOW, 2), |u, v| {
+        let z = lerp(CAB + 0.002, -0.0860, v);
+        let x = lerp(0.0520, 0.0992, u);
+        let q = v3(x * 42.0, seed, z * 17.0);
+        let far = sat((x - 0.0620) / 0.036);
+        let heap = lerp(0.0170, 0.0052, far.powf(0.65)) * (0.85 + 0.50 * noise3(q) + 0.22 * noise3(q * 2.9));
+        let gone = step(0.10, 0.62, noise3(v3(z * 13.0, seed, 3.0)) * 0.5 + 0.5 * far + 0.30 * noise3(q * 1.7) - 0.05);
+        let edge = (1.0 - u.powf(9.0)).max(0.0).sqrt() * (1.0 - (2.0 * v - 1.0).abs().powf(60.0)).max(0.0).sqrt();
+        v3(hand * x, DECK + (heap * (1.0 - 0.85 * gone) + 0.0009) * edge - 0.0008, z)
+    });
+    for _ in 0..16 {
+        // Here and there an icicle hangs from the valance.
+        let z = dice.between(CAB + 0.01, -0.10);
+        icicle(m, v3(hand * 0.0982, DECK - 0.0100, z), v3(0.0, -1.0, -0.10).unit(), 0.003 + 0.011 * dice.unit() * dice.unit(), dice.unit() * 60.0);
+    }
+    // Lights under the board, so that the crew can see to the rods.
+    for z in [-0.2300f32, -0.3780, -0.5250] {
+        let at = v3(hand * 0.0925, DECK - 0.0075, z);
+        lathe(m, at, &facing(-Y, Z), &[(-0.0060, 0.0036, 0.0), (-0.0036, 0.0040, 0.0004), (-0.0010, 0.0040, 0.0004), (-0.0008, 0.0030, 0.0)], 14, BRIGHT);
+        m.ball(at, 0.0024, stuff(LAMP, l.len() as u16));
+        let n = v3(-hand * 0.50, -0.86, 0.0).unit();
+        l.push(Lamp::beam(at, 0.0024, n, 0.62, 0.05, v3(1.0, 0.66, 0.34) * 1100.0, 0.0, MOTION));
+    }
+    // The oil's box with its pipes, and on the other side the brakes' pump.
+    if hand > 0.0 {
+        let at = v3(0.0850, DECK + 0.0085, -0.2380);
+        brick(m, at, &FLAT, v3(0.0070, 0.0085, 0.0125), 0.0010, GREEN);
+        brick(m, at + Y * 0.0090, &FLAT, v3(0.0076, 0.0010, 0.0132), 0.0005, BRIGHT);
+        lathe(m, at + v3(0.0070, 0.0, 0.0), &facing(X, Y), &[(0.0, 0.0044, 0.0), (0.0016, 0.0044, 0.0004), (0.0018, 0.0, 0.0)], 16, BRIGHT);
+        for k in 0..4 {
+            let z = -0.2300 - 0.0053 * k as f32;
+            tube(m, &[v3(0.0790, DECK + 0.0060, z), v3(0.0730, DECK + 0.0040, z), v3(0.0660, DECK + 0.0100, z + 0.002), v3(0.0640, DECK + 0.0350, z + 0.012 * k as f32)], 6, 0.0007, 6, PIPES);
+        }
+    } else {
+        let at = v3(-0.0800, DECK, -0.2160);
+        for (y, r) in [(0.0140f32, 0.0112f32), (0.0440, 0.0098)] {
+            lathe(m, at + Y * y, &facing(Y, Z), &[(-0.0125, 0.0, 0.0), (-0.0125, r, 0.0008), (-0.0105, r, 0.0003), (-0.0105, r * 0.88, 0.0), (0.0085, r * 0.88, 0.0), (0.0085, r, 0.0003), (0.0110, r, 0.0010), (0.0125, r * 0.5, 0.0020), (0.0130, 0.0, 0.0)], 28, SOOT);
+            for k in 0..5 {
+                let h = y - 0.0082 + 0.0036 * k as f32;
+                lathe(m, at + Y * h, &facing(Y, Z), &[(-0.0005, r * 0.86, 0.0), (-0.0005, r * 0.99, 0.0002), (0.0005, r * 0.99, 0.0002), (0.0005, r * 0.86, 0.0)], 28, SOOT);
+            }
+        }
+        lathe(m, at + Y * 0.0290, &facing(Y, Z), &[(-0.0030, 0.0046, 0.0), (0.0030, 0.0046, 0.0)], 16, BRIGHT);
+        tube(m, &[at + v3(0.006, 0.056, 0.0), at + v3(0.010, 0.066, -0.004), at + v3(0.020, 0.072, -0.012), at + v3(0.0205, 0.078, -0.060)], 6, 0.0018, 10, PIPES);
+    }
+    // Sand for the rails, by thin pipes that end just ahead of the wheels.
+    for (z, a) in [(-0.2100f32, super::AXLES[0]), (-0.3700, super::AXLES[1])] {
+        tube(m, &[v3(hand * 0.0560, DECK, z), v3(hand * 0.0540, 0.1200, a + 0.0790), v3(hand * 0.0500, 0.0600, a + 0.0770), v3(hand * 0.0470, 0.0110, a + 0.0480)], 8, 0.0013, 8, SOOT);
+    }
+}
+
+/// A block against the tread of each driving wheel, on its hanger.
+fn brakes(m: &mut Mesh, hand: f32) {
+    let x = hand * 0.0452;
+    for z in super::AXLES {
+        let (from, to) = (-0.82f32, -0.24f32);
+        let r = DRIVER + 0.0016;
+        // The block is cut to the wheel.
+        grid(m, 8, 10, true, SOOT, |j, i| {
+            let a = lerp(from, to, j as f32 / 10.0);
+            let ring = [(0.0f32, -1.0f32), (0.0, 1.0), (0.0012, 1.06), (0.0050, 1.06), (0.0062, 0.8), (0.0062, -0.8), (0.0050, -1.06), (0.0012, -1.06)];
+            let (h, w) = ring[i % 8];
+            let r = r + h;
+            v3(x + w * 0.0048, DRIVER + r * a.sin(), z + r * a.cos())
+        });
+        let mid = v3(x, DRIVER + (r + 0.0060) * (-0.53f32).sin(), z + (r + 0.0060) * (-0.53f32).cos());
+        bar(m, mid + v3(hand * 0.0072, 0.0, 0.0), v3(hand * 0.0530, 0.1180, z + 0.0775), X, 0.0030, 0.0011, BLACK);
+        nut(m, mid + v3(hand * 0.0084, 0.0, 0.0), X * hand, 0.0021, 0.3, SOOT);
+        if hand > 0.0 {
+            rod(m, v3(-0.0540, mid.y, mid.z + 0.0040), v3(0.0540, mid.y, mid.z + 0.0040), 0.0022, 10, BLACK);
+        }
+    }
+    rod(m, v3(hand * 0.0200, 0.0310, -0.6700), v3(hand * 0.0200, 0.0310, -0.2300), 0.0016, 8, BLACK);
+}
+
+/// The smokebox with its door, the chimney, and the headlight in front of it.
+fn smokebox(m: &mut Mesh, l: &mut Vec<Lamp>, dice: &mut Dice) {
+    let c = v3(0.0, MID, 0.0);
+    lathe(m, c, &AHEAD, &[(-0.1800, 0.0590, 0.0), (-0.1800, 0.0612, 0.0004), (-0.0800, 0.0612, 0.0014), (-0.0778, 0.0590, 0.0010), (-0.0778, 0.0470, 0.0)], 128, SOOT);
+    for (z, r, n) in [(-0.0845f32, 0.0612f32, 44usize), (-0.1745, 0.0612, 44)] {
+        for k in 0..n {
+            let a = (k as f32 + 0.5) / n as f32 * TAU;
+            let d = v3(a.cos(), a.sin(), 0.0);
+            rivet(m, c + d * r + Z * z, d, 0.0010, SOOT);
+        }
+    }
+    for k in 0..30 {
+        let a = (k as f32 + 0.5) / 30.0 * TAU;
+        rivet(m, c + v3(a.cos() * 0.0572, a.sin() * 0.0572, -0.0778), Z, 0.0010, SOOT);
+    }
+    // The saddle that it rests on.
+    m.sheet(24, 8, craft::PIPE, SOOT, |u, v| {
+        let a = u * TAU;
+        let sq = |x: f32| clamp(x * 1.38, -1.0, 1.0);
+        let k = lerp(0.98, 1.0, v) + 0.16 * (1.0 - (v * PI).sin());
+        let x = sq(a.cos()) * 0.0430 * k;
+        let top = MID - (0.0612f32 * 0.0612 - x * x).max(0.0).sqrt();
+        v3(x, lerp(0.1110, top + 0.0010, v), BOGIE - sq(a.sin()) * 0.0430)
+    });
+    // The door, dished, on two straps, and shut by a dart with a pair of handles.
+    let dish = |r: f32| -> f32 { 0.0036 + 0.0066 * (1.0 - (r / 0.0470) * (r / 0.0470)).max(0.0) };
+    let mut rows = vec![(-0.0778f32, 0.0492f32, 0.0f32), (-0.0778 + 0.0030, 0.0492, 0.0008)];
+    for k in 0..=9 {
+        let r = 0.0470 * (1.0 - k as f32 / 9.0);
+        rows.push((-0.0778 + dish(r), r, 0.0));
+    }
+    lathe(m, c, &AHEAD, &rows, 96, SOOT);
+    lathe(m, c, &AHEAD, &[(-0.0778, 0.0503, 0.0), (-0.0760, 0.0507, 0.0004), (-0.0760, 0.0530, 0.0004), (-0.0778, 0.0534, 0.0)], 96, BRIGHT);
+    for y in [-0.0170f32, 0.0170] {
+        let front = |x: f32| -> f32 { -0.0778 + dish((x * x + y * y).sqrt().min(0.0470)) };
+        grid(m, 8, 22, true, SOOT, |j, i| {
+            let x = lerp(-0.0545, 0.0250, j as f32 / 22.0);
+            let w = lerp(0.0031, 0.0018, j as f32 / 22.0) * if j == 22 { 0.4 } else { 1.0 };
+            let ring = [(-1.0f32, 0.0f32), (1.0, 0.0), (1.0, 0.6), (0.75, 1.0), (-0.75, 1.0), (-1.0, 0.6), (-1.0, 0.3), (-1.0, 0.1)];
+            let (a, h) = ring[i % 8];
+            v3(x, MID + y + a * w, front(x) + h * 0.0014 - 0.0002)
+        });
+        for x in [-0.0400f32, -0.0250, -0.0100, 0.0060, 0.0200] {
+            rivet(m, v3(x, MID + y, front(x) + 0.0012), Z, 0.0010, SOOT);
+        }
+        lathe(m, v3(-0.0555, MID + y, -0.0755), &facing(Y, Z), &[(-0.0046, 0.0, 0.0), (-0.0046, 0.0024, 0.0004), (0.0046, 0.0024, 0.0004), (0.0046, 0.0, 0.0)], 14, SOOT);
+    }
+    let nose = v3(0.0, MID, -0.0778 + 0.0100);
+    lathe(m, nose, &AHEAD, &[(-0.0010, 0.0072, 0.0), (0.0012, 0.0070, 0.0006), (0.0018, 0.0046, 0.0004), (0.0060, 0.0042, 0.0004), (0.0062, 0.0026, 0.0), (0.0094, 0.0026, 0.0005), (0.0100, 0.0, 0.0)], 24, ROUND);
+    for (z, a) in [(0.0036f32, -2.35f32), (0.0078, -1.15)] {
+        let d = v3(a.cos(), a.sin(), 0.0);
+        let at = nose + Z * z;
+        lathe(m, at, &Frame::about(d), &[(0.0, 0.0013, 0.0), (0.0140, 0.0011, 0.0), (0.0150, 0.0019, 0.0008), (0.0185, 0.0021, 0.0010), (0.0200, 0.0, 0.0)], 12, ROUND);
+    }
+    // The number on its plate.
+    let r = 0.0315;
+    let z = -0.0778 + dish(r) + 0.0020;
+    let s = spot(v3(0.0, MID + r, z), v3(0.0, 0.20, 1.0), Y);
+    plate(m, s.at, &s.f, &oblong(0.0, 0.0, 0.0175, 0.0062, 0.0020, 4), 0.0009, 0.0003, stuff(ENAMEL, 1));
+    let rim = oblong(0.0, 0.0, 0.0168, 0.0055, 0.0018, 4);
+    let mut rim2 = rim.clone();
+    rim2.push(rim[0]);
+    let top = Spot { at: s.at + s.f.n * 0.0009, f: s.f };
+    ridge(m, &top, &rim2, 0.00050, 0.0006, BRIGHT);
+    words(m, &top, "1818", 0.0072, 0.00068, 0.0007, stuff(ENAMEL, 9));
+    // It is Christmas on the engine too.
+    super::cars::wreath(m, &spot(v3(0.0, MID - 0.0085, -0.0778 + dish(0.0215) + 0.0010), Z, Y), 0.0225, dice);
+    chimney(m);
+    headlight(m, l, dice);
+}
+
+/// A skirt that sits on the barrel, and a turned stack above it.
+fn mounted(m: &mut Mesh, z: f32, girth: f32, profile: &[(f32, f32)], flare: f32, sides: usize, stuff: Stuff) {
+    let n = profile.len() - 1;
+    m.sheet(sides, n, craft::PIPE, stuff, |u, v| {
+        let (r, y) = profile[(v * n as f32 + 0.5) as usize];
+        let a = u * TAU;
+        let (x, dz) = (r * a.cos(), -r * a.sin());
+        // Low down it follows the barrel's round.
+        let lie = MID + (girth * girth - x * x).max(0.0).sqrt() + 0.0004;
+        let k = step(flare, 0.0, y);
+        v3(x, lerp(MID + girth + y, lie + y, k), z + dz)
+    });
+}
+
+fn chimney(m: &mut Mesh) {
+    let z = CHIMNEY.z;
+    let skirt: Vec<(f32, f32)> = (0..=16)
+        .map(|k| {
+            let t = k as f32 / 16.0;
+            let y = 0.0480 * t * t;
+            (0.0176 + 0.0122 * (1.0 - t).powf(2.4) + 0.0010 * t, y)
+        })
+        .collect();
+    mounted(m, z, 0.0612, &skirt, 0.016, 72, SOOT);
+    for k in 0..12 {
+        let a = (k as f32 + 0.5) / 12.0 * TAU;
+        let (x, dz) = (0.0270 * a.cos(), 0.0270 * a.sin());
+        let y = MID + (0.0612f32 * 0.0612 - x * x).sqrt() + 0.0011;
+        rivet(m, v3(x, y, z + dz), v3(x * 6.0, 1.0, 0.0).unit(), 0.0011, SOOT);
+    }
+    let up = facing(Y, Z);
+    let base = v3(0.0, MID + 0.0612, z);
+    lathe(m, base, &up, &[(0.0440, 0.0184, 0.0), (0.0455, 0.0196, 0.0004), (0.0475, 0.0196, 0.0004), (0.0485, 0.0190, 0.0004), (0.0560, 0.0204, 0.0040), (0.0625, 0.0252, 0.0030), (0.0652, 0.0258, 0.0010), (0.0668, 0.0244, 0.0012), (0.0676, 0.0205, 0.0010), (0.0664, 0.0166, 0.0010), (0.0600, 0.0160, 0.0)], 72, PIPES);
+    lathe(m, base, &up, &[(0.0662, 0.0163, 0.0), (0.0300, 0.0158, 0.0), (0.0300, 0.0, 0.0)], 48, stuff(COALS, 0));
+}
+
+fn headlight(m: &mut Mesh, l: &mut Vec<Lamp>, dice: &mut Dice) {
+    let c = v3(HEADLIGHT.x, HEADLIGHT.y, 0.0);
+    let f = HEADLIGHT.z;
+    // The case, its rim and the mirror in it.
+    lathe(m, c, &AHEAD, &[(f - 0.0340, 0.0, 0.0), (f - 0.0340, 0.0110, 0.0020), (f - 0.0300, 0.0168, 0.0040), (f - 0.0020, 0.0180, 0.0)], 56, stuff(ENAMEL, 2));
+    lathe(m, c, &AHEAD, &[(f - 0.0060, 0.0180, 0.0), (f - 0.0060, 0.0196, 0.0006), (f - 0.0030, 0.0200, 0.0008), (f - 0.0008, 0.0200, 0.0008), (f + 0.0004, 0.0190, 0.0006), (f + 0.0004, 0.0172, 0.0005), (f - 0.0030, 0.0168, 0.0)], 72, BRIGHT);
+    let mirror: Vec<(f32, f32, f32)> = (0..=14).map(|k| 0.0168 * (1.0 - k as f32 / 14.0)).map(|r| (f - 0.0200 + r * r * 58.0, r, 0.0)).collect();
+    lathe(m, c, &AHEAD, &mirror, 56, stuff(OILED, 3));
+    let at = c + Z * (f - 0.0125);
+    m.ball(at, 0.0085, stuff(LAMP, l.len() as u16));
+    l.push(Lamp::beam(at, 0.0085, v3(0.0, -0.055, 1.0).unit(), 0.9930, 0.9000, v3(1.0, 0.83, 0.58) * 18000.0, 0.0, role::HEAD));
+    // A stay across the glass, a vent on top with snow, and the bracket.
+    for a in 0..3 {
+        let a = a as f32 / 3.0 * TAU + PI * 0.5;
+        nut(m, c + v3(a.cos() * 0.0186, a.sin() * 0.0186, f + 0.0002), Z, 0.0012, a, BRIGHT);
+    }
+    lathe(m, c + v3(0.0, 0.0170, f - 0.0180), &facing(Y, Z), &[(0.0, 0.0062, 0.0), (0.0040, 0.0056, 0.0006), (0.0042, 0.0076, 0.0004), (0.0060, 0.0070, 0.0010), (0.0076, 0.0024, 0.0008), (0.0080, 0.0, 0.0)], 24, BRIGHT);
+    pillow(m, &Spot { at: c + v3(0.0010, 0.0180, f - 0.0165), f: FLAT }, V3::ZERO, v3(0.0135, 0.0060, 0.0140), 8.0);
+    for x in [-1.0f32, 1.0] {
+        plate(m, X * (x * 0.0110), &SIDE, &bend(&[(f - 0.0280, MID + 0.0595, 0.0), (f - 0.0190, MID + 0.0595, 0.0), (f - 0.0050, MID + 0.0655, 0.002), (f - 0.0050, HEADLIGHT.y - 0.0110, 0.0), (f - 0.0300, HEADLIGHT.y - 0.0110, 0.0)], true, 3), 0.0011, 0.0004, SOOT);
+    }
+    for k in 0..5 {
+        let x = -0.0150 + 0.0075 * k as f32;
+        icicle(m, v3(x, HEADLIGHT.y - (0.0200f32 * 0.0200 - x * x).sqrt() + 0.0006, f - 0.0010), v3(0.0, -1.0, -0.08).unit(), 0.0026 + 0.0060 * dice.unit() * dice.unit(), dice.unit() * 30.0);
+    }
+}
+
+/// Barrel and firebox in green, with their bands.
+fn boiler(m: &mut Mesh) {
+    let c = v3(0.0, MID, 0.0);
+    lathe(m, c, &AHEAD, &[(-0.4720, girth(-0.4700), 0.0), (-0.1790, girth(-0.1800), 0.0)], 144, GREEN);
+    let band = |m: &mut Mesh, z: f32, r: f32| {
+        lathe(m, c, &AHEAD, &[(z - 0.0021, r, 0.0), (z - 0.0019, r + 0.0005, 0.0001), (z + 0.0019, r + 0.0005, 0.0001), (z + 0.0021, r, 0.0)], 128, stuff(ENAMEL, 0));
+        for (a, b) in [(-0.0033f32, -0.0025f32), (0.0025, 0.0033)] {
+            lathe(m, c, &AHEAD, &[(z + a, r + 0.00014, 0.0), (z + b, r + 0.00014, 0.0)], 128, LEAF);
+        }
+    };
+    for z in [-0.1840f32, -0.2560, -0.3280, -0.4000, -0.4660] {
+        band(m, z, girth(z));
+    }
+    // The firebox: round above, with upright sides that go down between the wheels.
+    let shell = |r: f32, off: f32| -> Vec<(f32, f32)> {
+        let mut p = Vec::new();
+        for k in 0..6 {
+            p.push((-r - off, lerp(DECK - 0.004, MID, k as f32 / 6.0)));
+        }
+        for k in 0..=40 {
+            let a = PI * (1.0 - k as f32 / 40.0);
+            p.push(((r + off) * a.cos(), MID + (r + off) * a.sin()));
+        }
+        for k in (0..6).rev() {
+            p.push((r + off, lerp(DECK - 0.004, MID, k as f32 / 6.0)));
+        }
+        p
+    };
+    let wide = 0.0652f32;
+    let p = shell(wide, 0.0);
+    grid(m, p.len() - 1, 8, false, GREEN, |j, i| v3(p[i].0, p[i].1, lerp(-0.4715, CAB - 0.004, j as f32 / 8.0)));
+    plate(m, Z * -0.4706, &FLAT, &p.iter().rev().copied().collect::<Vec<_>>(), 0.0012, 0.0010, GREEN);
+    for z in [-0.4750f32, -0.5560, -0.6340] {
+        let (q, g) = (shell(wide, 0.0005), shell(wide, 0.00014));
+        grid(m, q.len() - 1, 3, false, stuff(ENAMEL, 0), |j, i| {
+            let k = [(-0.0021f32, 0.0f32), (-0.0019, 1.0), (0.0019, 1.0), (0.0021, 0.0)][j];
+            let (x, y) = (lerp(p[i].0, q[i].0, k.1), lerp(p[i].1, q[i].1, k.1));
+            v3(x, y, z + k.0)
+        });
+        for (a, b) in [(-0.0033f32, -0.0025f32), (0.0025, 0.0033)] {
+            grid(m, g.len() - 1, 1, false, LEAF, |j, i| v3(g[i].0, g[i].1, z + if j == 0 { a } else { b }));
+        }
+    }
+    // Plugs to wash it out by.
+    for hand in [-1.0f32, 1.0] {
+        for (k, z) in [-0.4950f32, -0.5230, -0.5880, -0.6130].into_iter().enumerate() {
+            let a = if k % 2 == 0 { 0.62f32 } else { 0.70 };
+            let d = v3(hand * a.cos(), a.sin(), 0.0);
+            let at = c + d * wide + Z * z;
+            lathe(m, at, &Frame::about(d), &[(-0.0005, 0.0056, 0.0), (0.0010, 0.0054, 0.0005), (0.0012, 0.0036, 0.0003), (0.0030, 0.0030, 0.0004), (0.0032, 0.0, 0.0)], 18, BRIGHT);
+        }
+    }
+}
+
+/// What stands on the boiler and runs along it.
+fn mountings(m: &mut Mesh, dice: &mut Dice) {
+    // The dome, of brass, bright enough to see the sky in.
+    let z = -0.3560;
+    let g = girth(z);
+    let dome: Vec<(f32, f32)> = (0..=34)
+        .map(|k| {
+            let t = k as f32 / 34.0;
+            if t < 0.45 {
+                let s = t / 0.45;
+                (0.0215 + 0.0080 * (1.0 - s).powf(4.2), 0.0240 * s.powf(1.25))
+            } else {
+                let a = (t - 0.45) / 0.55 * PI * 0.5;
+                (0.0215 * a.cos().max(0.0) + 0.00001, 0.0240 + 0.0205 * a.sin())
+            }
+        })
+        .collect();
+    mounted(m, z, g, &dome, 0.012, 96, BRIGHT);
+    // The safety valves' bonnet, with a bell mouth.
+    let z = -0.5200;
+    let bonnet: Vec<(f32, f32)> = [
+        (0.0205f32, 0.0f32), (0.0185, 0.0010), (0.0160, 0.0030), (0.0142, 0.0062), (0.0128, 0.0110), (0.0116, 0.0170), (0.0108, 0.0230), (0.0106, 0.0270), (0.0112, 0.0300), (0.0126, 0.0322), (0.0132, 0.0330), (0.0126, 0.0338), (0.0104, 0.0334), (0.0094, 0.0300), (0.0092, 0.0200),
+    ].to_vec();
+    mounted(m, z, 0.0652, &bonnet, 0.008, 64, BRIGHT);
+    for x in [-0.0040f32, 0.0040] {
+        rod(m, v3(x, MID + 0.0800, z), v3(x, MID + 0.0652 + 0.0322, z), 0.0026, 12, ROUND);
+    }
+    // Two whistles by the cab.
+    for (x, tall) in [(-0.0140f32, 0.0210f32), (0.0120, 0.0170)] {
+        let at = v3(x, MID + 0.0640, -0.6180);
+        lathe(m, at, &facing(Y, Z), &[(0.0, 0.0030, 0.0), (0.0040, 0.0016, 0.0005), (0.0070, 0.0016, 0.0), (0.0075, 0.0036, 0.0003), (0.0090, 0.0036, 0.0003), (0.0092, 0.0012, 0.0), (0.0104, 0.0012, 0.0), (0.0106, 0.0034, 0.0002), (tall, 0.0034, 0.0010), (tall + 0.0020, 0.0008, 0.0004), (tall + 0.0034, 0.0, 0.0)], 18, BRIGHT);
+    }
+    // A bell in its yoke, between chimney and dome.
+    let at = v3(0.0, MID + 0.0606, -0.2350);
+    for x in [-1.0f32, 1.0] {
+        tube(m, &[at + v3(x * 0.0165, -0.0030, 0.0), at + v3(x * 0.0168, 0.0100, 0.0), at + v3(x * 0.0150, 0.0225, 0.0), at + v3(x * 0.0120, 0.0275, 0.0)], 6, 0.0014, 8, RED);
+        brick(m, at + v3(x * 0.0165, -0.0030, 0.0), &FLAT, v3(0.0030, 0.0020, 0.0070), 0.0006, RED);
+    }
+    rod(m, at + v3(-0.0145, 0.0260, 0.0), at + v3(0.0145, 0.0260, 0.0), 0.0014, 10, RED);
+    lathe(m, at + Y * 0.0040, &facing(Y, Z), &[(0.0010, 0.0098, 0.0), (0.0, 0.0112, 0.0003), (0.0012, 0.0114, 0.0004), (0.0050, 0.0092, 0.0030), (0.0120, 0.0070, 0.0040), (0.0170, 0.0056, 0.0030), (0.0194, 0.0024, 0.0016), (0.0230, 0.0020, 0.0006), (0.0232, 0.0, 0.0)], 40, BRIGHT);
+    m.ball(at + Y * 0.0030, 0.0022, ROUND);
+    // Rails to hold on by, on knobs along both sides and over the smokebox's door.
+    let lift = 0.52f32;
+    let hold = 0.0066f32;
+    let on = |z: f32, a: f32, off: f32| -> V3 { v3(0.0, MID, z) + v3(a.cos(), a.sin(), 0.0) * (if z < -0.471 { 0.0652 } else { girth(z).max(0.0610) } + off) };
+    let mut path = Vec::new();
+    for k in 0..=9 {
+        path.push(on(lerp(-0.6320, -0.0880, k as f32 / 9.0), lift, hold));
+    }
+    for k in 0..=14 {
+        let a = lerp(lift + 0.10, PI - lift - 0.10, k as f32 / 14.0);
+        path.push(v3(0.0, MID, -0.0735) + v3(a.cos(), a.sin(), 0.0) * 0.0585);
+    }
+    for k in 0..=9 {
+        path.push(on(lerp(-0.0880, -0.6320, k as f32 / 9.0), PI - lift, hold));
+    }
+    tube(m, &path, 5, 0.0013, 8, ROUND);
+    for hand in [lift, PI - lift] {
+        for z in [-0.1000f32, -0.1700, -0.2450, -0.3180, -0.3900, -0.4600, -0.5400, -0.6200] {
+            let at = on(z, hand, hold);
+            m.ball(at, 0.0024, BRIGHT);
+            rod(m, on(z, hand, -0.0004), at, 0.0011, 8, BRIGHT);
+        }
+    }
+    for a in [1.05f32, PI - 1.05] {
+        let at = v3(0.0, MID, -0.0735) + v3(a.cos(), a.sin(), 0.0) * 0.0585;
+        m.ball(at, 0.0022, BRIGHT);
+        rod(m, at - Z * 0.0045, at, 0.0010, 8, BRIGHT);
+    }
+    for hand in [-1.0f32, 1.0] {
+        // Water goes in by a pipe of copper that climbs the boiler's side to a valve near its top.
+        let z = -0.2930;
+        let mut path = vec![v3(hand * 0.0700, DECK - 0.012, z + 0.004), v3(hand * 0.0690, DECK + 0.010, z + 0.002)];
+        for k in 0..=8 {
+            let a = lerp(-0.38, 0.98, k as f32 / 8.0);
+            let p = on(z, a, 0.0036);
+            path.push(v3(hand * p.x, p.y, p.z));
+        }
+        tube(m, &path, 5, 0.0023, 12, PIPES);
+        for k in [3usize, 7] {
+            let d = (path[k + 1] - path[k - 1]).unit();
+            lathe(m, path[k], &Frame::about(d), &[(-0.0018, 0.0024, 0.0), (-0.0018, 0.0034, 0.0004), (0.0018, 0.0034, 0.0004), (0.0018, 0.0024, 0.0)], 12, BRIGHT);
+        }
+        let top = path[path.len() - 1];
+        let d = v3(top.x, top.y - MID, 0.0).unit();
+        lathe(m, top - d * 0.0040, &Frame::about(d), &[(0.0, 0.0062, 0.0), (0.0020, 0.0060, 0.0006), (0.0024, 0.0042, 0.0004), (0.0085, 0.0040, 0.0008), (0.0088, 0.0052, 0.0003), (0.0104, 0.0052, 0.0006), (0.0130, 0.0016, 0.0008), (0.0132, 0.0, 0.0)], 20, BRIGHT);
+        // The long pipe from the cab to the smokebox.
+        let p: Vec<V3> = [-0.6380f32, -0.5000, -0.4760, -0.4640, -0.3600, -0.2500, -0.1500].iter().map(|z| { let q = on(*z, 0.24, 0.0040); v3(hand * q.x, q.y, q.z) }).collect();
+        tube(m, &p, 4, 0.0021, 10, if hand > 0.0 { GREEN } else { PIPES });
+        for z in [-0.1650f32, -0.3200, -0.4300, -0.6000] {
+            let q = on(z, 0.24, 0.0040);
+            lathe(m, v3(hand * q.x, q.y, q.z), &AHEAD, &[(-0.0022, 0.0021, 0.0), (-0.0022, 0.0031, 0.0004), (0.0022, 0.0031, 0.0004), (0.0022, 0.0021, 0.0)], 12, BRIGHT);
+        }
+        // Her name, on a plate beside the dome.
+        let s = spot(v3(hand * 0.0695, 0.1905, -0.3960), X * hand, Y);
+        plate(m, s.at, &s.f, &oblong(0.0, 0.0, 0.0660, 0.0082, 0.0024, 4), 0.0012, 0.0004, stuff(ENAMEL, 1));
+        let top = Spot { at: s.at + s.f.n * 0.0012, f: s.f };
+        let mut rim = oblong(0.0, 0.0, 0.0650, 0.0072, 0.0020, 4);
+        rim.push(rim[0]);
+        ridge(m, &top, &rim, 0.00055, 0.0008, BRIGHT);
+        words(m, &top, "STILLE NACHT", 0.0086, 0.00074, 0.0009, BRIGHT);
+        for x in [-0.0500f32, 0.0500] {
+            brick(m, s.p(x, 0.0, -0.0042), &s.f, v3(0.0030, 0.0050, 0.0036), 0.0004, SOOT);
+        }
+        pillow(m, &Spot { at: s.p(0.0, 0.0086, 0.0002), f: s.f }, V3::ZERO, v3(0.0560, 0.0022, 0.0018), hand * 5.0);
+    }
+    let _ = dice;
+}
+
+/// The cab: front and sides with windows, a roof under snow, and within it the fire's door, dials and seats.
+fn cab(m: &mut Mesh, l: &mut Vec<Lamp>, dice: &mut Dice) {
+    let half = 0.0965f32;
+    let roof = |x: f32| -> f32 { 0.3300 - 0.0405 * (x / 0.1000) * (x / 0.1000) * (0.86 + 0.14 * (x / 0.1) * (x / 0.1)) };
+    let eaves = roof(half);
+    // The front, with a window at either side of the boiler.
+    let mut rim: Vec<(f32, f32)> = vec![(-half, DECK - 0.004), (half, DECK - 0.004)];
+    for k in 0..=20 {
+        let x = lerp(half, -half, k as f32 / 20.0);
+        rim.push((x, roof(x) - 0.0015));
+    }
+    let window = |x: f32| -> Vec<(f32, f32)> {
+        let hand = x.signum();
+        bend(&[(x - 0.0105, 0.2470, 0.004), (x + 0.0105, 0.2470, 0.004), (x + 0.0105, 0.2790 - 0.0045 * hand, 0.006), (x - 0.0105, 0.2790 + 0.0045 * hand, 0.006)], true, 5)
+    };
+    let holes = vec![window(-0.0790), window(0.0790)];
+    pierced(m, Z * CAB, &FLAT, &rim, &holes, 0.0014, 0.0005, GREEN);
+    let front = Spot { at: Z * (CAB + 0.0014), f: FLAT };
+    for h in &holes {
+        let mut loops = h.clone();
+        loops.push(h[0]);
+        ridge(m, &front, &loops, 0.0011, 0.0010, BRIGHT);
+    }
+    // Sides, cut away behind for the door.
+    let back = -0.7440f32;
+    for hand in [-1.0f32, 1.0] {
+        let shape = bend(&[
+            (CAB, DECK - 0.0106, 0.0), (CAB, eaves, 0.0), (-0.7300, eaves, 0.010), (-0.7220, 0.2700, 0.014), (-0.7240, 0.2300, 0.016), (back, 0.2120, 0.010), (back, DECK - 0.0106, 0.0),
+        ], true, 8);
+        let hole = oblong(-0.6810, 0.2530, 0.0240, 0.0190, 0.0050, 5);
+        pierced(m, X * (hand * half), &SIDE, &shape, &[hole.clone()], 0.0012, 0.0005, GREEN);
+        let s = spot(v3(hand * (half + 0.0012), 0.0, 0.0), X * hand, Y);
+        let flip = |p: &[(f32, f32)]| -> Vec<(f32, f32)> { p.iter().map(|(z, y)| (-hand * z, *y)).collect() };
+        let mut loops = flip(&hole);
+        loops.push(loops[0]);
+        ridge(m, &s, &loops, 0.0013, 0.0014, BRIGHT);
+        let paint = Spot { at: s.at + s.f.n * 0.0001, f: s.f };
+        let panel = oblong(hand * 0.6920, 0.1900, 0.0440, 0.0235, 0.0060, 6);
+        line(m, &paint, &panel, true, 0.00055, LEAF);
+        line(m, &paint, &oblong(hand * 0.6920, 0.1900, 0.0418, 0.0213, 0.0050, 6), true, 0.00025, stuff(ENAMEL, 1));
+        words(m, &Spot { at: s.p(hand * 0.6920, 0.1900, 0.0), f: s.f }, "1818", 0.0230, 0.0017, 0.0011, BRIGHT);
+        for k in 0..18 {
+            rivet(m, v3(hand * (half + 0.0012), DECK - 0.0060, lerp(CAB - 0.004, back + 0.004, k as f32 / 17.0)), X * hand, 0.0008, GREEN);
+        }
+        // A beading down the rear edge, and the rail to climb up by.
+        rod(m, v3(hand * 0.0975, DECK - 0.002, -0.7560), v3(hand * 0.0975, 0.2860, -0.7560), 0.0014, 10, ROUND);
+        for y in [DECK + 0.004, 0.2820] {
+            m.ball(v3(hand * 0.0975, y, -0.7560), 0.0023, BRIGHT);
+        }
+        // Steps, with snow trodden on them.
+        for (y, w) in [(0.1120f32, 0.0f32), (0.0620, 0.004)] {
+            brick(m, v3(hand * (0.0880 + w), y, -0.7100), &FLAT, v3(0.0110, 0.0012, 0.0150), 0.0004, BLACK);
+            pillow(m, &Spot { at: v3(hand * (0.0880 + w), y + 0.0014, -0.7100), f: FLAT }, V3::ZERO, v3(0.0096, 0.0030, 0.0135), y * 90.0 + hand);
+        }
+        plate(m, X * (hand * 0.0785), &SIDE, &bend(&[(-0.7260, 0.1500, 0.0), (-0.7260, 0.0600, 0.002), (-0.6940, 0.0600, 0.002), (-0.6940, 0.1500, 0.0)], true, 3), 0.0010, 0.0004, BLACK);
+        // An armrest on the window's sill, and the seat.
+        brick(m, v3(hand * 0.0930, 0.2325, -0.6810), &FLAT, v3(0.0040, 0.0014, 0.0230), 0.0005, stuff(BOARD, 5));
+        brick(m, v3(hand * 0.0800, 0.1900, -0.6900), &FLAT, v3(0.0130, 0.0025, 0.0140), 0.0010, stuff(LEATHER, 0));
+        brick(m, v3(hand * 0.0800, 0.1700, -0.6900), &FLAT, v3(0.0100, 0.0180, 0.0120), 0.0010, stuff(BOARD, 5));
+    }
+    // The roof: a bent plate with a gutter, and the snow of the night's run on it.
+    let (z0, z1, over) = (-0.7960f32, -0.6220f32, 0.1040f32);
+    for off in [0.0f32, -0.0022] {
+        grid(m, 40, 6, false, GREEN, |j, i| {
+            let x = lerp(-over, over, i as f32 / 40.0);
+            v3(x, roof(x) + off, lerp(z0, z1, j as f32 / 6.0))
+        });
+    }
+    for z in [z0, z1] {
+        let edge: Vec<V3> = (0..=40).map(|i| { let x = lerp(-over, over, i as f32 / 40.0); v3(x, roof(x) - 0.0011, z) }).collect();
+        m.pipe(&edge, 8, CAPPED, BRIGHT, |_, _| 0.0014);
+    }
+    for hand in [-1.0f32, 1.0] {
+        rod(m, v3(hand * over, roof(over) - 0.0010, z0), v3(hand * over, roof(over) - 0.0010, z1), 0.0015, 8, GREEN);
+        fringe(m, v3(hand * over, roof(over) - 0.0014, z0 + 0.002), v3(hand * over, roof(over) - 0.0014, z1 - 0.002), 26, 0.0190, dice);
+    }
+    fringe(m, v3(-0.085, roof(0.085) - 0.0016, z0), v3(-0.02, roof(0.02) - 0.0016, z0), 7, 0.0120, dice);
+    fringe(m, v3(0.02, roof(0.02) - 0.0016, z0), v3(0.085, roof(0.085) - 0.0016, z0), 7, 0.0120, dice);
+    quilt(m, 72, 46, 0.0165, 2.0, |u, v| {
+        let x = lerp(-over - 0.0010, over + 0.0010, u);
+        let z = lerp(z0 - 0.0008, z1 + 0.0004, v);
+        (v3(x, roof(x), z), v3(x * 7.5, 1.0, 0.0).unit())
+    });
+    // The floor, the back of the firebox and the fire in it.
+    brick(m, v3(0.0, DECK + 0.0010, -0.7000), &FLAT, v3(0.0945, 0.0016, 0.0620), 0.0005, stuff(BOARD, 6));
+    let plate_z = CAB - 0.0230;
+    let mut dome = vec![(-0.0600f32, DECK), (0.0600, DECK)];
+    for k in 0..=20 {
+        let a = k as f32 / 20.0 * PI;
+        dome.push((0.0600 * a.cos(), MID + 0.0580 * a.sin()));
+    }
+    plate(m, Z * (plate_z + 0.0110), &FLAT, &dome, 0.0110, 0.0030, SOOT);
+    let door = v3(0.0, 0.1900, plate_z - 0.0004);
+    let (a, b) = (X * -0.0140, Y * 0.0092);
+    m.quad([door - a - b, door + a - b, door + a + b, door - a + b], stuff(EMBER, l.len() as u16));
+    l.push(Lamp::pane(door, a, b, -Z, v3(1.0, 0.36, 0.070) * 95.0, role::FIRE));
+    let s = spot(v3(0.0, 0.0, plate_z), -Z, Y);
+    let mut ring = oblong(0.0, 0.1900, 0.0158, 0.0108, 0.0040, 5);
+    ring.push(ring[0]);
+    ridge(m, &s, &ring, 0.0018, 0.0028, SOOT);
+    for x in [-1.0f32, 1.0] {
+        brick(m, s.p(x * 0.0235, 0.1900, 0.0020), &s.f, v3(0.0070, 0.0112, 0.0012), 0.0005, SOOT);
+        brick(m, s.p(x * 0.0235, 0.1900 + 0.0125, 0.0024), &s.f, v3(0.0110, 0.0010, 0.0016), 0.0003, ROUND);
+        // Glasses that show the water, in fittings of brass.
+        let g = s.p(x * 0.0300, 0.2280, 0.0060);
+        rod(m, g - Y * 0.0130, g + Y * 0.0130, 0.0016, 8, stuff(ENAMEL, 5));
+        for y in [-0.0135f32, 0.0135] {
+            brick(m, g + v3(0.0, y, 0.0020), &FLAT, v3(0.0024, 0.0022, 0.0040), 0.0005, BRIGHT);
+        }
+    }
+    // Dials, and the handle that lets the steam on.
+    for (x, y, r) in [(0.0f32, 0.2570f32, 0.0088f32), (-0.0205, 0.2520, 0.0066), (0.0205, 0.2520, 0.0066)] {
+        let at = s.p(x, y, 0.0);
+        lathe(m, at, &s.f, &[(-0.0010, r, 0.0), (0.0040, r, 0.0006), (0.0050, r * 0.92, 0.0004), (0.0050, r * 0.84, 0.0002), (0.0036, r * 0.82, 0.0)], 26, BRIGHT);
+        lathe(m, at, &s.f, &[(0.0036, r * 0.84, 0.0), (0.0036, 0.0, 0.0)], 26, stuff(ENAMEL, 5));
+        let turn = x * 60.0 + 0.7;
+        line(m, &Spot { at: at + s.f.n * 0.0038, f: s.f }, &[(-turn.sin() * r * 0.2, -turn.cos() * r * 0.2), (turn.sin() * r * 0.72, turn.cos() * r * 0.72)], false, 0.0004, stuff(ENAMEL, 0));
+    }
+    lathe(m, s.p(0.0, 0.2320, 0.0), &s.f, &[(0.0, 0.0060, 0.0), (0.0050, 0.0050, 0.0006), (0.0055, 0.0024, 0.0), (0.0120, 0.0024, 0.0005), (0.0120, 0.0, 0.0)], 18, BRIGHT);
+    bar(m, s.p(-0.0220, 0.2260, 0.0105), s.p(0.0220, 0.2385, 0.0105), Y, 0.0010, 0.0020, stuff(ENAMEL, 1));
+    for (x, y) in [(-0.0420f32, 0.2100f32), (0.0420, 0.2140), (-0.0390, 0.2400), (0.0400, 0.2420)] {
+        lathe(m, s.p(x, y, 0.0), &s.f, &[(0.0, 0.0016, 0.0), (0.0070, 0.0016, 0.0), (0.0072, 0.0058, 0.0003), (0.0084, 0.0058, 0.0003), (0.0084, 0.0040, 0.0), (0.0074, 0.0038, 0.0)], 16, stuff(ENAMEL, 1));
+    }
+    for (a, b) in [(0.0360f32, 0.0480f32), (-0.0340, -0.0490)] {
+        tube(m, &[s.p(a, 0.2660, 0.0040), s.p(b, 0.2450, 0.0050), s.p(b, 0.2000, 0.0050), s.p(b * 1.05, 0.1560, 0.0040)], 6, 0.0014, 8, PIPES);
+    }
+    // A little lamp for the dials.
+    let at = v3(0.0, 0.2800, plate_z - 0.0100);
+    m.ball(at, 0.0026, stuff(LAMP, l.len() as u16));
+    l.push(Lamp::ball(at, 0.0026, v3(1.0, 0.55, 0.20) * 260.0, 0.0, role::FIRE));
+    lathe(m, at, &facing(Y, Z), &[(0.0016, 0.0050, 0.0), (0.0030, 0.0040, 0.0004), (0.0050, 0.0014, 0.0004), (0.0120, 0.0010, 0.0)], 16, BRIGHT);
+}
+
+/// The frame of the leading bogie, about its middle at the height of the rails. Its wheels are models of their own.
+pub fn bogie() -> Mesh {
+    let mut m = Mesh::new();
+    for hand in [-1.0f32, 1.0] {
+        let x = hand * 0.0335;
+        plate(&mut m, X * x, &SIDE, &bend(&[(-0.0660, 0.0230, 0.004), (-0.0400, 0.0230, 0.004), (-0.0280, 0.0330, 0.006), (0.0280, 0.0330, 0.006), (0.0400, 0.0230, 0.004), (0.0660, 0.0230, 0.004), (0.0660, 0.0420, 0.006), (0.0300, 0.0520, 0.010), (-0.0300, 0.0520, 0.010), (-0.0660, 0.0420, 0.006)], true, 5), 0.0016, 0.0005, BLACK);
+        for z in [-BOGIE_BASE, BOGIE_BASE] {
+            brick(&mut m, v3(hand * 0.0362, BOGIE_WHEEL, z), &FLAT, v3(0.0010, 0.0080, 0.0080), 0.0005, SOOT);
+        }
+    }
+    for z in [-0.0600f32, -0.0100, 0.0100, 0.0600] {
+        brick(&mut m, v3(0.0, 0.0400, z), &FLAT, v3(0.0330, 0.0060, 0.0018), 0.0006, BLACK);
+    }
+    lathe(&mut m, v3(0.0, 0.0460, 0.0), &facing(Y, Z), &[(0.0, 0.0160, 0.0), (0.0100, 0.0150, 0.0010), (0.0100, 0.0070, 0.0), (0.0560, 0.0070, 0.0)], 24, SOOT);
+    m
+}

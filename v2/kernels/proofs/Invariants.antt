@@ -1,0 +1,194 @@
+-- What stays true while each loop runs, and what gets smaller.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernels.crate.given use
+    drum-impl-Drum-seal-given, small-differ-given, small-fill-given, small-gather-given, small-put-given,
+    small-read-given, small-write-given, tree-are_known-given, tree-descend-given, tree-drop_far-given, tree-impl-Tree-blocked-given,
+    tree-impl-Tree-closest-given, tree-impl-Tree-seal-given, tree-nearest-given, tree-ranks-given,
+    upper-impl-Upper-blocked-given, upper-impl-Upper-closest-given, upper-impl-Upper-seal-given
+from Rattle.kernels.specs.Drum use AreSeen
+from Rattle.kernels.specs.Small use AreFolded, AreSame, AreShort, folded, foretold, stream, unread, value, whole
+from Rattle.kernels.specs.Tree use
+    AreKnown, AreWoven, IsKnown, IsOneOf, IsRanked, LEAF, Leads, Pushes, depth_of
+from Rattle.kernels.specs.Upper use IsMet
+from Rattle.kernels.specs.Walk use AreAfter, IsWalk, due, weight
+from native.List use get_elem?, get_or, length
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub tree-nearest {𝓁} : tree-nearest-given {𝓁, _}
+tree-nearest = record {
+  lanes = λ now. (now.hit.id ≡ now.args.hit.id) ⊎ IsOneOf now.ids.now now.hit.id;
+  lanes-measure = λ now. now.left;
+}
+
+abbrev pub tree-descend {𝓁} : tree-descend-given {𝓁, _}
+tree-descend = record {
+  lanes = λ now.
+      Pushes now.child.now now.args.top now.args.stack.old now.at now.top now.stack.old
+      × (now.top + now.left ≤ now.args.top + 8)
+      × (now.stack.new ≡ now.args.stack.new)
+      × (now.reach.new ≡ now.args.reach.new);
+  lanes-measure = λ now. now.left;
+}
+
+abbrev pub tree-drop_far {𝓁} : tree-drop_far-given {𝓁, _}
+tree-drop_far = record {
+  far = λ now. now.top ≤ now.args.top;
+  far-measure = λ now. now.top;
+}
+
+abbrev pub tree-are_known {𝓁} : tree-are_known-given {𝓁, _}
+tree-are_known = record {
+  lanes = λ now. now.k ≤ 8 × ((j : ℕ) → j < now.k → IsKnown now.count (get_or now.ids.now j 0));
+  lanes-measure = λ now. 8 - now.k;
+}
+
+abbrev pub tree-impl-Tree-seal {𝓁} : tree-impl-Tree-seal-given {𝓁, _}
+tree-impl-Tree-seal = record {
+  tris = λ now.
+      now.i ≤ length now.tris
+      × ((j : ℕ) (pack : _) → j < now.i → get_elem? now.tris j ≡ some pack → AreKnown now.count pack.id);
+  tris-measure = λ now. length now.tris - now.i;
+  balls = λ now.
+      now.i ≤ length now.balls
+      × ((j : ℕ) (pack : _) → j < now.i → get_elem? now.balls j ≡ some pack → AreKnown now.count pack.id);
+  balls-measure = λ now. length now.balls - now.i;
+}
+
+abbrev pub tree-ranks {𝓁} : tree-ranks-given {𝓁, _}
+tree-ranks = record {
+  nodes = λ now.
+      now.i ≤ length now.nodes.now
+      × (length now.rank ≡ length now.nodes.now)
+      × ((j : ℕ) → now.i ≤ j → j < length now.rank → IsRanked now.rank j)
+      × ((j : ℕ) (node : _) → now.i ≤ j → get_elem? now.nodes.now j ≡ some node
+          → AreWoven now.rank now.tris now.balls node.child j × AreAfter node.child j);
+  nodes-measure = λ now. now.i;
+  lanes = λ now.
+      now.k ≤ 8
+      × ((j : ℕ) (node : _) → j < now.k → get_elem? now.nodes.now now.i ≡ some node
+          → Leads now.rank now.tris now.balls (get_or node.child j 0)
+            × (depth_of now.rank (get_or node.child j 0) ≤ now.most)
+            × (get_or node.child j 0 < LEAF → now.i < get_or node.child j 0));
+  lanes-measure = λ now. 8 - now.k;
+}
+
+abbrev pub tree-impl-Tree-closest {𝓁} : tree-impl-Tree-closest-given {𝓁, _}
+tree-impl-Tree-closest = record {
+  walk = λ now.
+      IsWalk now.self.now.rank (length now.self.now.tris) (length now.self.now.balls) now.stack now.top now.at
+      × IsKnown now.self.now.count now.hit.id;
+  walk-measure = λ now. due now.self.rank now.stack now.top + weight (depth_of now.self.rank now.at);
+}
+
+abbrev pub tree-impl-Tree-blocked {𝓁} : tree-impl-Tree-blocked-given {𝓁, _}
+tree-impl-Tree-blocked = record {
+  walk = λ now.
+      IsWalk now.self.now.rank (length now.self.now.tris) (length now.self.now.balls) now.stack now.top now.at;
+  walk-measure = λ now. due now.self.rank now.stack now.top + weight (depth_of now.self.rank now.at);
+}
+
+abbrev pub upper-impl-Upper-seal {𝓁} : upper-impl-Upper-seal-given {𝓁, _}
+upper-impl-Upper-seal = record {
+  spots = λ now.
+      now.i ≤ length now.spots
+      × ((j : ℕ) (spot : _) → j < now.i → get_elem? now.spots j ≡ some spot → spot.model < now.models);
+  spots-measure = λ now. length now.spots - now.i;
+}
+
+abbrev pub upper-impl-Upper-closest {𝓁} : (generics : _) → upper-impl-Upper-closest-given {𝓁, _} generics
+upper-impl-Upper-closest generics = record {
+  walk = λ now.
+      IsWalk now.self.now.rank (length now.self.now.spots) 0 now.stack now.top now.at
+      × (now.self.now.models ≤ length now.models.now)
+      × IsMet generics.M-Shape.shown now.models.now now.self.now.spots now.met.place now.met.hit.id;
+  walk-measure = λ now. due now.self.rank now.stack now.top + weight (depth_of now.self.rank now.at);
+}
+
+abbrev pub upper-impl-Upper-blocked {𝓁} : (generics : _) → upper-impl-Upper-blocked-given {𝓁, _} generics
+upper-impl-Upper-blocked generics = record {
+  walk = λ now.
+      IsWalk now.self.now.rank (length now.self.now.spots) 0 now.stack now.top now.at
+      × (now.self.now.models ≤ length now.models.now);
+  walk-measure = λ now. due now.self.rank now.stack now.top + weight (depth_of now.self.rank now.at);
+}
+
+abbrev pub drum-impl-Drum-seal {𝓁} : drum-impl-Drum-seal-given {𝓁, _}
+drum-impl-Drum-seal = record {
+  pins = λ now.
+      now.i ≤ length now.pins
+      × AreSeen now.teeth now.turn now.rest now.pins now.first now.last now.now now.i;
+  pins-measure = λ now. length now.pins - now.i;
+}
+
+abbrev pub small-differ {𝓁} : small-differ-given {𝓁, _}
+small-differ = record {
+  numbers = λ now.
+      now.i ≤ length now.at.now
+      × (length now.zs ≡ now.i)
+      × ((j : ℕ) → j < now.i
+          → get_or now.zs j 0 ≡ folded (get_or now.at.now j 0) (foretold now.at.now j now.near now.wide));
+  numbers-measure = λ now. length now.at - now.i;
+}
+
+abbrev pub small-gather {𝓁} : small-gather-given {𝓁, _}
+small-gather = record {
+  numbers = λ now.
+      now.i ≤ length now.zs.now
+      × (length now.at ≡ now.i)
+      × ((full : List ℕ) → AreShort full → AreFolded full now.near now.wide now.zs.now → AreSame now.i now.at full);
+  numbers-measure = λ now. length now.zs - now.i;
+}
+
+abbrev pub small-put {𝓁} : small-put-given {𝓁, _}
+small-put = record {
+  bytes = λ now.
+      now.held < 2 ^ now.count
+      × ((after : ℕ) → whole now.args.out.old now.args.held now.args.count (now.args.v + 2 ^ now.args.n * after)
+          ≡ whole now.out.old now.held now.count after);
+  bytes-measure = λ now. now.count;
+}
+
+abbrev pub small-fill {𝓁} : small-fill-given {𝓁, _}
+small-fill = record {
+  bytes = λ now.
+      now.next ≤ length now.raw.now
+      × (now.held < 2 ^ now.count)
+      × (now.count ≤ 56)
+      × (unread now.raw.now now.args.next now.args.held now.args.count ≡ unread now.raw.now now.next now.held now.count);
+  bytes-measure = λ now. 56 - now.count;
+}
+
+abbrev pub small-write {𝓁} : small-write-given {𝓁, _}
+small-write = record {
+  numbers = λ now.
+      now.i ≤ length now.zs.now
+      × (now.count < 8)
+      × (now.held < 2 ^ now.count)
+      × (whole now.out now.held now.count
+            (stream now.zs.now now.near now.wide now.on (length now.zs.now - now.i) now.i)
+          ≡ stream now.zs.now now.near now.wide now.on (length now.zs.now) 0);
+  numbers-measure = λ now. length now.zs - now.i;
+}
+
+abbrev pub small-read {𝓁} : small-read-given {𝓁, _}
+small-read = record {
+  numbers = λ now.
+      now.i ≤ now.len
+      × (length now.zs ≡ now.i)
+      × (now.next ≤ length now.raw.now)
+      × (now.held < 2 ^ now.count)
+      × (now.count ≤ 56)
+      × ((full : List ℕ) → AreShort full → length full ≡ now.len
+          → value now.raw.now ≡ stream full now.near now.wide now.on now.len 0
+          → AreSame now.i now.zs full
+            × (unread now.raw.now now.next now.held now.count
+                ≡ stream full now.near now.wide now.on (now.len - now.i) now.i));
+  numbers-measure = λ now. now.len - now.i;
+}

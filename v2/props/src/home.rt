@@ -1,0 +1,2428 @@
+//! House H, the room with the globe: the front window and what stands on its sill, the room behind it by firelight,
+//! and the snowy front. The middle of the front wall's foot is the origin, and the front looks along z.
+//!
+//! What stands nearest the globe is made in the globe's own measure, in which its radius is one: see `sill`.
+
+use crate::cabin::{pillow, stone, window, Hole, Spot, CAP, CREAM, GREEN, RED};
+use crate::fir::{self, dress, needle, Fir};
+use crate::folk::{self, Mood};
+use crate::trim;
+use craft::blob;
+use craft::kinds::*;
+use craft::mesh::{frames, smooth_path, Curve, Mesh, Stuff, CAPPED, PIPE, SHEET};
+use craft::Lamp;
+use maths::{clamp, fbm, lerp, noise3, sat, step, v3, Dice, Frame, Pose, PI, TAU, V3};
+
+/// The globe's middle and radius in the house's frame. Its glass is the engine's to draw.
+pub const GLOBE: V3 = v3(0.0, 0.112, -0.022);
+pub const GLOBE_R: f32 = 0.012;
+/// Where the smoke rises.
+pub const SMOKE: V3 = v3(-0.100, 0.772, -0.452);
+
+/// The sill's top, the opening over it, and the panes in that.
+const SILL: f32 = 0.09448;
+const HALF: f32 = 0.085;
+const HEAD: f32 = 0.2245;
+const BAR_X: f32 = 0.036;
+const BAR_Y: f32 = 0.1700;
+const GLASS_Z: f32 = -0.0030;
+/// The inner face of the front wall, and the room behind it: its floor, height, half its width, and its depth.
+const INNER: f32 = -0.036;
+const FLOOR: f32 = 0.045;
+const TALL: f32 = 0.198;
+const WIDE: f32 = 0.250;
+const DEEP: f32 = 0.450;
+/// The house: half its width, its depth, its eaves, and how steep its roof is.
+const W: f32 = 0.310;
+const BACK: f32 = 0.550;
+const EAVE: f32 = 0.300;
+const PITCH: f32 = 1.22;
+
+const BEAMS: Stuff = Stuff { kind: BEAM, tag: 0 };
+const WALL: Stuff = Stuff { kind: PLASTER, tag: 0 };
+const OAK: Stuff = Stuff { kind: BOARD, tag: 4 };
+const IRONS: Stuff = Stuff { kind: IRON, tag: 0 };
+const X: V3 = v3(1.0, 0.0, 0.0);
+
+/// Puts one mesh into another, moved.
+fn add(m: &mut Mesh, o: &Mesh, at: &Pose) {
+    let first = m.at.len() as u32;
+    for k in 0..o.at.len() {
+        let (u, v) = o.uv[k];
+        m.vertex(at.point(o.at[k]), at.way(o.n[k]), u, v);
+    }
+    for (t, s) in o.tri.iter().zip(&o.stuff) {
+        m.face(t[0] + first, t[1] + first, t[2] + first, *s);
+    }
+    for (b, s) in o.balls.iter().zip(&o.ball_stuff) {
+        m.ball(at.point(b.at), b.r * at.size, *s);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The globe's stand, in the globe's measure.
+
+/// Panels about the stand. The one in front holds the plaque.
+const PANELS: f32 = 10.0;
+/// The table that the globe stands on, seen from its middle.
+const LOW: f32 = -1.46;
+const BODY: [(f32, f32); 10] = [
+    (1.108, -1.290),
+    (1.124, -1.268),
+    (1.122, -1.235),
+    (1.100, -1.180),
+    (1.070, -1.110),
+    (1.046, -1.030),
+    (1.026, -0.950),
+    (1.010, -0.880),
+    (0.998, -0.838),
+    (0.985, -0.822),
+];
+const PLAQUE_HALF: (f32, f32) = (0.362, 0.126);
+
+fn ridge(d: f32, w: f32) -> f32 {
+    let t = d / w;
+    if t < 1.0 { (1.0 - t * t).sqrt() } else { 0.0 }
+}
+
+fn to_line(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = sat(((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy));
+    let (ex, ey) = (x - a.0 - dx * t, y - a.1 - dy * t);
+    ((ex * ex + ey * ey).sqrt(), t)
+}
+
+/// A crystal of six arms, one unit across its reach. Gives a height from 0 to 1.
+fn crystal(x: f32, y: f32) -> f32 {
+    let rho = (x * x + y * y).sqrt();
+    if rho > 1.05 {
+        return 0.0;
+    }
+    let sixth = PI / 3.0;
+    let mut a = y.atan2(x) + PI * 2.0 + sixth * 0.5;
+    a = a - (a / sixth).floor() * sixth - sixth * 0.5;
+    let (px, py) = (rho * a.cos(), (rho * a.sin()).abs());
+    let (d, _) = to_line(px, py, (0.0, 0.0), (0.93, 0.0));
+    let mut h = ridge(d, 0.062);
+    for (at, long) in [(0.34f32, 0.25f32), (0.56, 0.24), (0.76, 0.14)] {
+        let (d, t) = to_line(px, py, (at, 0.0), (at + long * 0.5, long * 0.866));
+        h = h.max(ridge(d, lerp(0.052, 0.034, t)) * 0.92);
+    }
+    let (d, _) = to_line(px, py, (0.17, 0.0), (0.145, 0.10));
+    h = h.max(ridge(d, 0.040) * 0.8);
+    h.max(ridge((rho - 0.955).abs() + (py * 2.0 - 0.04).max(0.0), 0.05) * 0.8)
+}
+
+/// A leaf that lies along a line, with a vein down its middle.
+fn leaf(x: f32, y: f32, a: (f32, f32), b: (f32, f32), wide: f32) -> f32 {
+    let (d, t) = to_line(x, y, a, b);
+    let w = wide * (t * PI).sin().max(0.0).powf(0.7);
+    if d >= w || w <= 0.0 {
+        return 0.0;
+    }
+    let k = d / w;
+    (1.0 - k * k).sqrt() * (0.55 + 0.45 * step(0.0, 0.22, k))
+}
+
+/// How high the carving stands at a place on the body, from 0 to 1.
+fn relief(u: f32, r: f32, y: f32) -> f32 {
+    let k = u * PANELS + 0.5;
+    let panel = k.floor();
+    let (x, h) = ((k - panel - 0.5) * TAU / PANELS * r, (y + 1.055) * 1.06);
+    let half = TAU / PANELS * r * 0.5;
+    // A frame for the plaque in front, which is broader than its panel. Nothing else is carved there.
+    let (qx, qy) = (((u - 0.5).abs() * TAU * r - PLAQUE_HALF.0 - 0.012).max(0.0), (h.abs() - PLAQUE_HALF.1 - 0.012).max(0.0));
+    let d = (qx * qx + qy * qy).sqrt();
+    if d < 0.024 {
+        return ridge((d - 0.010).abs(), 0.0085) * 0.8;
+    }
+    let mut top = 0.0f32;
+    if panel as i32 != PANELS as i32 / 2 {
+        let rho = (x * x + h * h).sqrt();
+        let round = 0.176;
+        top = top.max(ridge((rho - round).abs(), 0.0125));
+        top = top.max(ridge((rho - round - 0.021).abs(), 0.0060) * 0.55);
+        if rho < round - 0.010 {
+            top = top.max(crystal(x / 0.150, h / 0.150) * 0.95);
+        }
+    }
+    // Sprigs of leaves climb where the panels meet.
+    let s = half - x.abs();
+    top = top.max(ridge(s, 0.0050) * 0.6 * step(0.215, 0.200, h.abs()));
+    let mut k = -0.185f32;
+    while k < 0.18 {
+        let long = 0.052 * (1.0 - 0.35 * (k / 0.2).abs());
+        top = top.max(leaf(s, h, (0.003, k), (0.003 + long * 0.80, k + long * 0.72), 0.0115));
+        k += 0.0315;
+    }
+    // A row of small beads above and below.
+    for edge in [0.2215f32, -0.2220] {
+        let n = 26.0f32;
+        let q = (x / (2.0 * half) + 0.5) * n;
+        let bx = (q - q.floor() - 0.5) * 2.0 * half / n;
+        let by = h - edge;
+        top = top.max(ridge((bx * bx + by * by).sqrt(), 0.0088) * 0.9);
+    }
+    top
+}
+
+/// Cuts the corners of a profile, three times over.
+fn round_off(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut p = p.to_vec();
+    for _ in 0..3 {
+        let mut q = vec![p[0]];
+        for k in 1..p.len() {
+            let (a, b) = (p[k - 1], p[k]);
+            q.push((lerp(a.0, b.0, 0.25), lerp(a.1, b.1, 0.25)));
+            q.push((lerp(a.0, b.0, 0.75), lerp(a.1, b.1, 0.75)));
+        }
+        q.push(p[p.len() - 1]);
+        p = q;
+    }
+    p
+}
+
+/// Walnut turned on a lathe, carved with snowflakes and leaves, and bound with brass.
+fn stand(m: &mut Mesh) {
+    let wood = Stuff { kind: WALNUT, tag: 0 };
+    let brass = Stuff { kind: BRASS, tag: 0 };
+    let f = LOW;
+    let foot = [(1.120, f), (1.158, f + 0.003), (1.180, f + 0.018), (1.188, f + 0.042), (1.186, f + 0.074), (1.172, f + 0.096), (1.150, f + 0.108), (1.140, f + 0.116), (1.128, f + 0.122)];
+    m.turned(V3::ZERO, &round_off(&foot), 360, 40, wood, |_, _, _, _| 0.0);
+    let band = [(1.112, f + 0.119), (1.132, f + 0.121), (1.143, f + 0.129), (1.147, f + 0.143), (1.143, f + 0.157), (1.132, f + 0.165), (1.108, f + 0.169)];
+    m.turned(V3::ZERO, &round_off(&band), 360, 22, brass, |_, _, _, _| 0.0);
+    let first = m.at.len();
+    m.turned(V3::ZERO, &BODY, 1700, 110, Stuff { kind: WALNUT, tag: 1 }, |u, _, r, y| 0.0125 * relief(u, r, y));
+    // The wax is darker where the carving is deep, so `look` is told how deep it is.
+    let curve = Curve::through(&BODY);
+    for k in first..m.at.len() {
+        let (u, v) = m.uv[k];
+        let (r, y) = curve.at(v);
+        m.uv[k] = (u, relief(u, r, y));
+    }
+    // A twisted rope between the body and the hollow under the collar.
+    let rope: Vec<(f32, f32)> = (0..=22)
+        .map(|i| -PI * 0.52 + i as f32 / 22.0 * PI * 1.10)
+        .map(|a| (0.962 + 0.030 * a.cos(), -0.797 + 0.027 * a.sin()))
+        .collect();
+    m.turned(V3::ZERO, &rope, 1300, 14, Stuff { kind: BRASS, tag: 2 }, |u, v, _, _| {
+        let k = u * 104.0 + (v - 0.5) * 0.95;
+        let w = (k - k.floor() - 0.5) * 2.0;
+        0.0085 * (1.0 - w * w).max(0.0).sqrt() - 0.004
+    });
+    let hollow = [(0.958, -0.774), (0.940, -0.768), (0.922, -0.752), (0.912, -0.730), (0.908, -0.706)];
+    m.turned(V3::ZERO, &round_off(&hollow), 360, 18, wood, |_, _, _, _| 0.0);
+    let collar = [
+        (0.900, -0.712),
+        (0.921, -0.708),
+        (0.932, -0.694),
+        (0.934, -0.676),
+        (0.926, -0.660),
+        (0.910, -0.652),
+        (0.900, -0.648),
+        (0.893, -0.640),
+        (0.884, -0.628),
+        (0.866, -0.620),
+        (0.842, -0.6165),
+        (0.818, -0.6165),
+        (0.800, -0.622),
+        (0.770, -0.6415),
+    ];
+    m.turned(V3::ZERO, &round_off(&collar), 480, 60, brass, |_, _, _, _| 0.0);
+    // A brass plate bent to the front. `look` cuts the letters into it.
+    let radius = |y: f32| -> f32 {
+        let (mut a, mut b) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let mid = (a + b) * 0.5;
+            if curve.at(mid).1 < y {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        curve.at((a + b) * 0.5).0
+    };
+    let (w, h) = PLAQUE_HALF;
+    m.sheet(180, 60, SHEET, Stuff { kind: PLAQUE, tag: 0 }, |u, v| {
+        let (x, t) = ((u * 2.0 - 1.0) * w, (v * 2.0 - 1.0) * h);
+        let y = t / 1.06 - 1.055;
+        let r = radius(y);
+        // Round corners, and an edge that falls back into the wood.
+        let c = 0.030;
+        let (qx, qy) = ((x.abs() - w + c).max(0.0), (t.abs() - h + c).max(0.0));
+        let d = c - (qx * qx + qy * qy).sqrt();
+        let edge = d.min(w - x.abs()).min(h - t.abs());
+        let r = r + if edge <= 0.0 { -0.006 } else { 0.0085 * step(-0.001, 0.008, edge) - 0.0005 };
+        let a = x / r;
+        v3(r * a.sin(), y, r * a.cos())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What lies about the globe on the sill, in the globe's measure.
+
+/// One needle of a cut branch: flat, blunt, bent a little, with a crease down its back.
+fn blade(m: &mut Mesh, at: V3, along: V3, up: V3, long: f32, wide: f32, stuff: Stuff, tint: f32) {
+    let side = along.cross(up).unit();
+    let up = side.cross(along).unit();
+    let mut last = [0u32; 3];
+    for (k, (t, w)) in [(0.0f32, 0.45f32), (0.30, 1.0), (0.90, 0.72), (1.0, 0.14)].into_iter().enumerate() {
+        let mid = at + along * (long * t) - up * (long * 0.10 * t * t);
+        let half = side * (wide * 0.5 * w);
+        let row = [
+            m.vertex(mid - half, (up - side * 0.55).unit(), t, tint),
+            m.vertex(mid + up * (wide * 0.16 * w), up, t, tint),
+            m.vertex(mid + half, (up + side * 0.55).unit(), t, tint),
+        ];
+        if k > 0 {
+            for i in 0..2 {
+                m.face(last[i], last[i + 1], row[i + 1], stuff);
+                m.face(last[i], row[i + 1], row[i], stuff);
+            }
+        }
+        last = row;
+    }
+}
+
+/// Needles along a twig: a comb to either side, and shorter ones that lie over it.
+fn comb(m: &mut Mesh, path: &[V3], long: f32, tag: u16, white: f32, dice: &mut Dice) {
+    let gap = long * 0.095;
+    let n = path.len();
+    let mut left = gap * 0.5;
+    let stuff = Stuff { kind: NEEDLE, tag };
+    for i in 0..n - 1 {
+        let d = path[i + 1] - path[i];
+        let l = d.length().max(1e-6);
+        let t = d * (1.0 / l);
+        let side = t.cross(V3::UP).unit();
+        let top = side.cross(t).unit();
+        while left < l {
+            let p = path[i] + t * left;
+            let way = (i as f32 + left / l) / (n - 1) as f32;
+            let size = long * (0.62 + 0.38 * step(0.0, 0.25, way)) * (1.0 - 0.45 * step(0.70, 1.0, way));
+            for hand in [-1.0f32, 1.0] {
+                for lift in [0.10f32, 0.62] {
+                    let lean = lerp(1.18, 0.55, way * way) + dice.off(0.10);
+                    let rise = lift + dice.off(0.16);
+                    let dir = t * lean.cos() + (side * (hand * rise.cos()) + top * rise.sin()) * lean.sin();
+                    let k = size * dice.between(0.84, 1.08) * if lift > 0.3 { 0.80 } else { 1.0 };
+                    let shade = (dice.unit() * 31.0).floor() * 0.6 + 6.0 * way;
+                    let frost = sat(white * (0.35 + lift + dice.off(0.35)));
+                    blade(m, p, dir.unit(), (top + side * (hand * -0.25)).unit(), k, long * 0.076, stuff, shade.floor() + frost * 0.98);
+                }
+            }
+            left += gap * dice.between(0.8, 1.2);
+        }
+        left -= l;
+    }
+}
+
+/// A cut branch of fir that lies on the sill: a twig with side twigs, flat as a fan.
+fn sprig(m: &mut Mesh, at: V3, turn: f32, long: f32, lift: f32, seed: u64) {
+    let mut dice = Dice::new(seed);
+    let out = v3(turn.cos(), 0.0, turn.sin());
+    let side = out.cross(V3::UP).unit();
+    let sway = dice.off(0.16);
+    let mut path = Vec::new();
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let y = long * (lift * t - lift * 0.9 * t * t);
+        path.push(at + out * (long * t) + side * (long * sway * t * t) + V3::UP * y);
+    }
+    let bark = Stuff { kind: BARK, tag: 1 };
+    m.pipe(&path, 9, CAPPED, bark, |v, _| 0.0145 * (1.0 - 0.72 * v));
+    let size = 0.128f32;
+    let tag = (dice.bits() & 1023) as u16;
+    comb(m, &path[2..], size, tag, 0.16, &mut dice);
+    let n = (long / 0.150) as usize;
+    for k in 0..n {
+        let t = 0.10 + 0.80 * (k as f32 + 0.4) / n as f32;
+        let x = t * 10.0;
+        let i = (x as usize).min(9);
+        let p = path[i].lerp(path[i + 1], x - i as f32);
+        let way = (path[i + 1] - path[i]).unit();
+        for hand in [-1.0f32, 1.0] {
+            let l = long * 0.42 * (1.0 - t).powf(0.80) * dice.between(0.80, 1.12) + size * 0.55;
+            let spread = 0.80 + dice.off(0.10);
+            let s = way.cross(V3::UP).unit() * hand;
+            let d = (way * spread.cos() + s * spread.sin()).unit();
+            let droop = dice.between(0.02, 0.14);
+            let mut twig = Vec::new();
+            for q in 0..=5 {
+                let w = q as f32 / 5.0;
+                let mut r = p + d * (l * w) + way * (l * 0.22 * w * w) - V3::UP * (l * droop * w * w);
+                r.y = r.y.max(LOW + 0.018);
+                twig.push(r);
+            }
+            m.pipe(&twig, 6, CAPPED, bark, |v, _| 0.0078 * (1.0 - 0.7 * v));
+            comb(m, &twig, size * 0.94, tag, 0.16, &mut dice);
+        }
+    }
+}
+
+fn berries(m: &mut Mesh, at: V3, n: usize, seed: u64) {
+    let mut dice = Dice::new(seed);
+    let mut put: Vec<(V3, f32)> = Vec::new();
+    for _ in 0..n * 40 {
+        if put.len() >= n {
+            break;
+        }
+        let r = dice.between(0.034, 0.046);
+        let p = at + v3(dice.off(0.13), r + dice.between(0.0, 0.07), dice.off(0.11));
+        let p = v3(p.x, p.y.max(LOW + r), p.z);
+        if put.iter().any(|(q, s)| (*q - p).length() < (r + s) * 0.98) {
+            continue;
+        }
+        m.ball(p, r, Stuff { kind: BERRY, tag: put.len() as u16 });
+        put.push((p, r));
+    }
+}
+
+/// A pine cone: scales set out by the golden angle, with a little snow on those that look up.
+fn cone(m: &mut Mesh, at: V3, axis: V3, size: f32, seed: u64) {
+    let f = Frame::about(axis.unit());
+    let mut dice = Dice::new(seed);
+    let n = 110;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let a = i as f32 * 2.399_963;
+        let r = size * 0.36 * (t * 0.93 + 0.07).powf(0.45) * (1.0 - t).powf(0.55) * 1.9;
+        let y = size * (t * 1.35 - 0.55);
+        let out = f.s * a.cos() + f.t * a.sin();
+        let side = f.n.cross(out);
+        let open = lerp(0.10, 1.25, t.powf(1.3)) + dice.off(0.06);
+        let along = out * open.cos() + f.n * open.sin();
+        let up = along.cross(side).unit() * -1.0;
+        let up = if up.dot(f.n) < 0.0 { -up } else { up };
+        let long = size * 0.40 * (1.0 - 0.55 * t) * dice.between(0.9, 1.1);
+        let wide = size * 0.25 * (1.0 - 0.50 * t);
+        let root = at + f.n * y + out * (r * 0.45);
+        let tag = (dice.bits() & 255) as u16;
+        let scale = |u: f32, v: f32| -> V3 {
+            let s = (u - 0.5) * 2.0;
+            let w = wide * (0.42 + 0.58 * (v * 1.25).min(1.0)) * (1.0 - step(0.72, 1.06, v) * (0.30 + 0.70 * s * s));
+            let cup = -0.30 * s * s * wide + 0.10 * size * v * v;
+            root + along * (long * v) + side * (s * w) + up * (cup + size * 0.045 * step(0.62, 0.95, v) * (1.0 - s.abs()))
+        };
+        m.sheet(8, 7, SHEET, Stuff { kind: CONE, tag }, scale);
+        // Snow stays on the tip.
+        let tip = scale(0.5, 0.86);
+        if up.y > 0.25 && dice.unit() < 0.85 {
+            let k = size * 0.085 * (0.6 + 0.8 * dice.unit()) * (0.5 + 0.5 * up.y);
+            m.lump(tip + V3::UP * (k * 0.30), 10, 7, Stuff { kind: SNOW, tag: 1 }, |d| {
+                let q = d * (1.0 + 0.28 * noise3(d * 1.9 + V3::all(i as f32 * 3.0)));
+                side * (q.x * k * 1.35) + V3::UP * (q.y * k * 0.72) + along * (q.z * k)
+            });
+        }
+    }
+    m.lump(at + f.n * (size * 0.1), 12, 10, Stuff { kind: CONE, tag: 0 }, |d| f.out(v3(d.x * 0.20, d.z * 0.20, d.y * 0.62)) * size);
+}
+
+/// A candle in a brass dish, standing at the origin. `light` is its lamp.
+fn candle(m: &mut Mesh, light: u16, r: f32, tall: f32, seed: f32) {
+    let dish = [(0.02, 0.012), (r * 1.25, 0.010), (r * 1.46, 0.022), (r * 1.56, 0.050), (r * 1.60, 0.056), (r * 1.62, 0.050), (r * 1.52, 0.012), (r * 1.30, 0.0), (0.03, 0.0)];
+    m.turned(V3::ZERO, &dish, 96, 40, Stuff { kind: BRASS, tag: 0 }, |_, _, _, _| 0.0);
+    let h = tall;
+    let body = [
+        (r * 0.98, 0.012),
+        (r, 0.03),
+        (r, h * 0.5),
+        (r * 0.995, h - 0.030),
+        (r * 0.965, h - 0.006),
+        (r * 0.92, h),
+        (r * 0.86, h - 0.010),
+        (r * 0.76, h - 0.034),
+        (r * 0.40, h - 0.046),
+        (0.004, h - 0.048),
+    ];
+    m.turned(V3::ZERO, &body, 110, 64, Stuff { kind: WAX, tag: light }, |u, v, _, _| {
+        let a = u * TAU;
+        let q = v3(a.cos() * 1.5 + seed, v * 4.0, a.sin() * 1.5);
+        // Runs of wax down the side.
+        let run = noise3(v3(a.cos() * 3.2 + seed, 0.0, a.sin() * 3.2));
+        let drip = step(0.18, 0.55, run) * step(0.10 + 0.25 * run, 0.55, v) * step(0.66, 0.55, v);
+        r * (0.018 * fbm(q, 2) + 0.055 * drip)
+    });
+    let top = V3::UP * (h - 0.048);
+    let wick = [top, top + v3(0.002, 0.035, 0.0), top + v3(0.010, 0.066, 0.002)];
+    m.pipe(&smooth_path(&wick, 4), 7, CAPPED, Stuff { kind: COAL, tag: 1 }, |_, _| 0.0062);
+}
+
+/// A candle: its foot in the house's frame, the measure it is made in, how thick and how tall it is in that, and how
+/// bright it burns.
+#[derive(Clone, Copy)]
+struct Candle {
+    at: V3,
+    size: f32,
+    r: f32,
+    tall: f32,
+    bright: f32,
+}
+
+/// Where a place on the sill, in the globe's measure, is in the house's frame.
+const fn on_sill(x: f32, z: f32) -> V3 {
+    v3(x * GLOBE_R, SILL, GLOBE.z + z * GLOBE_R)
+}
+
+/// Those on the sill first, then on the mantel, and then in the ring that hangs from the beam.
+const CANDLES: [Candle; 9] = [
+    Candle { at: on_sill(-2.62, 0.10), size: GLOBE_R, r: 0.290, tall: 1.42, bright: 430.0 },
+    Candle { at: on_sill(-4.35, -1.30), size: GLOBE_R, r: 0.250, tall: 2.05, bright: 430.0 },
+    Candle { at: on_sill(5.30, -1.10), size: GLOBE_R, r: 0.270, tall: 1.62, bright: 430.0 },
+    Candle { at: v3(-0.166, FLOOR + 0.1097, -0.4175), size: 0.0100, r: 0.250, tall: 1.90, bright: 520.0 },
+    Candle { at: v3(-0.036, FLOOR + 0.1097, -0.4175), size: 0.0100, r: 0.250, tall: 1.50, bright: 520.0 },
+    Candle { at: v3(0.030, FLOOR + 0.1490, -0.226), size: 0.0085, r: 0.220, tall: 1.30, bright: 480.0 },
+    Candle { at: v3(-0.030, FLOOR + 0.1490, -0.226), size: 0.0085, r: 0.220, tall: 1.55, bright: 480.0 },
+    Candle { at: v3(0.0, FLOOR + 0.1490, -0.196), size: 0.0085, r: 0.220, tall: 1.10, bright: 480.0 },
+    Candle { at: v3(0.0, FLOOR + 0.1490, -0.256), size: 0.0085, r: 0.220, tall: 1.75, bright: 480.0 },
+];
+
+impl Candle {
+    /// The middle of its flame, and the flame's size.
+    fn flame(&self) -> (V3, f32) {
+        (self.at + v3(0.008, self.tall - 0.048 + 0.150, 0.0) * self.size, self.r * 0.36 * self.size)
+    }
+
+    fn lamp(&self) -> Lamp {
+        let (mid, size) = self.flame();
+        Lamp::ball(mid + V3::UP * (size * 0.2), size * 0.42, v3(1.0, 0.50, 0.16) * self.bright, size * 2.4, role::CANDLE)
+    }
+}
+
+/// What stands on the sill about the globe, and the sill itself, in the globe's measure and about its middle: place
+/// it at `sill_at`. The globe's stand is part of it.
+pub fn sill() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut lights = Vec::new();
+    stand(&mut m);
+    let here = Frame { s: v3(1.0, 0.0, 0.0), t: V3::UP, n: v3(0.0, 0.0, 1.0) };
+    m.block(v3(0.0, LOW - 0.17, -0.90), &here, v3(8.4, 0.17, 2.40), 0.085, Stuff { kind: TABLE, tag: 0 }, |p| p);
+    for c in &CANDLES[..3] {
+        let mut one = Mesh::new();
+        candle(&mut one, lights.len() as u16, c.r, c.tall, c.at.x * 900.0);
+        let back = sill_at();
+        add(&mut m, &one, &Pose::at(back.back(c.at)));
+        let l = c.lamp();
+        lights.push(Lamp { at: back.back(l.at), r: l.r / GLOBE_R, clear: l.clear / GLOBE_R, ..l });
+    }
+    for (k, (x, z, turn, long, lift)) in [
+        (-1.45f32, -0.42f32, 3.42f32, 1.05f32, 0.09f32),
+        (-1.42, 0.92, 3.02, 1.60, 0.06),
+        (-3.20, -0.35, 3.30, 1.90, 0.08),
+        (-4.75, -0.10, 3.05, 1.70, 0.07),
+        (-3.05, 0.90, 3.20, 1.35, 0.06),
+        (2.95, -0.85, 0.06, 1.70, 0.09),
+        (3.05, -0.15, -0.14, 1.60, 0.06),
+        (4.70, -0.40, 0.08, 1.85, 0.07),
+        (1.25, -1.45, -0.20, 1.20, 0.10),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sprig(&mut m, v3(x, LOW + 0.055 + 0.012 * (k % 3) as f32, z), turn, long, lift, 500 + k as u64);
+    }
+    berries(&mut m, v3(-1.86, LOW, 0.74), 8, 11);
+    berries(&mut m, v3(-3.55, LOW + 0.05, -0.30), 7, 12);
+    berries(&mut m, v3(3.35, LOW, -0.40), 7, 13);
+    berries(&mut m, v3(5.05, LOW + 0.05, -0.25), 8, 14);
+    desk(&mut m);
+    cone(&mut m, v3(-4.25, LOW + 0.18, 0.42), v3(0.60, 0.40, 0.62), 0.40, 22);
+    cone(&mut m, v3(3.70, LOW + 0.17, 0.45), v3(0.65, 0.35, 0.55), 0.38, 23);
+    cone(&mut m, v3(6.15, LOW + 0.19, 0.10), v3(-0.30, 0.60, 0.50), 0.42, 24);
+    for (x, z, r, up, tag) in [(-3.52f32, 0.42f32, 0.330f32, v3(-0.45, 0.62, -0.42), 11u16), (4.55, 0.42, 0.360, v3(0.52, 0.60, -0.40), 10), (-5.55, 0.25, 0.420, v3(0.30, 0.80, -0.35), 10)] {
+        let at = v3(x, LOW + r, z);
+        m.ball(at, r, Stuff { kind: BAUBLE, tag });
+        trim::cap(&mut m, at, up.unit(), r);
+    }
+    // Loose needles.
+    let mut dice = Dice::new(31);
+    for _ in 0..220 {
+        let (x, z) = (dice.off(6.5), dice.between(-2.8, 1.1));
+        if x * x + z * z < 1.30 {
+            continue;
+        }
+        let a = dice.unit() * TAU;
+        let d = v3(a.cos(), 0.0, a.sin());
+        let shade = (dice.unit() * 31.0).floor();
+        needle(&mut m, v3(x, LOW + 0.0035, z), d, v3(-a.sin(), 0.0, a.cos()), 0.082 * dice.between(0.7, 1.1), 0.0062, Stuff { kind: NEEDLE, tag: 9 }, shade);
+    }
+    treat(&mut m);
+    (m, lights)
+}
+
+/// What the bear works with when it isn't Christmas: a keyboard as broad as its two paws, and a round mouse on its cord.
+fn desk(m: &mut Mesh) {
+    let (white, black, orange) = (Stuff { kind: ENAMEL, tag: 5 }, Stuff { kind: ENAMEL, tag: 0 }, Stuff { kind: RIBBON, tag: 2 });
+    let a = 0.24f32;
+    let (n, s) = (v3(a.sin(), 0.0, a.cos()), v3(a.cos(), 0.0, -a.sin()));
+    let mid = v3(-1.68, LOW, 0.16);
+    let f = Frame { s, t: V3::UP, n };
+    let (w, d) = (0.420f32, 0.165f32);
+    m.block(mid + V3::UP * 0.034, &f, v3(w, 0.030, d), 0.024, white, |p| p);
+    m.block(mid + V3::UP * 0.062, &f, v3(w - 0.030, 0.006, d - 0.026), 0.004, black, |p| p);
+    // Four rows of keys, and the long one in the row next to the bear.
+    let (rows, count) = (4, 10);
+    let (kw, kd) = ((w - 0.034) / count as f32, (d - 0.030) / rows as f32);
+    for r in 0..rows {
+        let z = -(d - 0.030) + kd * (2 * r + 1) as f32;
+        let mut c = 0;
+        while c < count {
+            let wide = if r == 0 && c == 3 { 4 } else { 1 };
+            let x = -(w - 0.034) + kw * (2 * c + wide) as f32;
+            let look = if (r, c) == (1, 9) || (r, c) == (3, 0) { orange } else { white };
+            m.block(mid + V3::UP * 0.074 + s * x + n * z, &f, v3(kw * wide as f32 - 0.0050, 0.0120, kd - 0.0050), 0.0075, look, |p| p);
+            c += wide;
+        }
+    }
+    // The mouse: its upper half is orange, and a seam runs round it and down its middle.
+    let at = v3(-2.22, LOW, 0.30);
+    let shell = |d: V3, k: f32| v3(d.x * 0.112 * k, d.y.max(-0.12) * 0.092 * k, d.z * 0.135 * k);
+    let turn = Pose::facing(at, n, V3::UP);
+    let mut one = Mesh::new();
+    one.lump(V3::UP * 0.012, 44, 26, white, |d| shell(d, 1.0));
+    one.lump(V3::UP * 0.012, 44, 26, orange, |d| { let p = shell(d, 1.022); v3(p.x, p.y, p.z.min(-0.006)) });
+    let round: Vec<V3> = (0..=30).map(|i| i as f32 / 30.0 * PI).map(|b| V3::UP * 0.012 + shell(v3(b.cos(), b.sin(), 0.0), 1.018)).collect();
+    one.pipe(&round, 7, CAPPED, black, |_, _| 0.0052);
+    let split: Vec<V3> = (0..=16).map(|i| lerp(PI * 0.5, PI * 0.10, i as f32 / 16.0)).map(|b| V3::UP * 0.012 + shell(v3(0.0, b.sin(), b.cos()), 1.018)).collect();
+    one.pipe(&split, 7, CAPPED, black, |_, _| 0.0052);
+    add(m, &one, &turn);
+    let cord = [at - n * 0.130 + V3::UP * 0.026, at - n * 0.230 + s * 0.020 + V3::UP * 0.012, at - n * 0.330 + s * 0.120 + V3::UP * 0.010, mid - n * 0.260 - s * 0.250 + V3::UP * 0.010, mid - n * 0.235 - s * 0.090 + V3::UP * 0.014, mid - n * (d - 0.004) - s * 0.060 + V3::UP * 0.030];
+    m.pipe(&smooth_path(&cord, 8), 8, CAPPED, black, |_, _| 0.0105);
+}
+
+/// A biscuit in the plane y = 0, `half` as high as it is thick, with the outline `f`, which is less than nothing within.
+fn biscuit(m: &mut Mesh, at: &Pose, reach: f32, half: f32, tag: u16, f: impl Fn(f32, f32) -> f32) {
+    let mut one = Mesh::new();
+    let (lo, hi) = (v3(-reach, -half * 1.6, -reach), v3(reach, half * 1.8, reach));
+    blob::wrap(
+        &mut one,
+        lo,
+        hi,
+        0.0125,
+        |p| {
+            // Dough runs a little in the oven, and rises in the middle.
+            let d = f(p.x, p.z) + 0.0070 * noise3(v3(p.x * 9.0, reach, p.z * 9.0));
+            let up = half * (1.0 + 0.16 * noise3(v3(p.x * 7.0, 3.0, p.z * 7.0)) + 0.10 * noise3(v3(p.x * 23.0, 5.0, p.z * 23.0)));
+            blob::both(d, p.y.abs() - up, 0.034)
+        },
+        |_| Stuff { kind: FELT, tag },
+    );
+    add(m, &one, at);
+}
+
+/// Icing from a bag, along a line on a biscuit whose top is at `y`.
+fn icing(m: &mut Mesh, at: &Pose, y: f32, r: f32, line: &[(f32, f32)], closed: bool) {
+    let mut path: Vec<V3> = line.iter().map(|(x, z)| at.point(v3(*x, y, *z))).collect();
+    if closed {
+        path.push(path[0]);
+    }
+    let seed = line[0].0 * 90.0 + line.len() as f32;
+    m.pipe(&smooth_path(&path, 5), 8, CAPPED, Stuff { kind: FROST, tag: 0 }, |v, _| r * (1.0 + 0.16 * noise3(v3(v * 14.0 + seed, 1.0, 0.0))));
+}
+
+/// What has been put beside the globe for him who comes tonight: biscuits on an enamel plate, of which one is bitten,
+/// and a mug of cocoa with a stick of candy in it.
+fn treat(m: &mut Mesh) {
+    let (white, red) = (Stuff { kind: ENAMEL, tag: 5 }, Stuff { kind: ENAMEL, tag: 1 });
+    // Its end lies in its beginning, so that no seam shows.
+    let round = |at: V3, r: f32, y: f32| -> Vec<V3> { (0..=74).map(|i| i as f32 / 72.0 * TAU).map(|a| at + v3(a.cos() * r, y, a.sin() * r)).collect() };
+    let mid = v3(2.06, LOW, 0.05);
+    m.turned(
+        mid,
+        &round_off(&[(0.004, 0.030), (0.200, 0.030), (0.385, 0.029), (0.402, 0.002), (0.424, 0.002), (0.442, 0.036), (0.560, 0.086), (0.660, 0.122), (0.655, 0.136), (0.556, 0.106), (0.440, 0.062), (0.385, 0.052), (0.200, 0.050), (0.004, 0.050)]),
+        110,
+        70,
+        white,
+        |_, _, _, _| 0.0,
+    );
+    m.pipe(&round(mid, 0.662, 0.130), 10, CAPPED, red, |_, _| 0.0135);
+
+    // The mug.
+    let cup = v3(2.34, LOW, -0.98);
+    m.turned(
+        cup,
+        &round_off(&[(0.004, 0.020), (0.250, 0.020), (0.268, 0.002), (0.296, 0.004), (0.318, 0.040), (0.330, 0.300), (0.332, 0.600), (0.334, 0.752), (0.318, 0.756), (0.312, 0.600), (0.308, 0.300), (0.290, 0.080), (0.004, 0.070)]),
+        96,
+        80,
+        white,
+        |_, _, _, _| 0.0,
+    );
+    m.pipe(&round(cup, 0.3262, 0.757), 10, CAPPED, red, |_, _| 0.0150);
+    let out = v3(0.86, 0.0, 0.51);
+    let hold = [(0.326f32, 0.620f32), (0.420, 0.640), (0.535, 0.580), (0.570, 0.420), (0.520, 0.265), (0.415, 0.195), (0.322, 0.200)];
+    let hold: Vec<V3> = hold.iter().map(|(r, y)| cup + out * *r + V3::UP * *y).collect();
+    let side = out.cross(V3::UP);
+    let hold = smooth_path(&hold, 6);
+    let last = hold.len() - 1;
+    m.sheet(14, last, CAPPED, white, |u, v| {
+        let j = (v * last as f32 + 0.5) as usize;
+        let d = (hold[(j + 1).min(last)] - hold[j.max(1) - 1]).unit();
+        let a = u * TAU;
+        hold[j] + side * (a.cos() * 0.062) + d.cross(side) * (a.sin() * 0.026)
+    });
+    m.turned(cup, &[(0.004, 0.630), (0.150, 0.630), (0.270, 0.631), (0.300, 0.636), (0.312, 0.648)], 60, 14, Stuff { kind: LEATHER, tag: 2 }, |u, v, _, _| 0.0016 * noise3(v3(u * 9.0, v * 5.0, 1.0)));
+    let puff = Stuff { kind: FELT, tag: 23 };
+    for (x, z, tip, turn) in [(-0.085f32, 0.120f32, 0.25f32, 0.4f32), (0.115, 0.075, -0.40, 2.0), (-0.145, -0.080, 0.55, 3.9), (0.010, -0.050, 0.10, 5.0)] {
+        let up = v3(tip.sin() * turn.cos(), tip.cos(), tip.sin() * turn.sin());
+        let mut one = Mesh::new();
+        one.turned(V3::ZERO, &round_off(&[(0.004, -0.056), (0.052, -0.055), (0.076, -0.040), (0.082, 0.0), (0.076, 0.040), (0.052, 0.056), (0.004, 0.057)]), 26, 18, puff, |u, v, _, _| 0.004 * noise3(v3((u * TAU).cos() * 2.0 + turn, v * 4.0, (u * TAU).sin() * 2.0)));
+        add(m, &one, &Pose::facing(cup + v3(x, 0.662, z), up.cross(X).unit(), up));
+    }
+    // The stick of candy hooks over the far side.
+    let lean = v3(0.30, 0.0, -0.95).unit();
+    let stick: Vec<V3> = [(-0.140f32, 0.300f32), (-0.055, 0.560), (0.030, 0.830), (0.100, 1.050), (0.170, 1.180), (0.275, 1.225), (0.365, 1.160), (0.385, 1.045), (0.365, 0.975)].iter().map(|(r, y)| cup + lean * *r + V3::UP * *y + X * (-0.10 + 0.10 * *y)).collect();
+    m.pipe(&smooth_path(&stick, 8), 18, CAPPED, Stuff { kind: CANDY, tag: 0 }, |_, _| 0.0430);
+
+    // A round one, bitten, with jam in the middle. Its edge is cut in scallops.
+    let half = 0.040f32;
+    let lay = |x: f32, y: f32, z: f32, turn: f32, tip: V3| -> Pose {
+        let up = (V3::UP + tip).unit();
+        Pose::facing(mid + v3(x, y, z), v3(turn.sin(), 0.0, turn.cos()), up)
+    };
+    let at = lay(-0.215, 0.105, 0.130, 0.0, v3(-0.05, 0.0, 0.06));
+    biscuit(m, &at, 0.300, half, 30, |x, z| {
+        let a = z.atan2(x);
+        let r = (x * x + z * z).sqrt();
+        let whole = r - 0.248 - 0.012 * (a * 12.0).cos().abs();
+        let bite = [(-0.055f32, 0.268f32, 0.098f32), (-0.172, 0.205, 0.116), (-0.255, 0.088, 0.098)].iter().map(|(bx, bz, br)| ((x - bx) * (x - bx) + (z - bz) * (z - bz)).sqrt() - br).fold(9.0f32, |a, b| a.min(b));
+        blob::both(whole, -bite, 0.012)
+    });
+    m.lump(at.point(v3(0.030, half * 0.55, -0.025)), 28, 14, Stuff { kind: BERRY, tag: 0 }, |d| v3(d.x * 0.100, d.y * 0.034, d.z * 0.100) * (1.0 + 0.06 * noise3(d * 2.0)));
+    // A star with sugar along its edge.
+    let at = lay(0.225, 0.102, 0.165, 0.5, v3(0.05, 0.0, 0.05));
+    let tip = |k: usize, r: f32| {
+        let a = k as f32 / 10.0 * TAU;
+        (r * a.sin(), -r * a.cos())
+    };
+    biscuit(m, &at, 0.330, half, 30, |x, z| {
+        let p = v3(x, 0.0, z);
+        (0..5).map(|k| tip(k * 2, 0.262)).map(|(a, b)| blob::rod(p, V3::ZERO, v3(a, 0.0, b), 0.150, 0.024)).fold(9.0f32, |a, b| blob::melt(a, b, 0.016))
+    });
+    let line: Vec<(f32, f32)> = (0..10).map(|k| tip(k, if k % 2 == 0 { 0.208 } else { 0.098 })).collect();
+    icing(m, &at, half * 1.10, 0.0115, &line, true);
+    // A heart, on the two of them.
+    let at = lay(0.020, 0.182, -0.045, -0.22, v3(0.03, 0.0, 0.16));
+    biscuit(m, &at, 0.330, half, 20, |x, z| blob::rod(v3(x.abs(), 0.0, z), v3(0.112, 0.0, -0.085), v3(0.0, 0.0, 0.215), 0.138, 0.022));
+    let line: Vec<(f32, f32)> = [(0.0f32, -0.095f32), (0.052, -0.158), (0.118, -0.178), (0.186, -0.142), (0.202, -0.070), (0.160, 0.010), (0.082, 0.108), (0.0, 0.188), (-0.082, 0.108), (-0.160, 0.010), (-0.202, -0.070), (-0.186, -0.142), (-0.118, -0.178), (-0.052, -0.158)].to_vec();
+    icing(m, &at, half * 1.10, 0.0120, &line, true);
+    for (x, z) in [(0.0f32, -0.020f32), (0.075, -0.075), (-0.075, -0.075), (0.045, 0.045), (-0.045, 0.045), (0.0, 0.105)] {
+        m.lump(at.point(v3(x, half * 1.05, z)), 10, 6, Stuff { kind: FROST, tag: 0 }, |d| v3(d.x, d.y * 0.7, d.z) * 0.0165);
+    }
+
+    // And a man of gingerbread, who leans on the mug.
+    let back = 0.36f32;
+    let up = v3(0.0, back.sin(), back.cos());
+    let k = 0.86f32;
+    let foot = mid + v3(0.200, 0.075, -0.335);
+    let head = v3(-0.045, back.cos(), -back.sin()).unit();
+    let at = Pose::facing(foot + head * (0.480 * k) + up * (half * 0.9), -head, up).sized(k);
+    biscuit(m, &at, 0.520, half * 1.10, 20, |x, z| {
+        let p = v3(x.abs(), 0.0, z);
+        let flat = |x: f32, z: f32| v3(x, 0.0, z);
+        let trunk = blob::rod(p, flat(0.0, -0.085), flat(0.0, 0.110), 0.138, 0.158);
+        let arm = blob::rod(p, flat(0.050, -0.080), flat(0.330, -0.150), 0.084, 0.082);
+        let leg = blob::rod(p, flat(0.075, 0.150), flat(0.165, 0.390), 0.094, 0.092);
+        let body = blob::melt(blob::melt(trunk, arm, 0.035), leg, 0.025);
+        blob::melt(blob::ball(p, flat(0.0, -0.305), 0.170), body, 0.030)
+    });
+    let y = half * 1.22;
+    icing(m, &at, y, 0.0125, &[(-0.082, -0.268), (-0.045, -0.234), (0.0, -0.222), (0.045, -0.234), (0.082, -0.268)], false);
+    for s in [-1.0f32, 1.0] {
+        m.lump(at.point(v3(s * 0.062, y, -0.335)), 12, 8, Stuff { kind: FROST, tag: 0 }, |d| v3(d.x, d.y * 0.8, d.z) * 0.0165);
+        let wave = |a: (f32, f32), b: (f32, f32)| -> Vec<(f32, f32)> {
+            let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+            let l = (dx * dx + dz * dz).sqrt();
+            (0..=8).map(|i| (i as f32 / 8.0, if i % 2 == 0 { 0.016 } else { -0.016 })).map(|(t, w)| (s * (a.0 + dx * t - dz / l * w), a.1 + dz * t + dx / l * w)).collect()
+        };
+        icing(m, &at, y, 0.0110, &wave((0.300, -0.212), (0.330, -0.082)), false);
+        icing(m, &at, y, 0.0110, &wave((0.082, 0.366), (0.226, 0.310)), false);
+    }
+    for (i, z) in [-0.105f32, -0.015, 0.075].into_iter().enumerate() {
+        m.lump(at.point(v3(0.0, y, z)), 14, 8, Stuff { kind: BERRY, tag: 0 }, |d| v3(d.x, d.y * 0.75, d.z) * (0.0240 + 0.0004 * i as f32));
+    }
+    // Crumbs.
+    let mut dice = Dice::new(52);
+    for i in 0..30 {
+        let r = 0.0055 + 0.0140 * dice.unit().powi(3);
+        let (x, z) = if i < 12 { (-0.36 + dice.off(0.10), 0.36 + dice.off(0.08)) } else { (-0.52 + dice.off(0.36), 0.74 + dice.off(0.22)) };
+        let far = (x * x + z * z).sqrt();
+        let y = if far > 0.70 { r * 0.7 } else { 0.062 + (far - 0.44).max(0.0) * 0.32 + r * 0.6 };
+        if far > 0.60 && far < 0.72 {
+            continue;
+        }
+        let turn = dice.unit() * 9.0;
+        m.lump(mid + v3(x, y, z), 7, 5, Stuff { kind: FELT, tag: 30 }, |d| d * (r * (1.0 + 0.45 * noise3(d * 1.7 + V3::all(turn)))));
+    }
+}
+
+/// Where `sill` stands in the house's frame.
+pub fn sill_at() -> Pose {
+    Pose::at(GLOBE).sized(GLOBE_R)
+}
+
+/// The way from the globe's middle to the middle of the toy bear's head, and how far off that is.
+pub const TOY: V3 = v3(-0.6605, 0.1600, -0.7336);
+pub const TOY_FAR: f32 = 0.0290;
+/// How its body is turned.
+const TOY_TURN: f32 = 0.41;
+
+/// The toy bear behind the globe, and how it sits there on its books: turned to the window, with its head to the globe
+/// and both paws held out to it, as the bear in it holds its own to the lantern that goes up.
+pub fn toy() -> (Pose, Mood) {
+    let mood = Mood { sit: 1.0, look: 0.32, nod: 0.21, arm: 0.48, sway: 0.25, tilt: 0.15, open: 1.0, ..Mood::CALM };
+    let at = Pose::turned(V3::ZERO, TOY_TURN).sized(0.2);
+    let (head, _) = folk::gaze(at, &mood);
+    (at.moved(GLOBE + TOY * TOY_FAR - head), mood)
+}
+
+/// Old books under the toy bear, so that it can look into the globe.
+fn stack(m: &mut Mesh) {
+    let seat = toy().0.at;
+    let high = seat.y + 0.00025 - SILL;
+    let mut dice = Dice::new(41);
+    let mut y = SILL;
+    for (share, long, deep, turn, back, tag) in [(0.40f32, 0.0098f32, 0.0072f32, 0.10f32, 0.0016f32, 21u16), (0.27, 0.0090, 0.0066, -0.16, 0.0018, 9), (0.33, 0.0084, 0.0062, 0.22, 0.0014, 33)] {
+        let t = high * share * 0.5;
+        let a = TOY_TURN + turn;
+        let n = v3(a.sin(), 0.0, a.cos());
+        // Its back looks to the window. Along it runs the frame's second way.
+        let f = Frame { s: V3::UP, t: V3::UP.cross(n) * -1.0, n };
+        let mid = v3(seat.x, y + t, seat.z) - n * back;
+        let cover = Stuff { kind: BOOK, tag };
+        let thin = 0.00028f32;
+        for hand in [-1.0f32, 1.0] {
+            m.block(mid + V3::UP * (hand * (t - thin)), &f, v3(thin, long, deep), 0.00014, cover, |p| p);
+        }
+        m.block(mid + n * (deep - 0.0002), &f, v3(t, long, 0.0011), 0.0009f32.min(t * 0.6), cover, |p| p);
+        for k in [-0.62f32, -0.22, 0.22, 0.62] {
+            m.block(mid + n * (deep + 0.00055) + f.t * (k * long), &f, v3(t * 0.94, 0.00030, 0.00055), 0.00025, cover, |p| p);
+        }
+        // The leaves, in gatherings that don't quite lie true.
+        let count = 9;
+        let one = (t - thin * 2.0) / count as f32;
+        for k in 0..count {
+            let up = (k as f32 * 2.0 + 1.0) * one - (t - thin * 2.0);
+            m.slab(mid + V3::UP * up - n * (0.0003 + dice.off(0.00010)), &f, v3(one * 0.97, long - 0.00045 + dice.off(0.00008), deep - 0.00055), one * 0.35, CREAM, |p| p);
+        }
+        y += 2.0 * t;
+    }
+    // A ribbon marks a page in the lowest one.
+    let a = TOY_TURN + 0.10;
+    let (n, along) = (v3(a.sin(), 0.0, a.cos()), v3(a.cos(), 0.0, -a.sin()));
+    let from = v3(seat.x, SILL + high * 0.18, seat.z) - n * 0.0016 - along * 0.0092 + n * 0.0020;
+    let path = [from, from - along * 0.0016 - V3::UP * 0.0002, from - along * 0.0030 - V3::UP * 0.0011 + n * 0.0003, v3(from.x, SILL + 0.0002, from.z) - along * 0.0044 + n * 0.0011, v3(from.x, SILL + 0.0002, from.z) - along * 0.0075 + n * 0.0016];
+    let path = smooth_path(&path, 6);
+    let last = path.len() - 1;
+    m.sheet(3, last, SHEET, Stuff { kind: RIBBON, tag: 0 }, |u, v| path[(v * last as f32 + 0.5) as usize] + n * ((u - 0.5) * 0.0011));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The front window, in the house's frame.
+
+/// The panes, from left to right and from below: a wide one in the middle, so that nothing stands before the globe.
+const PANES: [(f32, f32, f32, f32); 6] = [
+    (-HALF, -BAR_X, SILL, BAR_Y),
+    (-BAR_X, BAR_X, SILL, BAR_Y),
+    (BAR_X, HALF, SILL, BAR_Y),
+    (-HALF, -BAR_X, BAR_Y, HEAD),
+    (-BAR_X, BAR_X, BAR_Y, HEAD),
+    (BAR_X, HALF, BAR_Y, HEAD),
+];
+/// Half as wide as the sash's own timber and its bars are.
+const RAIL: f32 = 0.0032;
+const BAR: f32 = 0.0013;
+
+/// What one sees of a pane between the timber.
+fn clear(k: usize) -> (f32, f32, f32, f32) {
+    let (x0, x1, y0, y1) = PANES[k];
+    let edge = |x: f32| if x.abs() > 0.08 { 2.0 * RAIL } else { BAR };
+    (x0 + edge(x0), x1 - edge(x1), y0 + if k < 3 { 2.0 * RAIL * 0.55 } else { BAR }, y1 - if k < 3 { BAR } else { 2.0 * RAIL })
+}
+
+/// Old glass, which is never quite flat.
+fn glass(m: &mut Mesh) {
+    for k in 0..6 {
+        let (x0, x1, y0, y1) = clear(k);
+        // Little frost on the pane before the globe.
+        let stuff = Stuff { kind: GLASS, tag: if k == 1 { 3 } else { 4 } };
+        let s = k as f32 * 9.0;
+        m.sheet(22, 22, SHEET, stuff, |u, v| {
+            let (x, y) = (lerp(x0 - 0.0008, x1 + 0.0008, u), lerp(y0 - 0.0008, y1 + 0.0008, v));
+            v3(x, y, GLASS_Z + 0.00010 * noise3(v3(x * 60.0 + s, y * 34.0, 1.0)))
+        });
+    }
+}
+
+/// A feather of frost: a stem that bends, side stems, and theirs, each a thin blade on the glass.
+fn feather(m: &mut Mesh, at: (f32, f32), turn: f32, long: f32, deep: usize, within: (f32, f32, f32, f32), dice: &mut Dice) {
+    let ice = Stuff { kind: FROST, tag: 1 };
+    let n = [15usize, 4, 2][deep.min(2)];
+    let bend = dice.off(1.3) * [1.0f32, 0.40, 0.2][deep.min(2)];
+    let mut p = at;
+    let mut a = turn;
+    let pace = long / n as f32;
+    let mut last: Option<[u32; 2]> = None;
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let wide = long * [0.010f32, 0.030, 0.060][deep.min(2)] * (1.0 - t).powf(0.7) + 0.000016;
+        let (s, c) = (a.sin(), a.cos());
+        let inside = p.0 > within.0 && p.0 < within.1 && p.1 > within.2 && p.1 < within.3;
+        if !inside {
+            break;
+        }
+        let z = GLASS_Z - 0.00016 - 0.00005 * deep as f32;
+        let tilt = dice.off(0.5);
+        let row = [
+            m.vertex(v3(p.0 - s * wide, p.1 + c * wide, z), v3(-s * 0.5, c * 0.5 + tilt * 0.2, 1.0).unit(), t, 0.0),
+            m.vertex(v3(p.0 + s * wide, p.1 - c * wide, z), v3(s * 0.5, -c * 0.5 + tilt * 0.2, 1.0).unit(), t, 1.0),
+        ];
+        if let Some(l) = last {
+            m.face(l[0], l[1], row[1], ice);
+            m.face(l[0], row[1], row[0], ice);
+        }
+        last = Some(row);
+        if deep < 2 && i > 0 {
+            let more = if deep == 0 { 2 } else { 1 };
+            for q in 0..more {
+                // Here and there one is missing.
+                if deep == 0 && dice.unit() < 0.14 {
+                    continue;
+                }
+                let back = pace * (q as f32 / more as f32);
+                let root = (p.0 - c * back, p.1 - s * back);
+                for hand in [-1.0f32, 1.0] {
+                    // Short at the root and at the tip, as the parts of a fern's leaf are.
+                    let span = if deep == 0 { 0.30 * step(-0.10, 0.30, t) } else { 0.42 };
+                    let l = long * span * (1.0 - t * 0.90).powf(0.85) * dice.between(0.75, 1.15);
+                    if l > 0.00016 {
+                        feather(m, root, a + hand * (0.98 + dice.off(0.10)), l, deep + 1, within, dice);
+                    }
+                }
+            }
+        }
+        a += bend / n as f32;
+        p = (p.0 + a.cos() * pace, p.1 + a.sin() * pace);
+    }
+}
+
+/// Feathers of frost that grow in from the corners and edges of the panes.
+fn ferns(m: &mut Mesh) {
+    let mut dice = Dice::new(1204);
+    for k in 0..6 {
+        let (x0, x1, y0, y1) = clear(k);
+        let within = (x0 - 0.0004, x1 + 0.0004, y0 - 0.0004, y1 + 0.0004);
+        let (w, h) = (x1 - x0, y1 - y0);
+        for (cx, cy, mid) in [(x0, y0, 0.25f32), (x1, y0, 0.75), (x1, y1, 1.25), (x0, y1, 1.75)] {
+            // Little of it on the pane before the globe, and that near its corners.
+            let (n, big) = if k == 1 { (4, if cy > y0 { 0.20 } else { 0.15 }) } else if cy > y0 { (4, 0.40) } else { (5, 0.52) };
+            for i in 0..n {
+                let along = dice.unit();
+                let side = i % 2 == 0;
+                let far = along * if k == 1 { 0.12 } else { 0.50 };
+                let at = if side { (cx + (0.5 * (x0 + x1) - cx) * 2.0 * far, cy) } else { (cx, cy + (0.5 * (y0 + y1) - cy) * 2.0 * far) };
+                let long = w.min(h) * big * dice.between(0.55, 1.25) * (1.0 - 0.5 * along);
+                // Away from the edge that it grows on.
+                let away = if side { if cy > y0 { 1.5 * PI } else { 0.5 * PI } } else if cx > x0 { PI } else { if cy > y0 { TAU } else { 0.0 } };
+                let turn = lerp(mid * PI, away, sat(along * 1.4)) + dice.off(0.50);
+                feather(m, at, turn, long, 0, within, &mut dice);
+            }
+        }
+    }
+}
+
+/// Snow that the lens comes close to, and how uneven it is.
+const NEAR: Stuff = Stuff { kind: SNOW, tag: 3 };
+
+fn grains(x: f32, z: f32, seed: f32) -> f32 {
+    let q = v3(x, seed, z);
+    0.00042 * noise3(q * 210.0) + 0.00020 * noise3(q * 620.0) + 0.00010 * noise3(q * 1700.0)
+}
+
+/// Snow blown into a corner that is open to the front: on a ledge from `x0` to `x1` at the height `y`, against the
+/// plane `back`, `out` deep and never less than `low` high, and `high` more at its ends, where it runs out over `long`.
+fn drift(m: &mut Mesh, x0: f32, x1: f32, y: f32, back: f32, out: f32, low: f32, high: (f32, f32), long: f32, seed: f32) {
+    let nu = (((x1 - x0) / 0.0007) as usize).clamp(24, 260);
+    // A hollow curve that ends flat, as the wind leaves it.
+    let run = |d: f32| {
+        let t = (1.0 - d / long).max(0.0);
+        t * t * (0.72 + 0.28 * t)
+    };
+    m.sheet(nu, 22, SHEET, NEAR, |u, v| {
+        let x = lerp(x0, x1, u);
+        let lump = 1.0 + 0.16 * noise3(v3(x * 170.0 + seed, 1.0, 2.0)) + 0.08 * noise3(v3(x * 560.0 + seed, 4.0, 2.0));
+        let heap = high.0 * run(x - x0) + high.1 * run(x1 - x);
+        let h = (low + heap) * lump;
+        // The higher it stands the thinner it is up there, so that it leans on the glass.
+        let a = v * PI * 0.5;
+        let deep = out * (0.80 + 0.20 * lump);
+        let t = a.sin().powf(0.80);
+        let y1 = h * (1.0 - t).powf(0.62);
+        let g = grains(x + y1, t * 0.004 + y1, seed) * sat(h / 0.0012);
+        v3(x, y + (y1 + g * (1.0 - t)).max(-0.0002), back + (deep + g * 1.4) * t)
+    });
+}
+
+/// The sash, its bars, the boards about it inside and out, and the snow on them.
+fn sash(m: &mut Mesh) {
+    let h = Spot::new(V3::ZERO, 0.0);
+    let (mid, tall) = ((SILL + HEAD) * 0.5, (HEAD - SILL) * 0.5);
+    let z = GLASS_Z;
+    let deep = 0.0030f32;
+    // The sash's own frame. Its lowest rail is low, so that it doesn't hide the globe's foot.
+    for hand in [-1.0f32, 1.0] {
+        h.block(m, v3(hand * (HALF - RAIL), mid, z), v3(RAIL, tall, deep), 0.0010, CREAM);
+    }
+    h.block(m, v3(0.0, HEAD - RAIL, z), v3(HALF, RAIL, deep), 0.0010, CREAM);
+    h.block(m, v3(0.0, SILL + RAIL * 0.55, z), v3(HALF, RAIL * 0.55, deep), 0.0009, CREAM);
+    for x in [-BAR_X, BAR_X] {
+        h.block(m, v3(x, mid, z), v3(BAR, tall - 0.001, deep * 0.86), 0.0007, CREAM);
+        h.block(m, v3(x, mid, z - deep * 0.7), v3(BAR * 0.55, tall - 0.001, deep * 0.62), 0.0005, CREAM);
+    }
+    h.block(m, v3(0.0, BAR_Y, z), v3(HALF - 0.001, BAR, deep * 0.90), 0.0007, CREAM);
+    h.block(m, v3(0.0, BAR_Y, z - deep * 0.7), v3(HALF - 0.001, BAR * 0.55, deep * 0.62), 0.0005, CREAM);
+    // The lining of the opening, through the wall.
+    let (far, near) = (INNER - 0.0005, 0.0010);
+    let (zm, zh) = ((far + near) * 0.5, (near - far) * 0.5);
+    for hand in [-1.0f32, 1.0] {
+        h.block(m, v3(hand * (HALF + 0.0016), mid, zm), v3(0.0018, tall + 0.002, zh), 0.0006, CREAM);
+    }
+    h.block(m, v3(0.0, HEAD + 0.0016, zm), v3(HALF + 0.003, 0.0018, zh), 0.0006, CREAM);
+    // The boards about it on the front: two uprights, a sill, and a small cornice.
+    for hand in [-1.0f32, 1.0] {
+        h.block(m, v3(hand * (HALF + 0.0058), mid, 0.0026), v3(0.0062, tall + 0.004, 0.0034), 0.0011, CREAM);
+        h.block(m, v3(hand * (HALF + 0.0058), mid, 0.0050), v3(0.0034, tall + 0.001, 0.0018), 0.0008, CREAM);
+    }
+    h.block(m, v3(0.0, HEAD + 0.0068, 0.0030), v3(HALF + 0.0130, 0.0058, 0.0040), 0.0011, CREAM);
+    h.block(m, v3(0.0, HEAD + 0.0140, 0.0058), v3(HALF + 0.0170, 0.0018, 0.0078), 0.0010, CREAM);
+    h.block(m, v3(0.0, HEAD + 0.0114, 0.0046), v3(HALF + 0.0148, 0.0012, 0.0058), 0.0008, CREAM);
+    h.block(m, v3(0.0, SILL - 0.0042, 0.0075), v3(HALF + 0.0165, 0.0032, 0.0110), 0.0012, CREAM);
+    h.block(m, v3(0.0, SILL - 0.0092, 0.0030), v3(HALF + 0.0105, 0.0022, 0.0042), 0.0009, CREAM);
+    // Snow on the bars, deep in the corners, and more of it on the sill.
+    for k in 0..6 {
+        let (x0, x1, y0, _) = clear(k);
+        let (low, high) = if k < 3 { (0.0006, 0.0070) } else { (0.0005, 0.0056) };
+        let lean = [(1.05f32, 0.75f32), (0.80, 1.00), (0.70, 1.15), (0.9, 0.6), (0.6, 0.9), (0.8, 1.1)][k];
+        drift(m, x0 - 0.0002, x1 + 0.0002, y0 - 0.0002, z + 0.0001, 0.0033, low, (high * lean.0, high * lean.1), if k < 3 { 0.0170 } else { 0.0125 }, k as f32 * 13.0);
+    }
+    m.sheet(520, 60, SHEET, NEAR, |u, v| {
+        let x = lerp(-HALF - 0.0155, HALF + 0.0155, u);
+        let e = x.abs() / (HALF + 0.0155);
+        let ends = (1.0 - e.powi(26)).max(0.0).sqrt();
+        let q = v3(x * 60.0, 3.0, 0.0);
+        let thick = (0.0032 + 0.0050 * e.powi(3)) * (1.0 + 0.30 * noise3(q) + 0.12 * noise3(q * 3.7)) * ends;
+        let front = 0.0172 + 0.0016 * noise3(v3(x * 90.0, 8.0, 1.0)) + 0.0006 * noise3(v3(x * 310.0, 8.0, 4.0));
+        // It lies up against the sash, all but as high as its rail, and hangs a little over the edge.
+        let rail = 0.0044 * ends;
+        let (y, zz) = if v < 0.62 {
+            let t = v / 0.62;
+            let lie = thick * (1.0 - 0.10 * t);
+            (lie + (rail - lie).max(0.0) * (1.0 - t).powi(4), lerp(z + deep * 0.4, front - 0.003, t))
+        } else {
+            let t = (v - 0.62) / 0.38 * PI * 0.72;
+            (thick * 0.90 - 0.0040 * (1.0 - t.cos()) * (0.4 + 0.6 * ends), front - 0.003 + 0.0036 * t.sin())
+        };
+        v3(x, SILL - 0.0014 + y + grains(x, zz + y, 2.0), zz)
+    });
+    drift(m, -HALF - 0.0165, HALF + 0.0165, HEAD + 0.0156, 0.0004, 0.0135, 0.0060, (0.0030, 0.0022), 0.030, 61.0);
+}
+
+/// The string of lamps about the window: its way, in the house's frame.
+fn string() -> Vec<V3> {
+    let y = SILL;
+    let mut p = vec![
+        v3(0.0240, y + 0.0009, -0.0440),
+        v3(0.0120, y + 0.0009, -0.0420),
+        v3(0.0005, y + 0.0009, -0.0465),
+        v3(-0.0080, y + 0.0009, -0.0560),
+        v3(-0.0200, y + 0.0009, -0.0580),
+        v3(-0.0310, y + 0.0009, -0.0525),
+        v3(-0.0400, y + 0.0009, -0.0440),
+        v3(-0.0550, y + 0.0009, -0.0400),
+        v3(-0.0700, y + 0.0012, -0.0330),
+        v3(-0.0790, y + 0.0040, -0.0290),
+    ];
+    // Up one side, over the top in swags from nail to nail, and down the other.
+    let (x, top) = (HALF - 0.0022, HEAD - 0.0026);
+    for i in 0..6 {
+        let t = i as f32 / 5.0;
+        p.push(v3(-x + 0.0012 * (t * 9.0).sin(), lerp(y + 0.016, top - 0.004, t), -0.0235 + 0.0022 * (t * 14.0).cos()));
+    }
+    for i in 0..5 {
+        let (a, b) = (lerp(-x, x, i as f32 / 5.0), lerp(-x, x, (i + 1) as f32 / 5.0));
+        p.push(v3(a + 0.0015, top, -0.0230));
+        p.push(v3(lerp(a, b, 0.5), top - 0.0078, -0.0215));
+    }
+    for i in 0..6 {
+        let t = i as f32 / 5.0;
+        p.push(v3(x - 0.0012 * (t * 8.0).sin(), lerp(top, y + 0.018, t), -0.0235 + 0.0020 * (t * 12.0).cos()));
+    }
+    for q in [
+        v3(0.0800, y + 0.0045, -0.0215),
+        v3(0.0700, y + 0.0012, -0.0150),
+        v3(0.0580, y + 0.0009, -0.0125),
+        v3(0.0455, y + 0.0009, -0.0165),
+        v3(0.0360, y + 0.0009, -0.0125),
+        v3(0.0265, y + 0.0009, -0.0098),
+        v3(0.0178, y + 0.0009, -0.0092),
+    ] {
+        p.push(q);
+    }
+    smooth_path(&p, 9)
+}
+
+/// The window's own lamps: small, warm, on a green wire.
+fn fairy(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let path = string();
+    let wire = Stuff { kind: WIRE, tag: 0 };
+    m.pipe(&path, 6, CAPPED, wire, |_, _| 0.00030);
+    // It comes from under the globe's stand.
+    let end = path.len() - 1;
+    let tail = [path[end - 2], path[end], v3(0.0128, SILL + 0.0008, -0.0108), v3(0.0090, SILL + 0.0006, -0.0150)];
+    m.pipe(&smooth_path(&tail, 6), 6, CAPPED, wire, |_, _| 0.00030);
+    let mut dice = Dice::new(77);
+    let whole: f32 = (1..path.len()).map(|i| (path[i] - path[i - 1]).length()).sum();
+    let count = 40;
+    let gap = whole / count as f32;
+    let (mut left, mut k) = (gap * 0.4, 0);
+    let r = 0.00125f32;
+    for i in 1..path.len() {
+        let d = path[i] - path[i - 1];
+        let l = d.length();
+        while left < l && k < count {
+            let p = path[i - 1] + d * (left / l);
+            // Those that lie on the sill lie, and the others stand off the wire, every way.
+            let low = p.y < SILL + 0.004;
+            let way = if low { v3(dice.off(1.0), 0.06, dice.off(1.0)) } else { v3(dice.off(0.7) - p.x * 6.0, dice.off(0.9) - 0.25, 0.35 + dice.off(0.5)) };
+            let way = way.unit();
+            let at = p + way * (r * 2.2);
+            let at = v3(at.x, at.y.max(SILL + r), at.z);
+            let warm = v3(1.0, 0.545, 0.165);
+            let light = lights.len() as u16;
+            m.ball(at, r, Stuff { kind: BULB, tag: light });
+            lights.push(Lamp::ball(at, r, warm * (50.0 * dice.between(0.85, 1.15)), 0.0, role::BULB).along(k as f32 / count as f32));
+            let foot = [p - way * (r * 0.5), at - way * (r * 0.72)];
+            m.pipe(&foot, 9, CAPPED, Stuff { kind: WIRE, tag: 1 }, |v, _| r * (0.62 - 0.12 * v));
+            k += 1;
+            left += gap;
+        }
+        left -= l;
+    }
+}
+
+/// Red curtains, held back at either side, and a short lace one over the top.
+fn curtains(m: &mut Mesh) {
+    for hand in [-1.0f32, 1.0] {
+        let (top, tie, foot) = (HEAD + 0.0080, 0.1290, FLOOR + 0.012);
+        m.sheet(170, 70, SHEET, Stuff { kind: CLOTH, tag: 1 }, |u, v| {
+            let y = lerp(top, foot, v);
+            // Drawn together at the tie. Above it the cloth swings in over the glass, and below it hangs free.
+            let pull = (-((y - tie) / 0.026).powi(2)).exp();
+            let up = sat((y - tie) / (top - tie));
+            let down = sat((tie - y) / (tie - foot));
+            let inner = HALF - 0.0130 - 0.0290 * up.powf(1.35) - 0.0070 * step(0.0, 0.6, down);
+            let outer = HALF + 0.0290 - 0.0080 * pull;
+            let x = lerp(outer, inner, u);
+            let deep = lerp(0.0030, 0.0012, pull);
+            let fold = (u * TAU * 8.0 + 1.1 * noise3(v3(u * 5.0, y * 13.0, hand))).sin();
+            v3(hand * x, y, INNER - 0.0062 + fold * deep + 0.0009 * noise3(v3(u * 9.0, y * 60.0, 3.0)))
+        });
+        let ring: Vec<V3> = (0..=20)
+            .map(|i| i as f32 / 20.0 * TAU)
+            .map(|a| v3(hand * (HALF + 0.0040 + 0.0185 * a.cos()), tie + 0.0012 * a.cos(), INNER - 0.0062 + 0.0050 * a.sin()))
+            .collect();
+        m.pipe(&ring, 9, CAPPED, Stuff { kind: GOLD, tag: 1 }, |_, u| 0.0011 * (1.0 + 0.15 * (u * TAU * 3.0).cos()));
+    }
+    let rod = [v3(-HALF - 0.036, HEAD + 0.0092, INNER - 0.0070), v3(HALF + 0.036, HEAD + 0.0092, INNER - 0.0070)];
+    m.pipe(&rod, 14, CAPPED, Stuff { kind: BRASS, tag: 1 }, |_, _| 0.0013);
+    for p in rod {
+        m.ball(p, 0.0026, Stuff { kind: BRASS, tag: 1 });
+    }
+    m.sheet(260, 22, SHEET, Stuff { kind: CLOTH, tag: 0 }, |u, v| {
+        let x = lerp(-HALF - 0.004, HALF + 0.004, u);
+        let k = x / 0.0085;
+        let k = (k - k.floor() - 0.5) * 2.0;
+        // Scallops along its foot.
+        let long = 0.0150 + 0.0034 * (1.0 - k * k).max(0.0).sqrt();
+        let fold = (x * 520.0 + 1.6 * noise3(v3(x * 40.0, 0.0, 5.0))).sin();
+        v3(x, HEAD + 0.0092 - v * long, INNER - 0.0048 + 0.0011 * fold * (0.4 + 0.6 * v))
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The room. Its own frame has the foot of the back wall's middle for its origin, and looks at the window.
+
+fn room() -> Spot {
+    Spot::new(v3(0.0, FLOOR, INNER - DEEP), 0.0)
+}
+
+/// Panelling along a wall from `a` to `b`, paper over it, and a moulding under the ceiling.
+fn wall(m: &mut Mesh, w: &Spot, a: f32, b: f32) {
+    let (mid, half) = ((a + b) * 0.5, (b - a) * 0.5);
+    let high = 0.070f32;
+    m.quad([w.p(a, high, 0.0), w.p(b, high, 0.0), w.p(b, TALL, 0.0), w.p(a, TALL, 0.0)], Stuff { kind: WALLPAPER, tag: 0 });
+    w.slab(m, v3(mid, high * 0.5, 0.0004), v3(half, high * 0.5, 0.0010), 0.0003, OAK);
+    w.slab(m, v3(mid, high, 0.0030), v3(half, 0.0022, 0.0042), 0.0014, OAK);
+    w.slab(m, v3(mid, high - 0.0040, 0.0020), v3(half, 0.0022, 0.0022), 0.0010, OAK);
+    w.slab(m, v3(mid, 0.0062, 0.0022), v3(half, 0.0062, 0.0024), 0.0012, OAK);
+    w.slab(m, v3(mid, TALL - 0.0036, 0.0024), v3(half, 0.0036, 0.0030), 0.0014, CREAM);
+    w.slab(m, v3(mid, TALL - 0.0094, 0.0012), v3(half, 0.0016, 0.0016), 0.0008, CREAM);
+    let n = ((b - a) / 0.034).round().max(1.0) as usize;
+    let wide = (b - a) / n as f32;
+    for i in 0..n {
+        let x = a + (i as f32 + 0.5) * wide;
+        w.slab(m, v3(x - wide * 0.5, high * 0.5, 0.0018), v3(0.0030, high * 0.5, 0.0014), 0.0008, OAK);
+        w.slab(m, v3(x, high * 0.5 + 0.002, 0.0014), v3(wide * 0.5 - 0.0062, 0.0215, 0.0014), 0.0012, OAK);
+    }
+}
+
+fn shell(m: &mut Mesh) {
+    let r = room();
+    let half = WIDE / 23.0;
+    for i in 0..23 {
+        let x = -WIDE + half * (2 * i + 1) as f32;
+        r.slab(m, v3(x, -0.0040, DEEP * 0.5), v3(half - 0.0002, 0.0040, DEEP * 0.5), 0.0004, Stuff { kind: BOARD, tag: 4 + (i * 5 % 3) as u16 });
+    }
+    // The back wall, but for the chimney's breast, and the sides.
+    wall(m, &r, -WIDE, FIRE_X - BREAST.0);
+    wall(m, &r, FIRE_X + BREAST.0, WIDE);
+    wall(m, &r.at(-WIDE, 0.0, DEEP * 0.5, 1), -DEEP * 0.5, DEEP * 0.5);
+    wall(m, &r.at(WIDE, 0.0, DEEP * 0.5, 3), -DEEP * 0.5, DEEP * 0.5);
+    // The wall with the window, from within.
+    let f = r.at(0.0, 0.0, DEEP, 2);
+    let (low, head) = (SILL - FLOOR - 0.004, HEAD - FLOOR + 0.002);
+    let x = HALF + 0.003;
+    let paper = Stuff { kind: WALLPAPER, tag: 0 };
+    for (a, b, c, d) in [(-WIDE, -x, 0.0, TALL), (x, WIDE, 0.0, TALL), (-x, x, 0.0, low), (-x, x, head, TALL)] {
+        m.quad([f.p(a, c, 0.0), f.p(b, c, 0.0), f.p(b, d, 0.0), f.p(a, d, 0.0)], paper);
+    }
+    // The ceiling: plaster between joists, and one great beam across.
+    m.quad([r.p(-WIDE, TALL, 0.0), r.p(WIDE, TALL, 0.0), r.p(WIDE, TALL, DEEP), r.p(-WIDE, TALL, DEEP)], Stuff { kind: PLASTER, tag: 1 });
+    let mut dice = Dice::new(9);
+    for i in 0..8 {
+        let x = lerp(-0.217, 0.217, i as f32 / 7.0);
+        let s = dice.unit() * 40.0;
+        m.block(r.p(x, TALL - 0.0048, DEEP * 0.5), &r.f, v3(0.0044 * dice.between(0.9, 1.1), 0.0056, DEEP * 0.5), 0.0012, BEAMS, |p| {
+            p + v3(0.0008 * noise3(v3(p.z * 20.0, s, 0.0)), 0.0005 * noise3(v3(p.z * 24.0, s, 4.0)), 0.0)
+        });
+    }
+    m.block(r.p(0.0, TALL - 0.0150, 0.262), &r.f, v3(WIDE, 0.0082, 0.0086), 0.0018, BEAMS, |p| {
+        p + v3(0.0, 0.0010 * noise3(v3(p.x * 16.0, 2.0, 0.0)), 0.0010 * noise3(v3(p.x * 18.0, 7.0, 0.0)))
+    });
+}
+
+/// Where the hearth is along the back wall, and half the width and the depth of the chimney's breast.
+const FIRE_X: f32 = -0.100;
+const BREAST: (f32, f32) = (0.080, 0.040);
+/// The fire's middle in the house's frame.
+const FIRE: V3 = v3(FIRE_X, FLOOR + 0.0310, INNER - DEEP + 0.0100);
+/// Brick under soot.
+const SOOT: Stuff = Stuff { kind: COAL, tag: 2 };
+
+fn log(m: &mut Mesh, a: V3, b: V3, r: f32, dice: &mut Dice) {
+    let seed = dice.unit() * 40.0;
+    let path: Vec<V3> = (0..=8).map(|i| a.lerp(b, i as f32 / 8.0) + V3::UP * (0.0007 * noise3(v3(i as f32 * 0.6, seed, 0.0)))).collect();
+    let tag = (dice.bits() & 255) as u16;
+    m.pipe(&path, 14, PIPE, Stuff { kind: BARK, tag: 0 }, |v, u| r * (1.0 + 0.16 * fbm(v3((u * TAU).cos() * 2.0, v * 5.0 + seed, (u * TAU).sin() * 2.0), 3)));
+    for (p, d) in [(path[0], a - b), (path[8], b - a)] {
+        crate::cabin::disc(m, p, d.unit(), r, Stuff { kind: LOG_END, tag });
+    }
+}
+
+/// A sock that hangs by its hem at `at`, its toe to the side that `hand` says.
+fn stocking(m: &mut Mesh, s: &Spot, size: f32, hand: f32, wool: u16, seed: f32) {
+    // Down the leg, round the heel, and out to the toe: each with half its width.
+    let way = [
+        (0.00f32, 0.00f32, 0.270f32),
+        (0.00, -0.25, 0.262),
+        (0.01, -0.50, 0.250),
+        (0.03, -0.72, 0.255),
+        (0.12, -0.90, 0.262),
+        (0.30, -1.00, 0.225),
+        (0.48, -1.03, 0.205),
+        (0.62, -1.02, 0.150),
+        (0.70, -1.01, 0.020),
+    ];
+    let line: Vec<V3> = way.iter().map(|w| v3(w.0, w.1, w.2)).collect();
+    let line = smooth_path(&line, 5);
+    let n = line.len() - 1;
+    m.sheet(26, n, CAPPED, Stuff { kind: FELT, tag: 20 + wool }, |u, v| {
+        let i = ((v * n as f32 + 0.5) as usize).min(n);
+        let (a, b) = (line[i.max(1) - 1], line[(i + 1).min(n)]);
+        let d = v3(b.x - a.x, b.y - a.y, 0.0).unit();
+        let side = v3(-d.y, d.x, 0.0);
+        let t = u * TAU;
+        // Not empty: there are things in it.
+        let full = 1.0 + 0.10 * noise3(v3(t.cos() + seed, v * 6.0, t.sin()));
+        let w = line[i].z * full;
+        let q = v3(line[i].x, line[i].y, 0.0) + side * (w * t.cos()) + v3(0.0, 0.0, w * 0.62 * t.sin());
+        s.p(q.x * size * hand, q.y * size, q.z * size)
+    });
+    let white = Stuff { kind: FELT, tag: 23 };
+    m.sheet(40, 14, CAPPED, white, |u, v| {
+        let (t, b) = (u * TAU, v * PI);
+        let tuft = 1.0 + 0.10 * noise3(v3(t.cos() * 5.0 + seed, v * 7.0, t.sin() * 5.0));
+        let w = 0.330 * b.sin().max(0.0).powf(0.30) * tuft;
+        s.p(w * t.cos() * size * hand, (0.05 - 0.13 * b.cos() * -1.0 - 0.10) * size, w * 0.68 * t.sin() * size)
+    });
+    let loop_: Vec<V3> = (0..=10).map(|i| i as f32 / 10.0 * TAU).map(|a| s.p((-0.18 * hand + 0.05 * a.sin()) * size, (0.16 + 0.10 * a.cos()) * size, 0.0)).collect();
+    m.pipe(&loop_, 6, CAPPED, Stuff { kind: RIBBON, tag: 1 }, |_, _| 0.022 * size);
+}
+
+/// A rope of fir, thick with needles, with berries, cones and small lamps that take their light from `light`.
+fn garland(m: &mut Mesh, path: &[V3], thick: f32, light: Option<u16>, frost: f32, dice: &mut Dice) {
+    let f = frames(path);
+    let green = Stuff { kind: NEEDLE, tag: 3 };
+    for k in 0..4 {
+        let turn = k as f32 / 4.0 * TAU;
+        let strand: Vec<V3> = path
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let a = turn + i as f32 * 0.55;
+                *p + (f[i].s * a.cos() + f[i].t * a.sin()) * (thick * 0.36)
+            })
+            .collect();
+        dress(m, &strand, thick * 0.95, thick * 0.115, 0.62, green, dice, frost);
+    }
+    let n = path.len();
+    for i in 0..n {
+        let turn = dice.unit() * TAU;
+        let out = (f[i].s * turn.cos() + f[i].t * turn.sin()) * (thick * 0.62);
+        match (i % 5, light) {
+            (0, Some(l)) => m.ball(path[i] + out, thick * 0.145, Stuff { kind: BULB, tag: l }),
+            (2, _) | (3, _) => {
+                for q in 0..3 {
+                    let off = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)) * (thick * 0.16);
+                    m.ball(path[i] + out * 0.95 + off, thick * 0.115, Stuff { kind: BERRY, tag: (i * 3 + q) as u16 });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// More small lamps in a rope of fir, on the side that `out` tells, all with the light of `light`.
+fn twinkle(m: &mut Mesh, path: &[V3], count: usize, out: V3, thick: f32, light: u16, dice: &mut Dice) {
+    let last = path.len() - 1;
+    for i in 0..count {
+        let t = (i as f32 + dice.between(0.2, 0.8)) / count as f32 * last as f32;
+        let k = (t as usize).min(last - 1);
+        let p = path[k].lerp(path[k + 1], t - k as f32);
+        let off = (out + v3(dice.off(0.9), dice.off(0.9), dice.off(0.9))).unit() * (thick * dice.between(0.62, 0.80));
+        m.ball(p + off, thick * 0.15, Stuff { kind: BULB, tag: light });
+    }
+}
+
+/// A bow of ribbon, `size` wide, flat against the plane of `s`.
+fn bow(m: &mut Mesh, s: &Spot, size: f32, stuff: Stuff) {
+    for hand in [-1.0f32, 1.0] {
+        // A loop, and a tail that hangs.
+        m.sheet(6, 26, SHEET, stuff, |u, v| {
+            let a = v * TAU;
+            let out = 0.5 * (1.0 - a.cos());
+            let w = 0.17 * (0.45 + 0.55 * (v * PI).sin()) * (u - 0.5) * 2.0;
+            s.p(hand * out * 0.52 * size, (0.20 * a.sin() * out.powf(0.4) + 0.10 * out) * size + w * size * 0.55, (0.10 + 0.13 * a.sin() + w * 0.3) * size)
+        });
+        m.sheet(6, 16, SHEET, stuff, |u, v| {
+            let w = 0.090 * (0.7 + 0.5 * v) * (u - 0.5) * 2.0;
+            let notch = if v > 0.99 { 0.06 * (1.0 - ((u - 0.5) * 2.0).abs()) } else { 0.0 };
+            s.p((hand * (0.05 + 0.26 * v + 0.03 * (v * 7.0).sin()) + w) * size, (-0.78 * v + notch) * size, (0.07 + 0.04 * (v * 6.0 + hand).sin()) * size)
+        });
+    }
+    let f = s.f;
+    m.lump(s.p(0.0, 0.0, 0.10 * size), 14, 9, stuff, |d| f.out(v3(d.x * 0.085, d.y * 0.105, d.z * 0.07)) * size);
+}
+
+/// The hearth: a breast of field stones, an arch, a beam for a mantel, and all that is on it and hangs from it.
+fn hearth(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let c = room().at(FIRE_X, 0.0, 0.0, 0);
+    let mut dice = Dice::new(88);
+    let (bw, bd) = BREAST;
+    let (hw, spring, rise, base) = (0.043f32, 0.050f32, 0.017f32, 0.010f32);
+    // The opening's edge, from the left foot over the arch to the right one, and the breast's.
+    let edge = |t: f32| -> (f32, f32) {
+        if t < 0.3 {
+            (-hw, lerp(0.0, spring, t / 0.3))
+        } else if t > 0.7 {
+            (hw, lerp(spring, 0.0, (t - 0.7) / 0.3))
+        } else {
+            let a = PI * (1.0 - (t - 0.3) / 0.4);
+            (hw * a.cos(), spring + rise * a.sin())
+        }
+    };
+    let rim = |t: f32| -> (f32, f32) {
+        if t < 0.3 {
+            (-bw, lerp(0.0, TALL, t / 0.3))
+        } else if t > 0.7 {
+            (bw, lerp(TALL, 0.0, (t - 0.7) / 0.3))
+        } else {
+            (lerp(-bw, bw, (t - 0.3) / 0.4), TALL)
+        }
+    };
+    let mortar = Stuff { kind: MORTAR, tag: 0 };
+    let front = bd - 0.0042;
+    m.sheet(60, 2, SHEET, mortar, |u, v| {
+        let (a, b) = (edge(u), rim(u));
+        c.p(lerp(a.0, b.0, v), lerp(a.1, b.1, v), front)
+    });
+    let black = Stuff { kind: STONE, tag: 7 };
+    m.sheet(60, 8, SHEET, SOOT, |u, v| {
+        let a = edge(u);
+        c.p(a.0 * (1.0 - 0.16 * v), a.1, lerp(front, -0.0150, v))
+    });
+    m.quad([c.p(-hw, 0.0, -0.0150), c.p(hw, 0.0, -0.0150), c.p(hw, spring + rise, -0.0150), c.p(-hw, spring + rise, -0.0150)], SOOT);
+    m.quad([c.p(-hw, base, front), c.p(hw, base, front), c.p(hw, base, -0.0150), c.p(-hw, base, -0.0150)], SOOT);
+    for i in 0..9 {
+        for k in 0..6 {
+            let x = -hw + 0.0072 + 0.0148 * k as f32 - 0.0074 * (i % 2) as f32;
+            if x.abs() < hw - 0.003 {
+                c.slab(m, v3(x, base + 0.0034 + 0.0066 * i as f32, -0.0148), v3(0.0069, 0.0029, 0.0013), 0.0006, SOOT);
+            }
+        }
+    }
+    for hand in [-1.0f32, 1.0] {
+        m.quad([c.p(hand * bw, 0.0, front), c.p(hand * bw, 0.0, 0.0), c.p(hand * bw, TALL, 0.0), c.p(hand * bw, TALL, front)], mortar);
+    }
+    // Field stones in courses about the arch.
+    let tall = 0.0122f32;
+    for i in 0..(TALL / tall) as usize {
+        let y = (i as f32 + 0.5) * tall;
+        let gap = if y < spring + 0.002 {
+            hw + 0.0090
+        } else {
+            let k = (y - spring) / (rise + 0.0125);
+            if k < 1.0 { (hw + 0.0090) * (1.0 - k * k).sqrt() } else { 0.0 }
+        };
+        let spans = if gap > 0.006 { vec![(-bw - 0.001, -gap), (gap, bw + 0.001)] } else { vec![(-bw - 0.001, bw + 0.001)] };
+        for (a, b) in spans {
+            let n = (((b - a) / 0.0225).round() as usize).max(1);
+            let mut cut: Vec<f32> = (0..=n).map(|k| lerp(a, b, k as f32 / n as f32)).collect();
+            for k in 1..n {
+                cut[k] += (if i % 2 == 0 { 0.0055 } else { -0.0055 }) + dice.off(0.0032);
+            }
+            for k in 0..n {
+                let half = v3((cut[k + 1] - cut[k]) * 0.5 - 0.0006, tall * 0.5 * dice.between(0.86, 0.98), 0.0058);
+                stone(m, &c, v3((cut[k] + cut[k + 1]) * 0.5, y + dice.off(0.0005), front + dice.off(0.0014)), half, &mut dice);
+            }
+        }
+        for (side, turn) in [(-1.0f32, 3u32), (1.0, 1)] {
+            let q = c.at(side * bw, y, front * 0.5, turn);
+            stone(m, &q, v3(0.0, 0.0, -0.0030), v3(front * 0.5 - 0.0008, tall * 0.46, 0.0050), &mut dice);
+        }
+    }
+    // Dressed stones up the sides of the opening and round its arch.
+    for hand in [-1.0f32, 1.0] {
+        for i in 0..4 {
+            let y = (i as f32 + 0.5) * spring / 4.0;
+            stone(m, &c, v3(hand * (hw + 0.0045), y, front + 0.0008), v3(0.0044, spring / 8.0 - 0.0005, 0.0070), &mut dice);
+        }
+    }
+    for k in 0..11 {
+        let a = PI * (k as f32 + 0.5) / 11.0;
+        let out = v3(a.cos() / hw, a.sin() / rise, 0.0).unit();
+        let key = k == 5;
+        let at = v3(hw * a.cos(), spring + rise * a.sin(), 0.0) + out * if key { 0.0062 } else { 0.0050 };
+        let f = Frame { s: c.f.out(v3(out.y, -out.x, 0.0)), t: c.f.out(out), n: c.f.n };
+        let s = Spot { at: c.p(at.x, at.y, front + 0.0012), f };
+        stone(m, &s, V3::ZERO, v3(0.0048, if key { 0.0078 } else { 0.0058 }, 0.0078), &mut dice);
+    }
+    c.block(m, v3(0.0, base * 0.5, bd + 0.0180), v3(bw + 0.008, base * 0.5, 0.0320), 0.0020, black);
+    // The grate, the logs, and what glows under them.
+    let light = lights.len() as u16;
+    let at = FIRE - room().p(FIRE_X, 0.0, 0.0);
+    // A small one for the hearth itself, and a broad one in its mouth that lights the room and nothing behind it.
+    lights.push(Lamp::ball(FIRE, 0.0100, v3(1.0, 0.36, 0.070) * 26.0, 0.0240, role::HEARTH));
+    lights.push(Lamp::pane(c.p(0.0, 0.0360, bd + 0.0010), v3(0.0320, 0.0, 0.0), v3(0.0, 0.0210, 0.0), c.f.n, v3(1.0, 0.42, 0.105) * 58.0, role::HEARTH));
+    for hand in [-1.0f32, 1.0] {
+        let x = hand * 0.0225;
+        let post = [c.p(x, base, 0.0245), c.p(x, base + 0.0090, 0.0245), c.p(x, base + 0.0190, 0.0255)];
+        m.pipe(&smooth_path(&post, 4), 9, CAPPED, IRONS, |_, _| 0.0013);
+        m.ball(c.p(x, base + 0.0212, 0.0256), 0.0026, Stuff { kind: BRASS, tag: 1 });
+        m.pipe(&[c.p(x, base + 0.0050, 0.0245), c.p(x, base + 0.0050, -0.0060)], 7, CAPPED, IRONS, |_, _| 0.0012);
+    }
+    let y = base + 0.0062;
+    for (x0, z0, x1, z1, up, r) in [
+        (-0.0290f32, 0.0150f32, 0.0280f32, 0.0125f32, 0.0036f32, 0.0046f32),
+        (-0.0270, 0.0010, 0.0290, 0.0030, 0.0036, 0.0050),
+        (-0.0250, 0.0060, 0.0230, 0.0120, 0.0115, 0.0042),
+        (0.0060, -0.0040, -0.0190, 0.0150, 0.0178, 0.0036),
+    ] {
+        log(m, c.p(x0, y + up, z0), c.p(x1, y + up + dice.off(0.002), z1), r, &mut dice);
+    }
+    for _ in 0..34 {
+        let p = c.p(dice.off(0.026), base + dice.between(0.0012, 0.0080), at.z + dice.off(0.013));
+        let (r, s) = (dice.between(0.0014, 0.0032), dice.unit() * 50.0);
+        m.lump(p, 9, 6, Stuff { kind: EMBER, tag: light }, |d| d * (r * (1.0 + 0.4 * noise3(d * 1.7 + V3::all(s)))));
+    }
+    // The mantel, hewn from one trunk, on two stones.
+    for hand in [-1.0f32, 1.0] {
+        stone(m, &c, v3(hand * (bw - 0.0085), 0.0905, bd + 0.0080), v3(0.0070, 0.0070, 0.0130), &mut dice);
+    }
+    m.block(c.p(0.0, 0.1035, bd + 0.0110), &c.f, v3(bw + 0.0090, 0.0062, 0.0215), 0.0018, OAK, |p| {
+        p + v3(0.0, 0.0007 * noise3(v3(p.x * 40.0, 1.0, p.z * 30.0)), 0.0012 * noise3(v3(p.x * 32.0, p.y * 60.0, 3.0)))
+    });
+    let top = 0.1097;
+    // Fir along the mantel's edge in three swags, with a bow at each end.
+    let z = bd + 0.0335;
+    let mut way = Vec::new();
+    for i in 0..=24 {
+        let t = i as f32 / 24.0;
+        let k = t * 3.0 - (t * 3.0).floor();
+        way.push(c.p(lerp(-bw - 0.006, bw + 0.006, t), 0.1085 - 0.0105 * 4.0 * k * (1.0 - k), z + 0.0008 * (t * 40.0).sin()));
+    }
+    let glow = lights.len() as u16;
+    lights.push(Lamp::ball(c.p(0.0, 0.112, bd + 0.050), 0.0060, v3(1.0, 0.55, 0.17) * 24.0, 0.0300, role::STILL));
+    let way = smooth_path(&way, 2);
+    garland(m, &way, 0.0068, Some(glow), 0.0, &mut dice);
+    twinkle(m, &way, 22, c.f.n - V3::UP * 0.2, 0.0068, glow, &mut dice);
+    for hand in [-1.0f32, 1.0] {
+        bow(m, &c.at(hand * (bw + 0.004), 0.1080, z + 0.0050, 0), 0.0200, Stuff { kind: RIBBON, tag: 0 });
+    }
+    for (k, (x, wool, hand)) in [(-0.0560f32, 2u16, 1.0f32), (-0.0190, 4, 1.0), (0.0190, 3, -1.0), (0.0545, 2, -1.0)].into_iter().enumerate() {
+        let s = c.at(x, 0.0930, z + 0.0055 + 0.0006 * k as f32, 0);
+        stocking(m, &s, 0.0205 * [1.0f32, 0.94, 0.86, 1.05][k], hand, wool, k as f32 * 5.0);
+    }
+    // A clock, a pair of candles, and a few cones and cards on it.
+    let k = c.at(0.030, top, bd + 0.0070, 0);
+    k.block(m, v3(0.0, 0.0016, 0.0), v3(0.0112, 0.0016, 0.0058), 0.0006, OAK);
+    k.block(m, v3(0.0, 0.0125, 0.0), v3(0.0092, 0.0100, 0.0046), 0.0012, Stuff { kind: BOARD, tag: 5 });
+    m.sheet(24, 2, SHEET, Stuff { kind: BOARD, tag: 5 }, |u, v| {
+        let a = PI * (1.0 - u);
+        k.p(0.0096 * a.cos(), 0.0220 + 0.0060 * a.sin(), lerp(-0.0046, 0.0050, v))
+    });
+    m.lump(k.p(0.0, 0.0220, 0.0), 24, 12, Stuff { kind: BOARD, tag: 5 }, |d| v3(d.x * 0.0092, d.y.max(0.0) * 0.0056, d.z.signum() * 0.0044 * d.z.abs().powf(0.2)));
+    crate::cabin::disc(m, k.p(0.0, 0.0148, 0.0051), k.f.n, 0.0066, Stuff { kind: PAINT, tag: 5 });
+    let ring: Vec<V3> = (0..=30).map(|i| i as f32 / 30.0 * TAU).map(|a| k.p(0.0068 * a.cos(), 0.0148 + 0.0068 * a.sin(), 0.0052)).collect();
+    m.pipe(&ring, 8, CAPPED, Stuff { kind: GOLD, tag: 1 }, |_, _| 0.00060);
+    for (a, long, wide) in [(-0.42f32, 0.0052f32, 0.00030f32), (-0.035, 0.0036, 0.00042)] {
+        m.pipe(&[k.p(0.0, 0.0148, 0.0055), k.p(long * a.sin(), 0.0148 + long * a.cos(), 0.0055)], 5, CAPPED, Stuff { kind: COAL, tag: 0 }, |_, _| wide);
+    }
+    m.ball(k.p(0.0, 0.0294, 0.0), 0.0014, Stuff { kind: GOLD, tag: 1 });
+    // Over it hangs a picture in a gilt frame.
+    let p = c.at(0.0, 0.1520, bd + 0.0040, 0);
+    framed(m, &p, (0.0300, 0.0215), 0.0042, 0);
+}
+
+/// A picture in a frame, half as wide and tall as `half` says.
+fn framed(m: &mut Mesh, p: &Spot, half: (f32, f32), wide: f32, tag: u16) {
+    let (w, h) = half;
+    m.quad([p.p(-w, -h, 0.0010), p.p(w, -h, 0.0010), p.p(w, h, 0.0010), p.p(-w, h, 0.0010)], Stuff { kind: CANVAS, tag });
+    let gilt = Stuff { kind: GOLD, tag: 1 };
+    for (x, y, hx, hy) in [(0.0, h + wide * 0.45, w + wide, wide * 0.55), (0.0, -h - wide * 0.45, w + wide, wide * 0.55), (-w - wide * 0.45, 0.0, wide * 0.55, h + wide * 0.4), (w + wide * 0.45, 0.0, wide * 0.55, h + wide * 0.4)] {
+        p.block(m, v3(x, y, 0.0012), v3(hx, hy, 0.0022), wide * 0.28, gilt);
+    }
+    for (x, y, hx, hy) in [(0.0, h, w, wide * 0.16), (0.0, -h, w, wide * 0.16), (-w, 0.0, wide * 0.16, h), (w, 0.0, wide * 0.16, h)] {
+        p.slab(m, v3(x, y, 0.0020), v3(hx, hy, 0.0010), wide * 0.10, gilt);
+    }
+}
+
+/// Where the tree stands on the floor.
+const TREE: (f32, f32) = (0.112, 0.150);
+
+/// A small fir with lamps, balls and a star, and presents at its foot.
+fn tree(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let r = room();
+    let foot = r.p(TREE.0, 0.0060, TREE.1);
+    let f = Fir { foot, height: 0.152, reach: 0.060, tiers: 8, boughs: 11, needle: 0.0062, thick: 1.8, dense: 0.62, snow: 0.0, fine: 0.0, seed: 61 };
+    let tips = fir::grow(m, &f);
+    let pot = [(0.0100, -0.0060), (0.0125, -0.0040), (0.0142, 0.0060), (0.0150, 0.0066), (0.0148, 0.0082), (0.0120, 0.0082)];
+    m.turned(foot, &pot, 60, 24, Stuff { kind: COPPER, tag: 0 }, |_, _, _, _| 0.0);
+    // Three large soft lamps give the light of all the small ones.
+    for (y, r, clear, k) in [(0.036f32, 0.0190f32, 0.0600f32, 2.3f32), (0.080, 0.0140, 0.0420, 2.6), (0.120, 0.0090, 0.0260, 3.2)] {
+        lights.push(Lamp::ball(foot + V3::UP * y, r, v3(1.0, 0.60, 0.22) * k, clear, role::STILL));
+    }
+    let glow = lights.len() as u16;
+    lights.push(Lamp::ball(foot + V3::UP * 0.1540, 0.0016, v3(1.0, 0.58, 0.17) * 46.0, 0.0080, role::STILL));
+    let mut dice = Dice::new(5);
+    let mut hung: Vec<(V3, f32)> = Vec::new();
+    for t in &tips {
+        if t.up > 0.94 {
+            continue;
+        }
+        let kind = dice.unit();
+        let (r, stuff) = if kind < 0.42 {
+            (0.00165f32, Stuff { kind: BULB, tag: glow })
+        } else if kind < 0.74 {
+            (lerp(0.0036, 0.0021, t.up), Stuff { kind: BAUBLE, tag: [0u16, 1, 3, 0, 1][(dice.bits() % 5) as usize] })
+        } else {
+            continue;
+        };
+        let p = if r < 0.0018 { t.at + V3::UP * 0.0010 - t.out * 0.0012 } else { t.at - t.out * 0.0024 - V3::UP * (r + 0.0008) };
+        if hung.iter().any(|(q, s)| (*q - p).length() < r + s + 0.0028) {
+            continue;
+        }
+        m.ball(p, r, stuff);
+        hung.push((p, r));
+    }
+    let mut s = 0.10f32;
+    let mut turn = 0.3f32;
+    while s < 0.93 {
+        let far = f.reach_at(s) * 0.96;
+        let x = turn * 7.0 - (turn * 7.0).floor();
+        let p = foot + v3((turn * TAU).cos() * far, s * f.height - 0.0050 * 4.0 * x * (1.0 - x), (turn * TAU).sin() * far);
+        m.ball(p, 0.00062, Stuff { kind: GOLD, tag: 0 });
+        let d = 0.0016 / (TAU * far.max(0.004));
+        turn += d;
+        s += 0.125 * d;
+    }
+    trim::star(m, lights, foot + V3::UP * (f.height + 0.0060), 0.0088, 0.0);
+    let last = lights.len() - 1;
+    lights[last].role = role::STILL;
+    // Presents.
+    for (k, (x, z, turn, size)) in [(-0.0400f32, 0.0430f32, 0.4f32, 0.36f32), (-0.0100, 0.0640, -0.3, 0.42), (0.0300, 0.0580, 0.5, 0.40), (-0.0260, 0.0720, 0.9, 0.32), (0.0560, 0.0300, -0.2, 0.44), (0.0100, 0.0820, 0.2, 0.34), (-0.0520, 0.0160, -0.5, 0.38)].into_iter().enumerate() {
+        let mut g = Mesh::new();
+        trim::gift(&mut g, k);
+        add(m, &g, &Pose::turned(r.p(TREE.0 + x, 0.0, TREE.1 + z), turn).sized(size));
+    }
+}
+
+/// A wing chair in worn leather, turned to the fire, with a plaid thrown over its arm.
+fn chair(m: &mut Mesh) {
+    let c = Spot::new(room().p(0.026, 0.0, 0.128), -2.10);
+    let shape = |p: V3| -> f32 {
+        // It is the same on both sides.
+        let p = v3(p.x.abs(), p.y, p.z);
+        let lean = (p.y - 0.036).max(0.0) * 0.20;
+        let q = v3(p.x, p.y, p.z + lean);
+        let seat = blob::block(p, v3(0.0, 0.0250, 0.0010), v3(0.0285, 0.0085, 0.0270), 0.0040);
+        let cushion = blob::block(p, v3(0.0, 0.0375, 0.0040), v3(0.0215, 0.0062, 0.0245), 0.0058);
+        let crown = 0.0012 * (q.x / 0.020).powi(2);
+        let back = blob::block(q, v3(0.0, 0.0650, -0.0215), v3(0.0250 - 0.10 * (q.y - 0.070).max(0.0), 0.0345 - crown, 0.0070), 0.0062);
+        let pad = blob::block(q, v3(0.0, 0.0660, -0.0155), v3(0.0190, 0.0270, 0.0060), 0.0058);
+        let arm = blob::block(p, v3(0.0288, 0.0420, 0.0010), v3(0.0042, 0.0110, 0.0245), 0.0038);
+        let roll = blob::rod(p, v3(0.0305, 0.0535, -0.0180), v3(0.0305, 0.0520, 0.0245), 0.0058, 0.0062);
+        let wing = blob::block(q, v3(0.0272, 0.0740, -0.0120), v3(0.0034, 0.0205 - 0.35 * (q.z + 0.012).abs(), 0.0140), 0.0033);
+        let d = blob::melt(blob::melt(seat, arm, 0.003), roll, 0.002);
+        let d = blob::melt(blob::melt(d, back, 0.004), wing, 0.005);
+        // Buttons pull the back into diamonds.
+        let (a, b) = (q.x / 0.0125, q.y / 0.0150);
+        let row = b.round();
+        let k = a - 0.5 * (row as i32 & 1) as f32;
+        let (fx, fy) = ((k - k.round()) * 0.0125, (b - row) * 0.0150);
+        let dimple = 0.0022 * (-(fx * fx + fy * fy) / (0.0026 * 0.0026)).exp();
+        blob::melt(d.min(cushion), pad + dimple, 0.0012)
+    };
+    let mut soft = Mesh::new();
+    blob::wrap(&mut soft, v3(-0.0400, 0.0140, -0.0480), v3(0.0400, 0.1040, 0.0340), 0.00105, shape, |_| Stuff { kind: LEATHER, tag: 1 });
+    add(m, &soft, &Pose { at: c.at, s: c.f.s, t: c.f.t, n: c.f.n, size: 1.0 });
+    for (x, z) in [(-0.0240f32, 0.0230f32), (0.0240, 0.0230), (-0.0230, -0.0230), (0.0230, -0.0230)] {
+        let leg = [c.p(x * 1.06, 0.0, z * 1.06), c.p(x * 1.02, 0.0070, z * 1.02), c.p(x, 0.0180, z)];
+        m.pipe(&smooth_path(&leg, 4), 10, CAPPED, Stuff { kind: BOARD, tag: 0 }, |v, _| 0.0016 + 0.0016 * v);
+    }
+    // The plaid: over the arm that is nearer the window, down both its sides, with a fringe.
+    let over = [(0.0050f32, 0.0450f32), (0.0170, 0.0452), (0.0238, 0.0480), (0.0246, 0.0545), (0.0275, 0.0598), (0.0315, 0.0612), (0.0358, 0.0590), (0.0380, 0.0530), (0.0378, 0.0420), (0.0384, 0.0300), (0.0394, 0.0190)];
+    let line: Vec<V3> = over.iter().map(|p| v3(p.0, p.1, 0.0)).collect();
+    let line = smooth_path(&line, 6);
+    let n = line.len() - 1;
+    let lie = |u: f32, v: f32| -> V3 {
+        let i = ((v * n as f32) as usize).min(n - 1);
+        let p = line[i].lerp(line[i + 1], v * n as f32 - i as f32);
+        let hang = step(0.60, 1.0, v);
+        let z = lerp(-0.0120, 0.0215, u) * (1.0 - 0.10 * hang) + 0.0030 * (v - 0.4);
+        let fold = (u * 17.0 + 1.5 * noise3(v3(u * 3.0, v * 2.0, 1.0))).sin();
+        c.p((p.x + 0.0009 + 0.0016 * hang * fold + 0.0004 * noise3(v3(u * 8.0, v * 9.0, 4.0))), p.y + 0.0010 * (1.0 - hang), z + 0.0012 * hang * fold)
+    };
+    m.sheet(60, n * 2, SHEET, Stuff { kind: PLAID, tag: 0 }, lie);
+    for i in 0..46 {
+        let u = (i as f32 + 0.5) / 46.0;
+        let p = lie(u, 1.0);
+        m.pipe(&[p, p - V3::UP * 0.0016, p - V3::UP * 0.0034 + c.f.s * (0.0004 * (i as f32 * 2.1).sin())], 4, CAPPED, Stuff { kind: FELT, tag: 23 }, |_, _| 0.00026);
+    }
+}
+
+/// A shelf of books against the right wall, a lamp on a table in the left corner, pictures, and the rug.
+fn rest(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let r = room();
+    let mut dice = Dice::new(19);
+    let rug = r.at(-0.052, 0.0, 0.180, 0);
+    m.sheet(80, 60, SHEET, Stuff { kind: RUG, tag: 0 }, |u, v| {
+        let (x, z) = (lerp(-0.098, 0.098, u), lerp(0.064, -0.064, v));
+        rug.p(x, 0.0016 + 0.0004 * noise3(v3(x * 40.0, z * 40.0, 1.0)), z)
+    });
+    for i in 0..76 {
+        for hand in [-1.0f32, 1.0] {
+            let z = lerp(-0.063, 0.063, (i as f32 + 0.5) / 76.0);
+            let p = rug.p(hand * 0.098, 0.0014, z);
+            m.pipe(&[p, p + r.f.s * (hand * 0.0024) + r.f.n * dice.off(0.0008), p + r.f.s * (hand * 0.0046) + r.f.n * dice.off(0.0014) - V3::UP * 0.0010], 4, CAPPED, Stuff { kind: FELT, tag: 23 }, |_, _| 0.00036);
+        }
+    }
+    // Books.
+    let s = r.at(WIDE, 0.0, 0.250, 3);
+    let (half, tall, deep) = (0.070f32, 0.152f32, 0.0130f32);
+    for x in [-half, half] {
+        s.slab(m, v3(x, tall * 0.5, deep), v3(0.0022, tall * 0.5, deep), 0.0007, OAK);
+    }
+    s.slab(m, v3(0.0, tall, deep + 0.001), v3(half + 0.0050, 0.0024, deep + 0.0020), 0.0010, OAK);
+    s.slab(m, v3(0.0, tall * 0.5, 0.0010), v3(half, tall * 0.5, 0.0010), 0.0004, OAK);
+    for k in 0..5 {
+        let y = 0.006 + 0.0292 * k as f32;
+        s.slab(m, v3(0.0, y, deep), v3(half, 0.0013, deep - 0.0005), 0.0005, OAK);
+        let mut x = -half + 0.0040;
+        while x < half - 0.0070 {
+            let (w, h) = (dice.between(0.0012, 0.0029), dice.between(0.0165, 0.0232));
+            if dice.unit() < 0.07 {
+                x += dice.between(0.004, 0.010);
+                continue;
+            }
+            let lean = if dice.unit() < 0.10 { 0.16 } else { dice.off(0.012) };
+            let f = Frame { s: s.d(lean.cos(), -lean.sin(), 0.0), t: s.d(lean.sin(), lean.cos(), 0.0), n: s.f.n };
+            let z = dice.between(0.0105, 0.0135);
+            m.slab(s.p(x + w, y + 0.0013 + h * 0.5, z), &f, v3(w, h * 0.5, 0.0085), 0.0005, Stuff { kind: BOOK, tag: (dice.bits() & 255) as u16 }, |p| p);
+            x += 2.0 * w + 0.0002 + lean.abs() * 0.016;
+        }
+    }
+    // The table and its lamp.
+    let t = r.at(-0.212, 0.0, 0.046, 0);
+    let leg = [(0.0095, 0.0), (0.0098, 0.0012), (0.0040, 0.0030), (0.0022, 0.0080), (0.0030, 0.0180), (0.0020, 0.0300), (0.0026, 0.0440), (0.0060, 0.0480), (0.0170, 0.0486), (0.0174, 0.0498), (0.0170, 0.0508), (0.0005, 0.0508)];
+    m.turned(t.at, &leg, 44, 60, Stuff { kind: BOARD, tag: 5 }, |_, _, _, _| 0.0);
+    let base = [(0.0056, 0.0508), (0.0060, 0.0518), (0.0030, 0.0530), (0.0044, 0.0570), (0.0052, 0.0610), (0.0036, 0.0660), (0.0012, 0.0690), (0.0010, 0.0740)];
+    m.turned(t.at, &base, 40, 40, Stuff { kind: BRASS, tag: 1 }, |_, _, _, _| 0.0);
+    let light = lights.len() as u16;
+    let mid = t.p(0.0, 0.0820, 0.0);
+    lights.push(Lamp::ball(mid, 0.0095, v3(1.0, 0.56, 0.20) * 30.0, 0.0200, role::STILL));
+    m.sheet(60, 8, PIPE, Stuff { kind: SHADE, tag: light }, |u, v| {
+        let a = u * TAU;
+        let q = 1.0 + 0.012 * (u * TAU * 26.0).cos();
+        let k = lerp(0.0165, 0.0095, v) * q;
+        mid + v3(k * a.cos(), lerp(-0.0080, 0.0115, v), -k * a.sin())
+    });
+    // Pictures, and a chest under them.
+    framed(m, &r.at(0.030, 0.1330, 0.0014, 0), (0.0150, 0.0190), 0.0030, 1);
+    framed(m, &r.at(0.076, 0.1440, 0.0014, 0), (0.0115, 0.0085), 0.0026, 2);
+    framed(m, &r.at(0.076, 0.1180, 0.0014, 0), (0.0115, 0.0100), 0.0026, 3);
+    let left = r.at(-WIDE, 0.0, 0.250, 1);
+    framed(m, &left.at(0.030, 0.1330, 0.0014, 0), (0.0260, 0.0180), 0.0038, 1);
+    let d = r.at(0.046, 0.0, 0.0160, 0);
+    d.block(m, v3(0.0, 0.0270, 0.0), v3(0.0420, 0.0220, 0.0140), 0.0014, Stuff { kind: BOARD, tag: 5 });
+    d.block(m, v3(0.0, 0.0500, 0.0010), v3(0.0445, 0.0016, 0.0165), 0.0010, Stuff { kind: BOARD, tag: 5 });
+    for i in 0..2 {
+        for j in 0..3 {
+            let (x, y) = ((i as f32 - 0.5) * 0.0400, 0.0125 + 0.0145 * j as f32);
+            d.block(m, v3(x, y, 0.0142), v3(0.0185, 0.0060, 0.0012), 0.0009, Stuff { kind: BOARD, tag: 5 });
+            for hand in [-1.0f32, 1.0] {
+                m.ball(d.p(x + hand * 0.0100, y, 0.0166), 0.0012, Stuff { kind: BRASS, tag: 1 });
+            }
+        }
+    }
+    for hand in [-1.0f32, 1.0] {
+        d.block(m, v3(hand * 0.0380, 0.0030, 0.0100), v3(0.0022, 0.0034, 0.0022), 0.0008, Stuff { kind: BOARD, tag: 5 });
+    }
+}
+
+/// Where the dolls stand on the shelf along the left wall, if the house stands at `at`: which of `folk::skater`, and its
+/// pose. They are the skaters of the village.
+pub fn dolls(at: Pose) -> Vec<(u32, Pose)> {
+    let s = room().at(-WIDE, 0.0, 0.250, 1);
+    [(-0.116f32, 0.0800f32, 0u32, 0.35f32), (-0.093, 0.0800, 2, -0.25), (-0.070, 0.1120, 5, 0.15), (-0.113, 0.1120, 3, 0.50)]
+        .into_iter()
+        .map(|(x, y, which, turn)| {
+            let way = s.d(turn.sin(), 0.0, turn.cos());
+            (which, at.of(&Pose::facing(s.p(x, y + 0.0014, 0.0105), way, V3::UP).sized(0.215)))
+        })
+        .collect()
+}
+
+/// A shelf with toys on the left wall, under a rope of fir with lamps in it.
+fn shelf(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let s = room().at(-WIDE, 0.0, 0.250, 1);
+    let mut dice = Dice::new(23);
+    let mid = -0.086f32;
+    let half = 0.0480f32;
+    for y in [0.0800f32, 0.1120] {
+        s.block(m, v3(mid, y, 0.0110), v3(half + 0.0020, 0.0014, 0.0112), 0.0007, OAK);
+        s.block(m, v3(mid, y - 0.0032, 0.0018), v3(half, 0.0020, 0.0018), 0.0006, OAK);
+        for hand in [-1.0f32, 1.0] {
+            let x = mid + hand * (half - 0.0080);
+            let arm = [s.p(x, y - 0.0130, 0.0016), s.p(x, y - 0.0085, 0.0034), s.p(x, y - 0.0040, 0.0090), s.p(x, y - 0.0018, 0.0165)];
+            m.pipe(&smooth_path(&arm, 5), 9, CAPPED, OAK, |_, _| 0.0014);
+        }
+    }
+    // Blocks, a drum, balls, and two small firs.
+    let cube = |m: &mut Mesh, x: f32, y: f32, turn: f32, size: f32, tag: u16| {
+        let f = Frame { s: s.d(turn.cos(), 0.0, -turn.sin()), t: V3::UP, n: s.d(turn.sin(), 0.0, turn.cos()) };
+        m.block(s.p(x, y + size, 0.0120), &f, V3::all(size), size * 0.16, Stuff { kind: PEG, tag }, |p| p);
+    };
+    for (x, y, turn, size, tag) in [
+        (-0.0560f32, 0.0814f32, 0.2f32, 0.0034f32, 0u16),
+        (-0.0480, 0.0814, -0.3, 0.0034, 3),
+        (-0.0522, 0.0882, 0.5, 0.0033, 1),
+        (-0.0900, 0.1134, 0.3, 0.0030, 2),
+        (-0.0960, 0.1134, -0.2, 0.0030, 0),
+    ] {
+        cube(m, x, y, turn, size, tag);
+    }
+    let drum = s.p(-0.0715, 0.0814, 0.0120);
+    let side = [(0.0001, 0.0002), (0.0066, 0.0002), (0.0070, 0.0004), (0.0070, 0.0016), (0.0064, 0.0018), (0.0064, 0.0084), (0.0070, 0.0086), (0.0070, 0.0098), (0.0066, 0.0100), (0.0062, 0.0096), (0.0001, 0.0096)];
+    m.turned(drum, &side, 60, 40, Stuff { kind: PEG, tag: 1 }, |_, _, _, _| 0.0);
+    for k in 0..12 {
+        let (a, b) = (k as f32 / 12.0 * TAU, (k as f32 + 0.5) / 12.0 * TAU);
+        let at = |a: f32, y: f32| drum + v3(0.0068 * a.cos(), y, 0.0068 * a.sin());
+        m.pipe(&[at(a, 0.0012), at(b, 0.0090)], 5, CAPPED, Stuff { kind: GOLD, tag: 1 }, |_, _| 0.00026);
+        m.pipe(&[at(b, 0.0090), at(a + TAU / 12.0, 0.0012)], 5, CAPPED, Stuff { kind: GOLD, tag: 1 }, |_, _| 0.00026);
+    }
+    m.ball(s.p(-0.0440, 0.1134 + 0.0052, 0.0125), 0.0052, Stuff { kind: BAUBLE, tag: 0 });
+    m.ball(s.p(-0.0520, 0.1134 + 0.0033, 0.0160), 0.0033, Stuff { kind: BAUBLE, tag: 1 });
+    for (x, y, tall) in [(-0.1310f32, 0.1134f32, 0.0270f32), (-0.1270, 0.0814, 0.0220)] {
+        let f = Fir { foot: s.p(x, y, 0.0110), height: tall, reach: tall * 0.36, tiers: 5, boughs: 7, needle: 0.0026, thick: 2.2, dense: 0.40, snow: 0.6, fine: 0.0, seed: 71 };
+        fir::grow(m, &f);
+    }
+    // The rope of fir over it, in swags from the corner to the window's wall.
+    let glow = lights.len() as u16;
+    lights.push(Lamp::ball(s.p(-0.085, 0.146, 0.048), 0.0080, v3(1.0, 0.56, 0.18) * 17.0, 0.0400, role::STILL));
+    let mut way = Vec::new();
+    for i in 0..=36 {
+        let t = i as f32 / 36.0;
+        let k = t * 4.0 - (t * 4.0).floor();
+        way.push(s.p(lerp(-0.205, 0.215, t), 0.1770 - 0.0150 * 4.0 * k * (1.0 - k), 0.0072 + 0.0008 * (t * 40.0).sin()));
+    }
+    let way = smooth_path(&way, 2);
+    garland(m, &way, 0.0076, Some(glow), 0.0, &mut dice);
+    twinkle(m, &way, 40, s.f.n - V3::UP * 0.3, 0.0076, glow, &mut dice);
+    for k in 1..4 {
+        bow(m, &s.at(lerp(-0.205, 0.215, k as f32 / 4.0), 0.1765, 0.0130, 0), 0.0170, Stuff { kind: RIBBON, tag: 0 });
+    }
+}
+
+/// A ring of fir that hangs from the beam by red ribbons, with four candles on it.
+fn ring(m: &mut Mesh) {
+    let mid = v3(0.0, FLOOR + 0.1460, -0.226);
+    let mut dice = Dice::new(24);
+    let way: Vec<V3> = (0..=44).map(|i| i as f32 / 44.0 * TAU).map(|a| mid + v3(0.0300 * a.cos(), 0.0006 * (a * 5.0).sin(), 0.0300 * a.sin())).collect();
+    garland(m, &way, 0.0074, None, 0.0, &mut dice);
+    let hook = v3(0.0, FLOOR + TALL - 0.0232, -0.224);
+    for k in 0..4 {
+        let a = (k as f32 + 0.5) / 4.0 * TAU;
+        let from = mid + v3(0.0300 * a.cos(), 0.0010, 0.0300 * a.sin());
+        let side = v3(-a.sin(), 0.0, a.cos());
+        m.sheet(2, 12, SHEET, Stuff { kind: RIBBON, tag: 0 }, |u, v| from.lerp(hook, v) + side * ((u - 0.5) * 0.0044 * (1.0 - 0.7 * v)) - V3::UP * (0.0020 * (v * PI).sin()));
+    }
+    m.ball(hook, 0.0019, Stuff { kind: BRASS, tag: 1 });
+}
+
+fn inside() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut lights = Vec::new();
+    shell(&mut m);
+    hearth(&mut m, &mut lights);
+    tree(&mut m, &mut lights);
+    chair(&mut m);
+    rest(&mut m, &mut lights);
+    ring(&mut m);
+    shelf(&mut m, &mut lights);
+    stack(&mut m);
+    for c in &CANDLES[3..] {
+        let mut one = Mesh::new();
+        candle(&mut one, lights.len() as u16, c.r, c.tall, c.at.x * 900.0 + c.at.z * 300.0);
+        add(&mut m, &one, &Pose::at(c.at).sized(c.size));
+        lights.push(c.lamp());
+    }
+    // What the walls and the ceiling give back of all that light, without the noise of finding it out.
+    lights.push(Lamp::pane(room().p(0.0, TALL - 0.0260, 0.250), v3(0.170, 0.0, 0.0), v3(0.0, 0.0, 0.130), -V3::UP, v3(1.0, 0.64, 0.33) * 0.58, role::STILL));
+    lights.push(Lamp::pane(room().p(0.0, 0.0900, 0.250), v3(0.170, 0.0, 0.0), v3(0.0, 0.0, 0.130), V3::UP, v3(1.0, 0.60, 0.28) * 0.46, role::STILL));
+    // The light of the sill's candles on the toy bear, as if they were as broad as a hand, that of the fire behind it,
+    // which catches in its wool, and on its face that of the little world that it looks into.
+    let head = GLOBE + TOY * TOY_FAR;
+    for (from, far, half, glow, role) in [
+        (v3(-0.52, 0.34, 0.78), 0.0210, 0.0050, v3(1.0, 0.62, 0.30) * 8.0, role::TOY),
+        (v3(-0.055, 0.57, -0.946), 0.0250, 0.0060, v3(1.0, 0.48, 0.16) * 9.0, role::HEARTH),
+        (v3(0.45, 0.55, 0.70), 0.0170, 0.0045, v3(1.0, 0.68, 0.36) * 0.60, role::TOY),
+    ] {
+        let from = from.unit();
+        let side = from.cross(V3::UP).unit();
+        lights.push(Lamp::pane(head + from * far, side * half, side.cross(from) * half, -from, glow, role));
+    }
+    (m, lights)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The outside.
+
+/// A beam between two points of a wall, hewn by hand and so never quite straight.
+fn beam(m: &mut Mesh, wall: &Spot, a: (f32, f32), b: (f32, f32), half: f32, out: f32, dice: &mut Dice) {
+    let (p, q) = (wall.p(a.0, a.1, 0.0), wall.p(b.0, b.1, 0.0));
+    let d = (q - p).unit();
+    let f = Frame { s: d, t: wall.f.n.cross(d).unit(), n: wall.f.n };
+    let seed = dice.unit() * 50.0;
+    let long = (q - p).length() * 0.5;
+    let off = wall.f.n * (out * (0.8 + 0.4 * dice.unit()));
+    // Cut into lengths, so that it has points enough to bend.
+    let n = ((long / 0.030) as usize).clamp(1, 12);
+    if n == 1 {
+        m.block((p + q) * 0.5 + off, &f, v3(long, half * dice.between(0.90, 1.10), 0.0056), 0.0013, BEAMS, |p| {
+            p + v3(0.0, 0.0008 * noise3(v3(p.x * 30.0 + seed, 0.0, 1.0)), 0.0006 * noise3(v3(p.x * 40.0 + seed, p.y * 90.0, 7.0)))
+        });
+        return;
+    }
+    let wide = half * dice.between(0.92, 1.08);
+    let sides = 12usize;
+    m.sheet(sides, n * 6, PIPE, BEAMS, |u, v| {
+        let x = lerp(-long, long, v);
+        // A square with its corners worn off.
+        let a = (u + 0.0417) * TAU;
+        let (s, c) = (a.sin(), a.cos());
+        let k = 1.0 / (s.abs().powi(9) + c.abs().powi(9)).powf(1.0 / 9.0);
+        let w = 1.0 + 0.09 * noise3(v3(x * 34.0 + seed, c * 0.8, s * 0.8));
+        let bend = 0.0011 * noise3(v3(x * 14.0 + seed, 2.0, 0.0));
+        (p + q) * 0.5 + off + f.s * x + f.t * (k * c * wide * w + bend) + f.n * (k * s * 0.0056 * w)
+    });
+}
+
+fn boards(m: &mut Mesh, d: &Spot, w: f32, h: f32, colour: Stuff) {
+    for i in 0..6 {
+        let x = lerp(-w, w, (i as f32 + 0.5) / 6.0);
+        d.block(m, v3(x, h, 0.0010), v3(w / 6.0 - 0.00016, h, 0.0040), 0.0011, colour);
+    }
+}
+
+/// The door with its wreath, its frame, a hood under snow, a lantern, and steps up to it.
+fn door(m: &mut Mesh, lights: &mut Vec<Lamp>, dice: &mut Dice) {
+    let d = Spot::new(v3(-0.222, FLOOR, 0.0025), 0.0);
+    let (w, h) = (0.0340f32, 0.0730f32);
+    boards(m, &d, w, h, RED);
+    for y in [h * 0.36, h * 1.66] {
+        d.block(m, v3(-w * 0.12, y, 0.0056), v3(w * 0.84, 0.0024, 0.0010), 0.0006, IRONS);
+        m.ball(d.p(w * 0.72, y, 0.0062), 0.0030, IRONS);
+        for i in 0..4 {
+            m.ball(d.p(lerp(-0.82, 0.45, i as f32 / 3.0) * w, y, 0.0068), 0.0010, IRONS);
+        }
+    }
+    let t = 0.0062;
+    for hand in [-1.0f32, 1.0] {
+        d.block(m, v3(hand * (w + t * 0.8), h, 0.0056), v3(t, h + t, 0.0090), 0.0016, BEAMS);
+    }
+    d.block(m, v3(0.0, 2.0 * h + t * 0.7, 0.0066), v3(w + 2.4 * t, t, 0.0105), 0.0016, BEAMS);
+    // A small pane high in the door, and a ring to knock with.
+    let lamp = lights.len() as u16;
+    let (px, py, ph) = (0.0150f32, h * 1.60, 0.0105f32);
+    m.quad([d.p(-px, py - ph, 0.0054), d.p(px, py - ph, 0.0054), d.p(px, py + ph, 0.0054), d.p(-px, py + ph, 0.0054)], Stuff { kind: PANE, tag: lamp });
+    lights.push(Lamp::pane(d.p(0.0, py, 0.0054), d.d(px, 0.0, 0.0), d.d(0.0, ph, 0.0), d.f.n, v3(1.0, 0.50, 0.155) * 9.0, role::WINDOW));
+    for (x, y, hx, hy) in [(-px, 0.0, 0.0016, ph + 0.0016), (px, 0.0, 0.0016, ph + 0.0016), (0.0, ph, px, 0.0016), (0.0, -ph, px, 0.0016), (0.0, 0.0, 0.0009, ph), (0.0, 0.0, px, 0.0009)] {
+        d.block(m, v3(x, py + y, 0.0062), v3(hx, hy, 0.0018), 0.0006, RED);
+    }
+    m.ball(d.p(w * 0.74, h * 0.92, 0.0082), 0.0030, Stuff { kind: BRASS, tag: 1 });
+    // The wreath.
+    let (cy, r) = (h * 0.98, 0.0165f32);
+    let mut way: Vec<V3> = Vec::new();
+    for i in 0..=36 {
+        let a = i as f32 / 36.0 * TAU;
+        way.push(d.p(r * a.cos(), cy + r * a.sin(), 0.0100));
+    }
+    garland(m, &way, 0.0088, None, 0.42, dice);
+    bow(m, &d.at(0.0, cy - r + 0.0010, 0.0135, 0), 0.0200, Stuff { kind: RIBBON, tag: 0 });
+    // The hood: two slopes on braces, with snow on them.
+    let hood = 2.0 * h + 0.0165;
+    let half = w + 0.0190;
+    for hand in [-1.0f32, 1.0] {
+        let (a, b) = (v3(0.0, hood + 0.0230, 0.0), v3(hand * half, hood, 0.0));
+        let along = (b - a).unit();
+        let up = v3(-along.y * hand, along.x * hand, 0.0);
+        let f = Frame { s: d.f.out(along), t: d.f.out(up), n: d.f.n };
+        m.block(d.at + d.f.out((a + b) * 0.5 + v3(0.0, 0.0, 0.0210)), &f, v3((b - a).length() * 0.5 + 0.0020, 0.0026, 0.0240), 0.0012, BEAMS, |p| p);
+        let brace = [d.p(hand * (w + 0.0110), hood - 0.0290, 0.0060), d.p(hand * (w + 0.0112), hood - 0.0130, 0.0150), d.p(hand * (w + 0.0115), hood + 0.0010, 0.0370)];
+        m.pipe(&smooth_path(&brace, 5), 8, CAPPED, BEAMS, |_, _| 0.0030);
+        d.block(m, v3(hand * (w + 0.0112), hood - 0.0010, 0.0210), v3(0.0030, 0.0030, 0.0220), 0.0010, BEAMS);
+    }
+    m.sheet(90, 34, CAPPED, CAP, |u, v| {
+        let z = v * 2.0 - 1.0;
+        let ends = (1.0 - z.abs().powi(8)).max(0.0).sqrt();
+        let (s, over) = if u < 0.75 { ((u / 0.75) * 2.0 - 1.0, 1.0) } else { (1.0 - 2.0 * (u - 0.75) / 0.25, 0.0) };
+        let s = -(s * PI * 0.5).sin();
+        let side = (1.0 - s.abs().powi(8)).max(0.0).sqrt();
+        let x = s * (half + 0.0030);
+        let y = hood + 0.0250 - 0.0230 * (x * x + 0.004 * 0.004).sqrt() / half;
+        let q = v3(x * 60.0, z * 1.6, 4.0);
+        let t = 0.0135 * (1.0 + 0.24 * noise3(q) + 0.09 * noise3(q * 3.0)) * side * ends * over;
+        d.p(x * (1.0 + 0.02 * ends), y + t, 0.0210 + z * 0.0262)
+    });
+    // Steps of stone, each with its snow, trodden in the middle.
+    for i in 0..3 {
+        let (y, z) = (-0.0075 - 0.0150 * i as f32, 0.0220 + 0.0190 * i as f32);
+        let wide = w + 0.0150 + 0.0060 * i as f32;
+        d.block(m, v3(0.0, y - 0.0040, z * 0.5 + 0.0060), v3(wide, 0.0110, z * 0.5 + 0.0070), 0.0022, Stuff { kind: STONE, tag: 3 + 9 * i as u16 });
+        let y0 = FLOOR + y + 0.0066;
+        let (zb, zf) = (d.at.z + z - 0.0080, d.at.z + z + 0.0135);
+        m.sheet(70, 14, SHEET, CAP, |u, v| {
+            let x = (u * 2.0 - 1.0) * (wide + 0.001);
+            let e = (x / wide).abs();
+            let trod = step(0.62, 0.30, e + 0.10 * noise3(v3(x * 90.0, v * 3.0, i as f32)));
+            let t = (0.0052 - 0.0040 * trod) * (1.0 + 0.3 * noise3(v3(x * 80.0, v * 4.0, 3.0 + i as f32))) * (1.0 - e.powi(12)).max(0.0).sqrt();
+            let a = v * PI * 0.5;
+            v3(d.at.x + x, y0 + t * a.cos().max(0.0).powf(0.35), lerp(zb, zf, a.sin()))
+        });
+    }
+    for x in [-0.1660f32, 0.1660] {
+        let l = Spot::new(v3(x, FLOOR + 0.1130, 0.0190), 0.0);
+        let arm = [l.p(0.0, 0.0165, -0.0170), l.p(0.0, 0.0205, -0.0060), l.p(0.0, 0.0165, 0.0)];
+        m.pipe(&smooth_path(&arm, 6), 8, CAPPED, IRONS, |_, _| 0.0011);
+        crate::cabin::lantern(m, lights, &l, 0.0062, 120.0);
+    }
+}
+
+/// Shutters with hearts cut into them, folded back on either side of the window.
+fn shutters(m: &mut Mesh) {
+    let (mid, tall) = ((SILL + HEAD) * 0.5, (HEAD - SILL) * 0.5 + 0.003);
+    let h = Spot::new(V3::ZERO, 0.0);
+    for hand in [-1.0f32, 1.0] {
+        let (x, w) = (hand * 0.1272, 0.0236f32);
+        for i in 0..4 {
+            let at = x + lerp(-w, w, (i as f32 + 0.5) / 4.0);
+            h.block(m, v3(at, mid, 0.0072), v3(w / 4.0 - 0.00015, tall, 0.0018), 0.0008, GREEN);
+        }
+        for y in [mid - tall * 0.70, mid + tall * 0.70] {
+            h.block(m, v3(x, y, 0.0100), v3(w - 0.0012, 0.0040, 0.0014), 0.0008, GREEN);
+            h.block(m, v3(x - hand * (w * 0.55), y, 0.0116), v3(w * 0.42, 0.0013, 0.0006), 0.0004, IRONS);
+        }
+        // The heart: laid on, for there is only wall behind.
+        m.sheet(40, 6, SHEET, CREAM, |u, v| {
+            let a = u * TAU;
+            let k = v * 0.00046;
+            let hx = 16.0 * a.sin().powi(3);
+            let hy = 13.0 * a.cos() - 5.0 * (2.0 * a).cos() - 2.0 * (3.0 * a).cos() - (4.0 * a).cos();
+            v3(x + hx * k, mid + 0.004 + hy * k, 0.0098 - 0.0006 * v.powi(6))
+        });
+        let s = h.at(x, mid + tall, 0.0085, 0);
+        pillow(m, &s, v3(0.0, 0.0022, 0.0002), v3(w + 0.0012, 0.0058, 0.0040), hand * 9.0 + 20.0);
+    }
+}
+
+/// The timber and plaster of the front, up to the eaves and in the gable, with its windows.
+fn front(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let mut dice = Dice::new(12);
+    let h = Spot::new(V3::ZERO, 0.0);
+    // Plaster about the opening.
+    for (a, b, c, d) in [(-W, -HALF - 0.001, 0.0, EAVE), (HALF + 0.001, W, 0.0, EAVE), (-HALF - 0.001, HALF + 0.001, 0.0, SILL - 0.004), (-HALF - 0.001, HALF + 0.001, HEAD + 0.003, EAVE)] {
+        m.quad([h.p(a, c, 0.0), h.p(b, c, 0.0), h.p(b, d, 0.0), h.p(a, d, 0.0)], WALL);
+    }
+    // Field stones at its foot.
+    for row in 0..3 {
+        let mut x = -W - 0.002;
+        while x < W {
+            let wide = dice.between(0.018, 0.036).min(W + 0.002 - x);
+            if !(x > -0.264 && x + wide < -0.180) {
+                stone(m, &h, v3(x + wide * 0.5, 0.0070 + 0.0138 * row as f32, 0.0026 + dice.off(0.0010)), v3(wide * 0.5 - 0.0006, 0.0064, 0.0070), &mut dice);
+            }
+            x += wide;
+        }
+    }
+    let b = 0.0072f32;
+    let level = h.at(0.0, 0.0, 0.0008, 0);
+    let foot = FLOOR + 0.0052;
+    beam(m, &level, (-0.178, foot), (W, foot), b, 0.0, &mut dice);
+    beam(m, &level, (-W, foot), (-0.266, foot), b, 0.0, &mut dice);
+    beam(m, &level, (-W, EAVE - b), (W, EAVE - b), b * 1.05, 0.0006, &mut dice);
+    let rail = 0.2475f32;
+    beam(m, &level, (-W, rail), (W, rail), b * 0.86, 0.0002, &mut dice);
+    for x in [-W + b, -0.1640, 0.1640, W - b] {
+        beam(m, &level, (x, foot), (x, EAVE - b), b, 0.0010, &mut dice);
+    }
+    for (p, q) in [
+        ((-0.1050f32, SILL - 0.012), (-0.1050f32, foot)),
+        ((0.1050, SILL - 0.012), (0.1050, foot)),
+        ((0.0, SILL - 0.014), (0.0, foot)),
+        ((-0.1050, rail), (-0.1050, EAVE - b)),
+        ((0.1050, rail), (0.1050, EAVE - b)),
+        ((0.0, rail), (0.0, EAVE - b)),
+        ((-0.1600, SILL - 0.012), (-0.1080, foot)),
+        ((0.1600, SILL - 0.012), (0.1080, foot)),
+        ((-0.1600, SILL - 0.006), (0.1600, SILL - 0.006)),
+        ((-0.0980, rail), (-0.0040, EAVE - b)),
+        ((0.0980, rail), (0.0040, EAVE - b)),
+        ((-0.2940, rail), (-0.1720, EAVE - b)),
+        ((0.2940, rail), (0.1720, EAVE - b)),
+        ((0.2360, foot), (0.2360, 0.1100)),
+        ((0.1700, 0.1100), (0.2980, 0.1100)),
+        ((0.1700, foot), (0.2320, 0.1080)),
+        ((0.2980, foot), (0.2400, 0.1080)),
+    ] {
+        beam(m, &level, p, q, b * 0.76, 0.0, &mut dice);
+    }
+    window(m, lights, &h.at(0.0, 0.0, 0.0045, 0), Hole { x: 0.236, y: 0.1720, w: 0.0400, h: 0.0430 }, (3, 3), false, 8.0);
+    door(m, lights, &mut dice);
+    shutters(m);
+    // A box of fir, holly and snow under the window.
+    let y = 0.0700f32;
+    h.block(m, v3(0.0, y, 0.0190), v3(0.0800, 0.0090, 0.0115), 0.0016, RED);
+    for x in [-0.0640f32, 0.0640] {
+        h.block(m, v3(x, y - 0.0110, 0.0120), v3(0.0026, 0.0050, 0.0100), 0.0010, IRONS);
+    }
+    let green = Stuff { kind: NEEDLE, tag: 5 };
+    let bed = |x: f32, z: f32| -> f32 { 0.0064 + 0.0024 * noise3(v3(x * 70.0, z * 70.0, 2.0)) + 0.0009 * noise3(v3(x * 260.0, z * 260.0, 5.0)) };
+    m.sheet(200, 26, SHEET, CAP, |u, v| {
+        let x = lerp(-0.0806, 0.0806, u);
+        let e = (x / 0.0806).abs();
+        let ends = (1.0 - e.powi(22)).max(0.0).sqrt();
+        let z = lerp(0.0078, 0.0316, v);
+        let k = (v * 2.0 - 1.0).abs();
+        let round = (1.0 - k.powi(5)).max(0.0).sqrt();
+        v3(x, y + 0.0076 + bed(x, z) * round * ends - 0.0016 * (1.0 - round * ends), z)
+    });
+    for i in 0..86 {
+        let x = lerp(-0.0770, 0.0770, (i as f32 + dice.unit()) / 86.0);
+        let front = i % 3 != 0;
+        let z = if front { dice.between(0.0215, 0.0290) } else { dice.between(0.0100, 0.0200) };
+        let a = v3(x, y + 0.0060 + bed(x, z), z);
+        // Those in front hang over the edge, and those behind stand up a little.
+        let to = if front {
+            v3(dice.off(0.0085), dice.between(-0.0030, 0.0030), dice.between(0.0075, 0.0150))
+        } else {
+            v3(dice.off(0.0085), dice.between(0.0040, 0.0088), dice.off(0.0050))
+        };
+        let drop = if front { dice.between(0.0020, 0.0085) } else { 0.0 };
+        let tip = a + to - V3::UP * drop;
+        dress(m, &smooth_path(&[a, a + to * 0.55, tip], 3), 0.0056, 0.00066, 0.8, green, &mut dice, 0.5);
+        if i % 4 == 0 {
+            for _ in 0..3 {
+                m.ball(a + to * 0.62 + v3(dice.off(0.0016), 0.0011, dice.off(0.0016)), 0.00125, Stuff { kind: BERRY, tag: i as u16 });
+            }
+        }
+    }
+    // The gable stands out a little, on the ends of the joists.
+    let out = 0.0140f32;
+    for i in 0..=26 {
+        let x = lerp(-W + 0.010, W - 0.010, i as f32 / 26.0);
+        h.block(m, v3(x, EAVE + 0.0052, out * 0.5), v3(0.0056, 0.0058, out * 0.5 + 0.0040), 0.0012, BEAMS);
+    }
+    let g = h.at(0.0, EAVE + 0.0110, out, 0);
+    let half = W + 0.004;
+    let top = half * PITCH;
+    m.quad([g.p(-half, 0.0, 0.0), g.p(half, 0.0, 0.0), g.p(half, 0.0, -out), g.p(-half, 0.0, -out)], BEAMS);
+    let ids = [(-half, 0.0f32), (half, 0.0), (0.0, top)].map(|(x, y)| m.vertex(g.p(x, y, 0.0), g.f.n, x, y));
+    m.face(ids[0], ids[1], ids[2], WALL);
+    let at = |y: f32| (top - y) / PITCH - 0.004;
+    let g1 = g.at(0.0, 0.0, 0.0008, 0);
+    for y in [0.0070f32, 0.1300, 0.2280] {
+        beam(m, &g1, (-at(y), y), (at(y), y), b * if y < 0.01 { 1.0 } else { 0.84 }, 0.0006, &mut dice);
+    }
+    for x in [0.0f32, 0.0960, 0.1880] {
+        for hand in [-1.0f32, 1.0] {
+            if x > 0.0 || hand > 0.0 {
+                beam(m, &g1, (hand * x, 0.0070), (hand * x, 0.1300f32.min(top - x * PITCH - 0.004)), b * 0.80, 0.0008, &mut dice);
+            }
+        }
+    }
+    for hand in [-1.0f32, 1.0] {
+        beam(m, &g1, (hand * 0.2300, 0.0070), (hand * 0.1920, 0.1180), b * 0.70, 0.0, &mut dice);
+        beam(m, &g1, (hand * 0.0340, 0.1300), (hand * 0.0340, 0.2280), b * 0.74, 0.0004, &mut dice);
+        beam(m, &g1, (hand * 0.1240, 0.1300), (hand * 0.0380, 0.2220), b * 0.70, 0.0, &mut dice);
+        beam(m, &g1, (hand * 0.0400, 0.2280), (0.0, 0.3000), b * 0.66, 0.0, &mut dice);
+        beam(m, &g1, (hand * half, 0.0), (0.0, top - 0.004), b * 0.90, 0.0012, &mut dice);
+        window(m, lights, &g.at(0.0, 0.0, 0.0045, 0), Hole { x: hand * 0.0480, y: 0.0700, w: 0.0300, h: 0.0380 }, (2, 3), false, 9.0);
+        beam(m, &g1, (hand * 0.1020, 0.0070), (hand * 0.1840, 0.1240), b * 0.70, 0.0, &mut dice);
+    }
+    beam(m, &g1, (0.0, 0.2280), (0.0, top - 0.010), b * 0.74, 0.0004, &mut dice);
+    window(m, lights, &g.at(0.0, 0.0, 0.0045, 0), Hole { x: 0.0, y: 0.1790, w: 0.0225, h: 0.0270 }, (2, 2), false, 9.0);
+}
+
+/// The other walls, plainer.
+fn sides(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let mut dice = Dice::new(14);
+    let c = Spot::new(v3(0.0, 0.0, -BACK * 0.5), 0.0);
+    let b = 0.0072f32;
+    for (k, w) in [c.at(W, 0.0, 0.0, 1), c.at(0.0, 0.0, -BACK * 0.5, 2), c.at(-W, 0.0, 0.0, 3)].iter().enumerate() {
+        let half = if k == 1 { W } else { BACK * 0.5 };
+        m.quad([w.p(-half, 0.0, 0.0), w.p(half, 0.0, 0.0), w.p(half, EAVE + 0.012, 0.0), w.p(-half, EAVE + 0.012, 0.0)], WALL);
+        for row in 0..3 {
+            let mut x = -half;
+            while x < half - 0.004 {
+                let wide = dice.between(0.020, 0.040).min(half - x);
+                stone(m, w, v3(x + wide * 0.5, 0.0070 + 0.0138 * row as f32, 0.0026 + dice.off(0.0010)), v3(wide * 0.5 - 0.0006, 0.0064, 0.0070), &mut dice);
+                x += wide;
+            }
+        }
+        for y in [FLOOR + 0.0052, 0.1500, EAVE - b] {
+            beam(m, w, (-half, y), (half, y), b, 0.0008, &mut dice);
+        }
+        for i in 0..=6 {
+            let x = lerp(-half + b, half - b, i as f32 / 6.0);
+            beam(m, w, (x, FLOOR), (x, EAVE - b), b * 0.9, 0.0012, &mut dice);
+        }
+        if k != 1 {
+            for i in [-1.0f32, 1.0] {
+                window(m, lights, &w.at(0.0, 0.0, 0.0050, 0), Hole { x: i * half * 0.50, y: 0.2060, w: 0.0320, h: 0.0380 }, (3, 3), false, 8.0);
+            }
+        }
+        pillow(m, &w.at(0.0, 0.0, 0.0200, 0), v3(0.0, -0.0020, 0.0060), v3(half + 0.0200, 0.0330, 0.0420), k as f32 * 23.0);
+    }
+    let g = c.at(0.0, EAVE, -BACK * 0.5, 2);
+    let ids = [(-W, 0.0f32), (W, 0.0), (0.0, W * PITCH)].map(|(x, y)| m.vertex(g.p(x, y, 0.0), g.f.n, x, y));
+    m.face(ids[0], ids[1], ids[2], WALL);
+}
+
+/// The steep roof: rafters and carved boards at its ends, tiles that look out along the eaves, icicles, and a thick
+/// quilt of snow.
+fn roof(m: &mut Mesh) {
+    let mut dice = Dice::new(15);
+    let (zf, zb) = (0.0480f32, -BACK - 0.0260);
+    let (mid, long) = ((zf + zb) * 0.5, (zf - zb) * 0.5);
+    let (half, over) = (W + 0.004, 0.0360f32);
+    let slope = (1.0 + PITCH * PITCH).sqrt();
+    let ridge = EAVE + 0.0110 + half * PITCH;
+    let line = |s: f32, more: f32| -> (f32, f32) {
+        let x = s * (half + over + more);
+        (x, ridge + 0.0150 - PITCH * (x * x + 0.012 * 0.012).sqrt())
+    };
+    let c = Spot::new(v3(0.0, 0.0, mid), 0.0);
+    let l = (half + over) * slope;
+    for hand in [-1.0f32, 1.0] {
+        let down = v3(hand / slope, -PITCH / slope, 0.0);
+        let up = v3(hand * PITCH / slope, 1.0 / slope, 0.0);
+        let f = Frame { s: down, t: up, n: v3(0.0, 0.0, 1.0) };
+        m.block(c.at + v3(0.0, ridge + 0.0030, 0.0) + down * (l * 0.5), &f, v3(l * 0.5, 0.0046, long - 0.0030), 0.0012, BEAMS, |p| p);
+        for i in 0..5 {
+            let at = l - 0.0080 - i as f32 * 0.0165;
+            let n = (long * 2.0 / 0.0215) as usize;
+            for k in 0..n {
+                let z = lerp(-long, long, (k as f32 + 0.5 + 0.5 * (i % 2) as f32) / (n as f32 + 0.5));
+                let q = v3(0.0, ridge + 0.0096 + 0.0005 * (5 - i) as f32, z) + down * at + up * dice.off(0.0008);
+                m.slab(c.at + q, &f, v3(0.0125, 0.0021, 0.0102), 0.0014, Stuff { kind: TILE, tag: 0 }, |p| p);
+            }
+        }
+        // The boards at the ends, cut into waves below.
+        for z in [zf, zb] {
+            let n = if z > 0.0 { 420 } else { 40 };
+            for (face, side) in [(0.0036f32, 1.0f32), (-0.0036, -1.0)] {
+                m.sheet(n, 6, SHEET, BEAMS, |u, v| {
+                    let at = u * (l + 0.0030);
+                    let k = at / 0.0200;
+                    let k = (k - k.floor() - 0.5) * 2.0;
+                    let low = -0.0195 - 0.0060 * (1.0 - k * k).max(0.0).sqrt();
+                    let y = lerp(low, 0.0060, v);
+                    v3(0.0, ridge + 0.0030, z + face + side * 0.0006 * (v * PI).sin()) + down * at + up * y
+                });
+            }
+            // Its lower edge has a thickness.
+            m.sheet(n, 1, SHEET, BEAMS, |u, v| {
+                let at = u * (l + 0.0030);
+                let k = at / 0.0200;
+                let k = (k - k.floor() - 0.5) * 2.0;
+                let low = -0.0195 - 0.0060 * (1.0 - k * k).max(0.0).sqrt();
+                v3(0.0, ridge + 0.0030, z + lerp(-0.0036, 0.0036, v)) + down * at + up * low
+            });
+        }
+        // Icicles along the eaves, and fewer down the front boards.
+        for i in 0..150 {
+            let (p, len) = if i < 100 {
+                let (x, y) = line(hand, 0.0015);
+                (c.p(x, y - 0.0155, dice.between(-long, long)), 0.0070 + 0.0480 * dice.unit().powf(2.3))
+            } else {
+                let at = dice.between(0.10, 0.99) * l;
+                (v3(0.0, ridge + 0.0030, zf) + down * at - up * 0.0215, 0.0040 + 0.0260 * dice.unit().powf(2.0))
+            };
+            let path: Vec<V3> = (0..=7).map(|i| p - V3::UP * (len * i as f32 / 7.0)).collect();
+            let r = 0.0012 + len * 0.048;
+            let s = dice.unit() * 30.0;
+            m.pipe(&path, 9, CAPPED, Stuff { kind: ICICLE, tag: 0 }, |v, _| r * (1.0 - v).powf(0.8) * (1.0 + 0.22 * noise3(v3(v * 6.0, s, 0.0))));
+        }
+    }
+    m.sheet(230, 170, CAPPED, CAP, |u, v| {
+        let w = 2.0 * v - 1.0;
+        let ends = (1.0 - w.abs().powi(13)).max(0.0).sqrt();
+        let z = w * (long + 0.0085);
+        let (s, h) = if u < 0.82 {
+            let s = (((u / 0.82) * 2.0 - 1.0) * TAU * 0.25).sin();
+            (s, (1.0 - s.abs().powi(14)).max(0.0).sqrt())
+        } else {
+            (1.0 - 2.0 * (u - 0.82) / 0.18, 0.0)
+        };
+        let s = -s;
+        // It ends in an uneven line, a little up from the lowest tiles.
+        let sag = -0.0130 + 0.0130 * noise3(v3(z * 11.0 + 5.0, s * 1.5, 1.0));
+        let (x, y) = line(s, sag);
+        let q = v3(x + 7.0, y, z);
+        let t = 0.0360 * (1.0 + 0.28 * noise3(q * 8.0) + 0.12 * noise3(q * 25.0) + 0.05 * noise3(q * 70.0));
+        let lean = clamp(x / 0.036, -1.0, 1.0);
+        let up = v3(lean * PITCH / slope, 1.0 / slope, 0.0).unit();
+        c.p(x, y + 0.0030, z) + up * (t * h * ends) - V3::UP * (0.0040 * (1.0 - ends))
+    });
+    // The chimney, over the hearth.
+    let (hx, hz) = (0.0330f32, 0.0270f32);
+    let s = Spot::new(v3(SMOKE.x, 0.0, SMOKE.z), 0.0);
+    let (low, top) = (EAVE + 0.120, SMOKE.y - 0.020);
+    s.slab(m, v3(0.0, (low + top) * 0.5, 0.0), v3(hx - 0.0040, (top - low) * 0.5, hz - 0.0040), 0.002, Stuff { kind: MORTAR, tag: 0 });
+    let tall = 0.0136f32;
+    for i in 0..((top - low) / tall) as usize {
+        let y = low + (i as f32 + 0.5) * tall;
+        for side in 0..4u32 {
+            let q = s.at(0.0, y, 0.0, side);
+            let (wide, out) = if side % 2 == 0 { (hx, hz) } else { (hz, hx) };
+            let a = (if (i as u32 + side) % 2 == 0 { -0.30 } else { 0.22 }) + dice.off(0.08);
+            let b = a + 0.62 + dice.off(0.08);
+            for (a, b) in [(-1.0, a), (a, b.min(0.86)), (b.min(0.86), 1.0)] {
+                stone(m, &q, v3((a + b) * 0.5 * wide, 0.0, out - 0.0040 + dice.off(0.0012)), v3((b - a) * 0.5 * wide - 0.0007, tall * 0.46, 0.0058), &mut dice);
+            }
+        }
+    }
+    s.block(m, v3(0.0, top + 0.0036, 0.0), v3(hx + 0.0056, 0.0050, hz + 0.0056), 0.0018, Stuff { kind: STONE, tag: 7 });
+    for a in [-1.0f32, 1.0] {
+        let q = s.p(a * 0.0150, top + 0.0080, 0.0);
+        let path = [q, q + V3::UP * 0.0090, q + V3::UP * 0.0200];
+        m.pipe(&path, 18, PIPE, Stuff { kind: TILE, tag: 1 }, |v, _| 0.0072 - 0.0010 * v);
+        m.pipe(&path, 18, PIPE, Stuff { kind: COAL, tag: 0 }, |_, _| 0.0052);
+    }
+    pillow(m, &s, v3(0.0, top + 0.0080, hz * 0.50), v3(hx + 0.0056, 0.0140, hz * 0.56), 3.3);
+}
+
+/// A string of lamps under the snow of the gable, hung in shallow swags from its boards.
+fn gable_lights(m: &mut Mesh, lights: &mut Vec<Lamp>) {
+    let (half, over) = (W + 0.004, 0.0360f32);
+    let slope = (1.0 + PITCH * PITCH).sqrt();
+    let ridge = EAVE + 0.0110 + half * PITCH;
+    let l = (half + over) * slope;
+    let r = 0.0026f32;
+    let mut dice = Dice::new(29);
+    let (nails, per) = (9usize, 4usize);
+    let mut path = Vec::new();
+    for hand in [-1.0f32, 1.0] {
+        let down = v3(hand / slope, -PITCH / slope, 0.0);
+        let mut way = Vec::new();
+        for i in 0..=nails * per {
+            let t = i as f32 / (nails * per) as f32;
+            let k = t * nails as f32 - (t * nails as f32).floor();
+            let sag = 0.0085 * 4.0 * k * (1.0 - k);
+            way.push(v3(0.0, ridge - 0.0235 - sag, 0.0545) + down * (l * lerp(0.012, 0.985, t)));
+        }
+        if hand < 0.0 {
+            way.reverse();
+        }
+        path.extend(way);
+    }
+    m.pipe(&smooth_path(&path, 3), 5, CAPPED, Stuff { kind: WIRE, tag: 0 }, |_, _| 0.00060);
+    let n = path.len();
+    for (k, p) in path.iter().enumerate() {
+        if k % 2 == 1 {
+            continue;
+        }
+        let at = *p - V3::UP * (r * 1.9);
+        m.ball(at, r, Stuff { kind: BULB, tag: lights.len() as u16 });
+        lights.push(Lamp::ball(at, r, v3(1.0, 0.545, 0.165) * (48.0 * dice.between(0.85, 1.15)), 0.0, role::BULB).along(k as f32 / n as f32));
+        m.pipe(&[*p + V3::UP * (r * 0.3), at + V3::UP * (r * 0.70)], 8, CAPPED, Stuff { kind: WIRE, tag: 1 }, |v, _| r * (0.62 - 0.12 * v));
+    }
+}
+
+/// The snow at the foot of the front, blown up against it on either side of the steps.
+fn banks(m: &mut Mesh) {
+    let mut one = |a: f32, b: f32, high: f32, seed: f32, ends: (f32, f32)| {
+        m.sheet(((b - a) / 0.0022) as usize, 60, SHEET, CAP, |u, v| {
+            let x = lerp(a, b, u);
+            let e = step(0.0, ends.0, x - a) * step(0.0, ends.1, b - x);
+            let far = 0.190 * (1.0 + 0.30 * noise3(v3(x * 9.0 + seed, 0.0, 2.0)));
+            let z = 0.0040 + far * v;
+            // High enough for the stones' upper edge, which would show through it in splinters.
+            let h = high * (1.0 + 0.20 * noise3(v3(x * 13.0 + seed, 1.0, 1.0)) + 0.06 * noise3(v3(x * 37.0 + seed, 3.0, 1.0))) * lerp(0.10, 1.0, e);
+            // Steep at the wall, with a lip where the wind has turned, and then a long tail.
+            let y = h * (0.78 * (1.0 - v).powi(5) + 0.22 * (1.0 - v).powi(2)) + 0.0034 * (1.0 - v) * noise3(v3(x * 24.0 + seed, z * 24.0, 5.0));
+            let y = y + 0.0009 * noise3(v3(x * 95.0, z * 95.0, seed)) + 0.0004 * noise3(v3(x * 300.0, z * 300.0, seed));
+            v3(x, y - 0.0085 * v.powi(3), z)
+        });
+    };
+    one(-0.420, -0.262, 0.0600, 4.0, (0.080, 0.016));
+    one(-0.181, 0.420, 0.0610, 11.0, (0.016, 0.090));
+}
+
+fn outside() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut lights = Vec::new();
+    sash(&mut m);
+    ferns(&mut m);
+    fairy(&mut m, &mut lights);
+    curtains(&mut m);
+    front(&mut m, &mut lights);
+    sides(&mut m, &mut lights);
+    roof(&mut m);
+    gable_lights(&mut m, &mut lights);
+    banks(&mut m);
+    (m, lights)
+}
+
+/// All of the house that stands still, in its own frame: each with its lamps, and whether it is thin, so that it
+/// casts no shadow. `sill`, `flames` and the toy bear go with it.
+pub fn meshes() -> Vec<(Mesh, Vec<Lamp>, bool)> {
+    let mut panes = Mesh::new();
+    glass(&mut panes);
+    let mut made: Vec<(Mesh, Vec<Lamp>, bool)> = Vec::new();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(outside);
+        let b = scope.spawn(inside);
+        for j in [a, b] {
+            let (m, l) = j.join().expect("the house is built");
+            made.push((m, l, false));
+        }
+    });
+    made.push((panes, Vec::new(), true));
+    made
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What burns.
+
+/// Tongues of fire on the hearth: where each stands on the logs, how tall it is, and which model it is.
+const TONGUES: [(f32, f32, f32, f32, u32); 13] = [
+    (-0.0185, 0.0090, 0.0170, 0.0235, 0),
+    (-0.0105, 0.0125, 0.0150, 0.0310, 1),
+    (-0.0020, 0.0100, 0.0185, 0.0395, 2),
+    (0.0070, 0.0135, 0.0155, 0.0330, 0),
+    (0.0150, 0.0085, 0.0165, 0.0265, 1),
+    (0.0215, 0.0115, 0.0140, 0.0165, 2),
+    (-0.0240, 0.0040, 0.0130, 0.0160, 1),
+    (-0.0070, 0.0020, 0.0150, 0.0340, 0),
+    (0.0040, 0.0030, 0.0190, 0.0370, 1),
+    (0.0120, 0.0015, 0.0150, 0.0270, 2),
+    (-0.0145, 0.0160, 0.0095, 0.0150, 2),
+    (0.0015, 0.0180, 0.0100, 0.0170, 0),
+    (0.0130, 0.0170, 0.0090, 0.0140, 1),
+];
+
+/// The flames by themselves: three kinds of tongue, one high, with their foot at the origin, and a candle's flame
+/// about its middle. Each has a lamp of its own, which only says how bright it looks: what lights the room are the
+/// lamps of the house. Place them thin.
+pub fn flame_meshes() -> Vec<(Mesh, Vec<Lamp>)> {
+    let (burn, blaze) = (Stuff { kind: FLAME, tag: 0 }, Stuff { kind: BLAZE, tag: 0 });
+    let mut out = Vec::new();
+    for k in 0..3 {
+        let mut m = Mesh::new();
+        let s = k as f32 * 11.3 + 2.0;
+        m.sheet(22, 34, CAPPED, blaze, |u, v| {
+            let a = u * TAU;
+            let w = (v.powf(0.62) * PI).sin().max(0.0).powf(0.85) * (1.0 - 0.45 * v);
+            let sway = v.powf(1.4);
+            let (x, z) = (0.20 * sway * noise3(v3(v * 2.1, s, 1.0)) * 1.8, 0.16 * sway * noise3(v3(v * 2.3, s, 8.0)) * 1.8);
+            let r = 0.165 * w * (1.0 + 0.30 * noise3(v3(a.cos() * 0.9 + s, v * 3.4, a.sin() * 0.9)));
+            v3(x + r * a.cos(), v, z - r * a.sin())
+        });
+        out.push((m, vec![Lamp::ball(v3(0.0, 0.4, 0.0), 0.05, v3(1.0, 0.42, 0.10) * 0.02, 1.2, role::HEARTH)]));
+    }
+    let mut m = Mesh::new();
+    m.sheet(36, 40, CAPPED, burn, |u, v| {
+        let a = u * TAU;
+        let w = (v * PI).sin().max(0.0).powf(0.80) * (1.0 - 0.62 * v * v) * 1.10;
+        let y = (v - 0.36) * 3.3 + 1.19;
+        v3(a.cos() * w * 0.50 + 0.16 * v * v, y * 0.78 - 0.93, -a.sin() * w * 0.50)
+    });
+    out.push((m, vec![Lamp::ball(v3(0.0, 0.2, 0.0), 0.2, v3(1.0, 0.50, 0.16) * 0.02, 2.4, role::CANDLE)]));
+    out
+}
+
+/// Where the flames are at a time, if the house stands at `at`: which of `flame_meshes`, and its pose. There are
+/// always as many, in the same order.
+pub fn flames(at: Pose, time: f32) -> Vec<(u32, Pose)> {
+    let foot = room().p(FIRE_X, 0.0, 0.0);
+    let mut out = Vec::with_capacity(TONGUES.len() + CANDLES.len());
+    for (k, (x, z, y, tall, which)) in TONGUES.into_iter().enumerate() {
+        let s = k as f32 * 7.7;
+        // It leaps, sinks back, and turns about itself.
+        let leap = 1.0 + 0.30 * noise3(v3(time * 2.3, s, 0.0)) + 0.16 * noise3(v3(time * 6.1, s, 3.0));
+        let turn = s + 1.1 * noise3(v3(time * 1.1, s, 5.0)) * PI + time * if k % 2 == 0 { 0.8 } else { -0.7 };
+        let lean = v3(0.16 * noise3(v3(time * 1.9, s, 9.0)), 1.0, 0.12 * noise3(v3(time * 1.7, s, 13.0)));
+        let p = Pose::facing(foot + v3(x, y, z), v3(turn.sin(), 0.0, turn.cos()), lean.unit());
+        out.push((which, at.of(&p.sized(tall * leap))));
+    }
+    for (k, c) in CANDLES.iter().enumerate() {
+        let (mid, size) = c.flame();
+        let s = 40.0 + k as f32 * 5.3;
+        let lean = v3(0.07 * noise3(v3(time * 1.3, s, 0.0)) + 0.02 * noise3(v3(time * 4.4, s, 2.0)), 1.0, 0.07 * noise3(v3(time * 1.2, s, 4.0)));
+        let turn = 0.6 * noise3(v3(time * 0.5, s, 7.0));
+        let k = 1.0 + 0.05 * noise3(v3(time * 2.7, s, 9.0));
+        out.push((3, at.of(&Pose::facing(mid, v3(turn.sin(), 0.0, turn.cos()), lean.unit()).sized(size * k))));
+    }
+    out
+}

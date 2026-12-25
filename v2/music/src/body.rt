@@ -1,0 +1,152 @@
+//! The wood of a violin and of its larger kin. The strings pull at the bridge, and the box answers each pitch in its own
+//! way: the air in it sings first, then the plates, a few modes that every such box has, and above them so many that only
+//! chance can tell where they lie.
+
+use crate::db;
+use crate::filter::Biquad;
+use crate::SPEED;
+use maths::Dice;
+
+/// A box, told by its size against a violin's, and by how dull it is: the larger ones have no such shine as a violin.
+pub struct Wood {
+    pub size: f64,
+    pub dull: f64,
+    pub seed: u64,
+}
+
+/// The modes that every violin has: the pitch, how sharp, how strong in decibels.
+const KNOWN: [(f64, f64, f64); 7] = [
+    (276.0, 11.0, 2.0),
+    (404.0, 20.0, -3.0),
+    (462.0, 26.0, 1.5),
+    (548.0, 24.0, 2.0),
+    (702.0, 24.0, -3.0),
+    (810.0, 24.0, -3.0),
+    (960.0, 24.0, -4.0),
+];
+
+/// How strongly the many modes answer at a pitch of a violin's, in decibels. A good one is strong below 650, holds back
+/// where a voice would be nasal, shines from two to four thousand, and lets go above.
+fn shape(f: f64) -> f64 {
+    let points = [
+        (300.0, -2.0),
+        (600.0, 0.0),
+        (900.0, -4.0),
+        (1_300.0, -5.0),
+        (1_900.0, -4.5),
+        (2_600.0, -4.5),
+        (3_400.0, -7.5),
+        (4_400.0, -13.0),
+        (6_000.0, -19.0),
+        (8_000.0, -26.0),
+        (12_000.0, -38.0),
+        (20_000.0, -54.0),
+    ];
+    if f <= points[0].0 {
+        return points[0].1;
+    }
+    for k in 1..points.len() {
+        let (a, b) = (points[k - 1], points[k]);
+        if f < b.0 {
+            return a.1 + (b.1 - a.1) * (f / a.0).ln() / (b.0 / a.0).ln();
+        }
+    }
+    -50.0
+}
+
+/// What the box gives back of one tug at the bridge.
+pub fn answer(w: &Wood) -> Vec<f64> {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(w.seed * 7 + 5);
+    let mut modes: Vec<(f64, f64, f64)> = Vec::new();
+    // Above where the known modes end, a dull box gives back less by so many decibels an octave.
+    let duller = |f: f64| -w.dull * (f / 600.0).max(1.0).log2_nearest();
+    for (f, q, a) in KNOWN {
+        let a = a + dice.off(1.5) as f64 + duller(f);
+        modes.push((f / w.size * (1.0 + dice.off(0.035) as f64), q * dice.between(0.8, 1.25) as f64, db(a)));
+    }
+    // The rest stand about 45 hertz apart in a violin.
+    let mut f = 1_080.0;
+    while f / w.size < 15_000.0 && f < 15_000.0 {
+        // Three numbers thrown together are near enough to a bell curve.
+        let u = (dice.off(1.0) + dice.off(1.0) + dice.off(1.0)) as f64 * 0.75;
+        modes.push((f / w.size, dice.between(22.0, 46.0) as f64, u * db(shape(f) + duller(f))));
+        f += 45.0 * dice.between(0.35, 1.65) as f64 * (1.0 + f / 14_000.0);
+    }
+    let n = (0.16 * w.size.min(2.2) * speed) as usize;
+    let mut out = vec![0.0f64; n];
+    for (i, (f, q, a)) in modes.iter().enumerate() {
+        if *f > speed * 0.45 {
+            continue;
+        }
+        let fall = (-3.141_592_653_589_793 * f / (q * speed)).exp();
+        let (ds, dc) = (6.283_185_307_179_586 * f / speed).sin_cos();
+        // One of the first modes swings against the next, so that between two of them they help each other.
+        let phase = if i < KNOWN.len() { 1.571 + 3.1416 * (i % 2) as f64 } else { dice.unit() as f64 * 6.283 };
+        let (mut s, mut c) = phase.sin_cos();
+        // Its height is set so that at its own pitch it gives back `a` of what it gets.
+        let k = a * 2.0 * (1.0 - fall);
+        for o in out.iter_mut() {
+            *o += s * k;
+            (c, s) = ((c * dc - s * ds) * fall, (s * dc + c * ds) * fall);
+        }
+    }
+    // It is too small to move the air at tones below its lowest.
+    for f in [0.62, 0.80] {
+        let mut floor = Biquad::high(276.0 / w.size * f, 0.75);
+        for o in out.iter_mut() {
+            *o = floor.next(*o);
+        }
+    }
+    let end = 480.min(n);
+    for i in 0..end {
+        out[n - 1 - i] *= i as f64 / end as f64;
+    }
+    out
+}
+
+/// How strongly one tone comes out.
+pub fn strength(clap: &[f64], f: f64) -> f64 {
+    let (ds, dc) = (6.283_185_307_179_586 * f / SPEED as f64).sin_cos();
+    let (mut c, mut s) = (1.0f64, 0.0f64);
+    let (mut x, mut y) = (0.0f64, 0.0f64);
+    for v in clap {
+        x += v * c;
+        y -= v * s;
+        (c, s) = (c * dc - s * ds, s * dc + c * ds);
+    }
+    (x * x + y * y).sqrt()
+}
+
+/// A board that sounds along with what is fixed to it, with its modes between `low` and `high`; each goes on for `q` of
+/// its own swings, and it answers best at `hill`.
+pub fn board(low: f64, high: f64, modes: usize, q: f64, hill: f64, seed: u64) -> Vec<f64> {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(seed * 7 + 5);
+    let n = ((q / low * 1.6).min(0.35) * speed) as usize;
+    let mut out = vec![0.0f64; n];
+    // Some of it goes straight through.
+    out[0] = 0.30;
+    for i in 0..modes {
+        let x = (i as f64 + 0.8 * dice.unit() as f64) / modes as f64;
+        // They lie closer together the higher they are.
+        let f = low * (high / low).powf(x.powf(0.80));
+        let u = (f / hill).ln();
+        let shape = 0.35 + (-u * u / 0.9).exp() * 0.9 + if i < 3 { 0.9 } else { 0.0 };
+        let a = shape * db(dice.off(7.0) as f64) * if dice.unit() < 0.5 { 1.0 } else { -1.0 };
+        let q = q * dice.between(0.6, 1.5) as f64;
+        let fall = (-3.141_592_653_589_793 * f / (q * speed)).exp();
+        let (ds, dc) = (6.283_185_307_179_586 * f / speed).sin_cos();
+        let (mut c, mut s) = (1.0f64, 0.0f64);
+        let k = a * 2.0 * (1.0 - fall);
+        for o in out.iter_mut() {
+            *o += s * k;
+            (c, s) = ((c * dc - s * ds) * fall, (s * dc + c * ds) * fall);
+        }
+    }
+    let end = 200.min(n);
+    for i in 0..end {
+        out[n - 1 - i] *= i as f64 / end as f64;
+    }
+    out
+}

@@ -1,0 +1,201 @@
+//! Steam and smoke: soft balls of vapour, each with billows of its own that go along with it, lit by the moon through
+//! what lies before them, by the sky, and by any fire or lamp near them.
+
+use crate::{haze, Air, Shot, Veil};
+use maths::{noise3, sat, V3};
+use post::rows_of;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Puff {
+    pub at: V3,
+    pub r: f32,
+    /// How much light it takes on the way through its middle: one takes two thirds.
+    pub dense: f32,
+    /// Where its billows are taken from, and how far they have turned.
+    pub seed: V3,
+    pub roll: f32,
+    /// The light on it that is neither the moon's nor the sky's.
+    pub warm: V3,
+}
+
+/// A ball that may be on a row of pixels.
+#[derive(Clone, Copy)]
+struct Near {
+    p: Puff,
+    /// From the eye to its middle.
+    v: V3,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+}
+
+/// How thick the vapour is at a spot without its billows, for the shadows in it.
+#[inline]
+fn thick(list: &[Near], p: V3) -> f32 {
+    let mut s = 0.0f32;
+    for n in list {
+        let q = p - n.v;
+        let m = q.length2() / (n.p.r * n.p.r);
+        if m < 1.0 {
+            s += n.p.dense / n.p.r * (1.0 - m) * (1.0 - m);
+        }
+    }
+    s
+}
+
+/// `x` where it is small, and never more than `most`: a cloud close to a lamp keeps its shape.
+#[inline(always)]
+fn soft(x: f32, most: f32) -> f32 {
+    x / (1.0 + x / most)
+}
+
+/// The same with its billows, and the warm light there.
+#[inline]
+fn billow(list: &[Near], p: V3) -> (f32, V3) {
+    let (mut s, mut warm) = (0.0f32, V3::ZERO);
+    for n in list {
+        let q = (p - n.v) * (1.0 / n.p.r);
+        let m = q.length2();
+        if m >= 1.0 {
+            continue;
+        }
+        let (sn, c) = (n.p.roll.sin(), n.p.roll.cos());
+        let t = maths::v3(q.x * c - q.y * sn, q.x * sn + q.y * c, q.z) + n.p.seed;
+        let f = 0.5 + 0.62 * noise3(t * 1.7) + 0.36 * noise3(t * 3.7) + 0.20 * noise3(t * 7.9);
+        let body = 1.0 - m;
+        let d = sat((body - 0.72 * (1.0 - f)) * 2.6);
+        // Thin towards its rim, or it would show as a ball.
+        let d = d * d * (3.0 - 2.0 * d) * 1.2 * body * body.sqrt();
+        let k = d * n.p.dense * 1.6 / n.p.r;
+        s += k;
+        let much = n.p.warm.most();
+        warm += n.p.warm * (k * soft(much, 0.45) / much.max(1e-6));
+    }
+    if s > 0.0 { (s, warm * (1.0 / s)) } else { (0.0, V3::ZERO) }
+}
+
+/// Puts it before what is there already.
+pub fn veil(before: Vec<Veil>, shot: &Shot, air: &Air) -> Vec<Veil> {
+    if air.puffs.is_empty() {
+        return before;
+    }
+    let c = shot.camera();
+    let (w, h) = (shot.width, shot.height);
+    let mut all: Vec<Near> = Vec::with_capacity(air.puffs.len());
+    for p in &air.puffs {
+        let v = p.at - c.eye;
+        let l = c.f.local(v);
+        if l.z < -p.r || p.dense < 0.003 {
+            continue;
+        }
+        // The lens is never inside a cloud: one that comes up to it gets thin.
+        let p = &Puff { dense: p.dense * maths::step(0.9, 2.4, v.length() / p.r), ..*p };
+        if p.dense < 0.003 {
+            continue;
+        }
+        let mut n = Near { p: *p, v, x0: 0.0, x1: w as f32, y0: 0.0, y1: h as f32 };
+        if l.z > p.r * 1.05 {
+            // The widest that a ball can look, with something to spare.
+            let k = h as f32 * 0.5 / c.tall;
+            let far = (l.z * l.z - p.r * p.r).sqrt();
+            let r = p.r / far * k * 1.25 * (1.0 + (l.x * l.x + l.y * l.y) / (l.z * l.z)).sqrt();
+            let (x, y) = (w as f32 * 0.5 + l.x / l.z * k, h as f32 * 0.5 - l.y / l.z * k);
+            n = Near { x0: x - r, x1: x + r, y0: y - r, y1: y + r, ..n };
+            if n.x1 < 0.0 || n.y1 < 0.0 || n.x0 > w as f32 || n.y0 > h as f32 {
+                continue;
+            }
+        }
+        all.push(n);
+    }
+    if all.is_empty() {
+        return before;
+    }
+    let (g, moon) = (0.35f32, air.moon);
+    rows_of(Veil::NONE, w, h, shot.threads, |y, out| {
+        let row = y * w;
+        out.copy_from_slice(&before[row..row + w]);
+        let py = y as f32 + 0.5;
+        let here: Vec<Near> = all.iter().filter(|n| n.y0 <= py && py <= n.y1).copied().collect();
+        if here.is_empty() {
+            return;
+        }
+        let mut list: Vec<Near> = Vec::with_capacity(here.len());
+        for (x, o) in out.iter_mut().enumerate() {
+            let px = x as f32 + 0.5;
+            let (d, _, _) = shot.way(c, x, y);
+            let far = shot.far[row + x];
+            list.clear();
+            let (mut t0, mut t1, mut least) = (1.0e9f32, 0.0f32, 1.0e9f32);
+            for n in &here {
+                if px < n.x0 || px > n.x1 {
+                    continue;
+                }
+                let b = n.v.dot(d);
+                let q = n.p.r * n.p.r - (n.v.length2() - b * b);
+                if q <= 0.0 {
+                    continue;
+                }
+                let q = q.sqrt();
+                if b + q <= 0.0 || b - q >= far {
+                    continue;
+                }
+                t0 = t0.min((b - q).max(0.0));
+                t1 = t1.max((b + q).min(far));
+                least = least.min(n.p.r);
+                list.push(*n);
+            }
+            if list.is_empty() || t1 <= t0 {
+                continue;
+            }
+            let steps = (((t1 - t0) / (least * 0.13)) as usize).clamp(10, 72);
+            let dt = (t1 - t0) / steps as f32;
+            let odd = (52.982_918 * ((0.067_110_56 * x as f32 + 0.005_837_15 * y as f32) % 1.0)) % 1.0;
+            let cos = d.dot(moon);
+            let phase = 0.55 + 0.45 * (1.0 - g * g) / (1.0 + g * g - 2.0 * g * cos).powf(1.5);
+            let (mut through, mut own) = (1.0f32, V3::ZERO);
+            for i in 0..steps {
+                let p = d * (t0 + (i as f32 + odd) * dt);
+                let (rho, warm) = billow(&list, p);
+                if rho <= 1e-4 {
+                    continue;
+                }
+                // What lies between this spot and the moon.
+                let mut deep = 0.0f32;
+                let mut last = 0.0f32;
+                for s in [0.10f32, 0.30, 0.70, 1.40] {
+                    let a = s * least * 1.4;
+                    deep += thick(&list, p + moon * ((a + last) * 0.5)) * (a - last);
+                    last = a;
+                }
+                // Light that has been thrown about in it gets deeper than light that comes straight.
+                let lit = 0.62 * (-deep * 1.5).exp() + 0.38 * (-deep * 0.35).exp();
+                let mut l = air.moonlight * (lit * phase * 0.24) + air.sky * (0.75 + 0.25 * (-deep).exp()) + warm;
+                for b in &air.beams {
+                    let k = haze::lights(b, p + c.eye);
+                    if k > 1e-3 {
+                        // It has come through what lies between this spot and the lamp.
+                        let to = b.at - c.eye - p;
+                        let long = to.length().max(1e-6);
+                        let to = to * (1.0 / long);
+                        let (mut deep, mut last) = (0.0f32, 0.0f32);
+                        for s in [0.25f32, 0.7, 1.5, 3.0] {
+                            let a = (s * least).min(long);
+                            deep += thick(&list, p + to * ((a + last) * 0.5)) * (a - last);
+                            last = a;
+                        }
+                        let k = k * 9.0 * haze::onward(d.dot(to)) * (0.85 * (-deep * 1.1).exp() + 0.15 * (-deep * 0.25).exp());
+                        l += b.glow * soft(k, 1.5);
+                    }
+                }
+                let a = 1.0 - (-rho * dt).exp();
+                own += l * (through * a);
+                through *= 1.0 - a;
+                if through < 0.004 {
+                    break;
+                }
+            }
+            *o = Veil { through: o.through * through, own: o.own * through + own };
+        }
+    })
+}

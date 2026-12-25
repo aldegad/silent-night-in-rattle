@@ -1,0 +1,278 @@
+//! The line that the train runs on: rails on their sleepers in packed snow, the tunnel's mouth, the viaduct, a small
+//! station and a signal. The rails' heads are at the height that the path gives, and the way between them is that of
+//! `train::wheels`.
+
+use crate::cabin::Spot;
+use crate::train::tools::*;
+use crate::train::wheels::GAUGE;
+use craft::mesh::{Mesh, SHEET};
+use maths::{cells, clamp, lerp, noise3, step, v3, Dice, Frame, PI, TAU, V3};
+
+pub mod masonry;
+pub mod station;
+
+pub use masonry::{bore, portal, viaduct, MOUTH};
+pub use station::{arm, platform, raised, signal, GATE, HOUSE, PIVOT};
+
+/// A path by the way along it, smooth from point to point.
+pub struct Line {
+    points: Vec<(V3, V3)>,
+    ends: Vec<f32>,
+}
+
+impl Line {
+    pub fn new(path: &[(V3, V3)]) -> Line {
+        let mut ends = vec![0.0f32];
+        let mut sum = 0.0f32;
+        for i in 1..path.len() {
+            sum += (path[i].0 - path[i - 1].0).length();
+            ends.push(sum);
+        }
+        Line { points: path.to_vec(), ends }
+    }
+
+    pub fn long(&self) -> f32 {
+        self.ends[self.ends.len() - 1]
+    }
+
+    /// The point `s` along, and the way that the line goes there. Beyond its ends it goes straight on.
+    pub fn at(&self, s: f32) -> (V3, V3) {
+        let n = self.points.len();
+        let (mut lo, mut hi) = (0usize, n - 1);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.ends[mid] <= s { lo = mid } else { hi = mid }
+        }
+        let ((p, a), (q, b)) = (self.points[lo], self.points[hi]);
+        let l = (self.ends[hi] - self.ends[lo]).max(1e-9);
+        let t = (s - self.ends[lo]) / l;
+        if t < 0.0 {
+            return (p + a * (s - self.ends[lo]), a);
+        }
+        if t > 1.0 {
+            return (q + b * (s - self.ends[hi]), b);
+        }
+        let (t2, t3) = (t * t, t * t * t);
+        let at = p * (2.0 * t3 - 3.0 * t2 + 1.0) + a * (l * (t3 - 2.0 * t2 + t)) + q * (3.0 * t2 - 2.0 * t3) + b * (l * (t3 - t2));
+        (at, a.lerp(b, t).unit())
+    }
+
+    /// The point `s` along, `a` to the left of the line and `y` above it.
+    pub fn off(&self, s: f32, a: f32, y: f32) -> V3 {
+        let (p, d) = self.at(s);
+        p + V3::UP.cross(d).unit() * a + V3::UP * y
+    }
+
+    /// A spot on the line that looks along it.
+    pub fn spot(&self, s: f32) -> Spot {
+        let (at, d) = self.at(s);
+        Spot { at, f: facing(d, V3::UP) }
+    }
+}
+
+/// The rail's middle, from the track's.
+pub const RAIL_AT: f32 = GAUGE + 0.0029;
+/// The rail's foot below its head, and the sleepers' tops.
+const FOOT: f32 = -0.0128;
+const BED: f32 = -0.0146;
+/// From sleeper to sleeper, and from one rail's end to the next.
+const PACE: f32 = 0.0540;
+const RAIL_LONG: f32 = 0.972;
+
+/// Track along a path, of rails, chairs, sleepers and the packed snow that they lie in, for a lens near the ground.
+pub fn track(m: &mut Mesh, path: &[(V3, V3)]) {
+    track_of(m, path, 0.0045);
+}
+
+/// The same with cells of snow about `cell` large. Under 0.0025 is for a lens at arm's length.
+pub fn track_of(m: &mut Mesh, path: &[(V3, V3)], cell: f32) {
+    let line = Line::new(path);
+    let long = line.long();
+    rails(m, &line, 0.0, long);
+    let mut dice = Dice::new(1818);
+    let count = (long / PACE) as usize;
+    for i in 0..count {
+        sleeper(m, &line, (i as f32 + 0.5) * PACE, &mut dice);
+    }
+    bed(m, &line, 0.0, long, cell, EDGE, lie);
+    stones(m, &line, 0.0, long, &mut dice);
+    clods(m, &line, 0.0, long, &mut dice);
+}
+
+fn rails(m: &mut Mesh, line: &Line, from: f32, to: f32) {
+    let head = [(-0.0029f32, -0.0010f32), (-0.0027, -0.0005), (-0.0021, -0.00016), (0.0, 0.0), (0.0015, -0.0001)];
+    let rest = [
+        (0.0015f32, -0.0001f32), (0.0024, -0.0004), (0.0029, -0.0010), (0.0029, -0.0027), (0.0011, -0.0040), (0.0009, -0.0094), (0.0018, -0.0108), (0.0052, -0.0118), (0.0052, FOOT),
+        (-0.0052, FOOT), (-0.0052, -0.0118), (-0.0018, -0.0108), (-0.0009, -0.0094), (-0.0011, -0.0040), (-0.0029, -0.0027), (-0.0029, -0.0010),
+    ];
+    let mut a = from;
+    while a < to - 1e-4 {
+        let b = (a + RAIL_LONG).min(to);
+        let steps = ((b - a) / 0.024).ceil().max(1.0) as usize;
+        for hand in [-1.0f32, 1.0] {
+            let put = |points: &[(f32, f32)], j: usize, i: usize| {
+                let s = lerp(a + 0.0004, b - 0.0004, j as f32 / steps as f32);
+                let (x, y) = points[i];
+                // Rails are never quite even: a hand's breadth of rise in a hundred paces.
+                let lie = 0.00025 * noise3(v3(s * 2.1, hand, 0.5)) + 0.00008 * noise3(v3(s * 11.0, hand, 1.5));
+                line.off(s, hand * (RAIL_AT + x) + lie, y + lie)
+            };
+            grid(m, head.len() - 1, steps, false, stuff(RAIL, 0), |j, i| put(&head, j, i));
+            grid(m, rest.len() - 1, steps, false, stuff(RAIL, 1), |j, i| put(&rest, j, i));
+            // Plates and bolts where two rails meet.
+            if b < to - 1e-4 {
+                let s = line.spot(b);
+                for side in [-1.0f32, 1.0] {
+                    let x = hand * RAIL_AT + side * 0.0019;
+                    brick(m, s.p(x, -0.0068, 0.0), &s.f, v3(0.0009, 0.0024, 0.0185), 0.0005, stuff(RAIL, 1));
+                    for z in [-0.0140f32, -0.0050, 0.0050, 0.0140] {
+                        nut(m, s.p(x + side * 0.0009, -0.0068, z), s.f.s * side, 0.0014, z * 100.0, stuff(RAIL, 1));
+                    }
+                }
+            }
+        }
+        a = b;
+    }
+}
+
+fn sleeper(m: &mut Mesh, line: &Line, s: f32, dice: &mut Dice) {
+    let mut t = line.spot(s + dice.off(0.0016));
+    let lean = dice.off(0.018);
+    t.f = Frame { s: t.f.s.spin(V3::UP, lean), t: t.f.t, n: t.f.n.spin(V3::UP, lean) };
+    let tag = (dice.bits() & 255) as u16;
+    let seed = dice.unit() * 50.0;
+    let half = v3(0.0840 + dice.off(0.0025), 0.0070, 0.0098 + dice.off(0.0008));
+    let x = dice.off(0.0025);
+    // A long box with worn arrises: cells along it so that it can wander a little.
+    grid(m, 12, 30, true, stuff(SLEEPER, tag), |j, i| {
+        let k = clamp((j as f32 - 1.0) / 28.0, 0.0, 1.0);
+        let shut = if j == 0 || j == 30 { 0.0 } else if j == 1 || j == 29 { 0.93 } else { 1.0 };
+        let a = i as f32 / 12.0 * TAU + PI / 12.0;
+        let sq = |v: f32| clamp(v * 1.42, -1.0, 1.0);
+        let p = v3(lerp(-half.x, half.x, k) + x, sq(a.sin()) * half.y * shut, sq(a.cos()) * half.z * shut);
+        let q = p * 70.0 + V3::all(seed);
+        t.p(p.x, p.y + BED - half.y + 0.0007 * noise3(q) * shut, p.z + 0.0008 * noise3(q + V3::all(9.0)) * shut)
+    });
+    for hand in [-1.0f32, 1.0] {
+        let at = |x: f32, y: f32, z: f32| t.p(hand * (RAIL_AT + x), y, z);
+        let iron = stuff(RAIL, 1);
+        brick(m, at(0.0, BED + 0.0008, 0.0), &t.f, v3(0.0112, 0.0011, 0.0062), 0.0004, iron);
+        for x in [-1.0f32, 1.0] {
+            // The jaws of the chair, and the oak key that is driven in on the outer side.
+            warped(m, at(x * 0.0064, BED + 0.0032, 0.0), &t.f, v3(0.0014, 0.0026, 0.0050), 0.0005, iron, |p| v3(p.x * if p.y > 0.0 { 0.7 } else { 1.5 }, p.y, p.z));
+            for z in [-0.0038f32, 0.0038] {
+                rivet(m, at(x * 0.0094, BED + 0.0020, z), t.f.t, 0.0011, iron);
+            }
+        }
+        if dice.unit() > 0.04 {
+            brick(m, at(0.0036, -0.0082, dice.off(0.002)), &t.f, v3(0.0012, 0.0017, 0.0074), 0.0004, stuff(BOARD, 5));
+        }
+    }
+}
+
+/// Where the snow of the track ends on either side, deep in the ground.
+pub const EDGE: f32 = 0.192;
+
+/// How high the snow lies beside the line: `a` to the left of its middle, `s` along it. The way is swept by the plough,
+/// which throws a low bank up on either side. Beyond that it goes down under the land.
+pub fn lie(a: f32, s: f32) -> f32 {
+    lerp(swept(a, s), bank(a, s), shoulder(a, s))
+}
+
+fn side(a: f32) -> f32 {
+    if a < 0.0 { 9.0 } else { 0.0 }
+}
+
+/// Between the rails and beside them the snow is pressed down to about the sleepers' tops.
+fn swept(a: f32, s: f32) -> f32 {
+    let x = a.abs();
+    let q = v3(a, side(a), s);
+    let soft = noise3(q * 23.0);
+    let tie = (s / PACE * TAU).cos();
+    // The wheels' wind blows the sleepers free, more in some places than in others.
+    let bare = step(-0.25, 0.45, noise3(v3(a * 5.0, 3.0, s * 2.6)));
+    let y = BED + 0.0012 + 0.0022 * noise3(q * 9.0) + 0.0010 * soft + 0.0004 * noise3(q * 71.0) + 0.0036 * tie * (0.25 + 0.75 * bare) * step(0.096, 0.080, x);
+    // On the outer side it is heaped against the rail, and on the inner one the flanges have cut their groove.
+    let out = x - RAIL_AT;
+    let heap = 0.0052 * step(0.0020, 0.0100, out) * (0.75 + 0.45 * soft) * step(0.060, 0.030, out);
+    let groove = 0.0016 * step(-0.0130, -0.0070, out) * step(0.0, -0.0040, out);
+    let foot = step(0.0085, 0.0030, out.abs());
+    lerp(y + heap - groove, FOOT + 0.0010 + 0.0008 * soft, foot)
+}
+
+fn shoulder(a: f32, s: f32) -> f32 {
+    let x = a.abs();
+    let wander = 0.0090 * noise3(v3(s * 1.9, side(a), 4.0)) + 0.0050 * noise3(v3(s * 7.0, side(a), 5.0)) + 0.0020 * noise3(v3(s * 31.0, side(a), 5.0));
+    step(0.0930, 0.1160, x + wander)
+}
+
+fn bank(a: f32, s: f32) -> f32 {
+    let x = a.abs();
+    let w = side(a);
+    let q = v3(a, w, s);
+    let high = 0.0026 + 0.0085 * noise3(v3(s * 1.3, w, 6.0)) + 0.0034 * noise3(v3(s * 6.1, w, a * 9.0)) + 0.0016 * noise3(q * 27.0) * step(0.150, 0.120, x);
+    let (f1, _, _) = cells(v3(a * 34.0, w, s * 34.0));
+    // Its foot runs in and out where it has slid.
+    let slid = x + 0.0130 * noise3(v3(s * 2.7, w, 11.0)) + 0.0060 * noise3(v3(s * 9.3, w, 12.0));
+    // Soft mounds where the plough has thrown it, no steeper than the sheet's cells can show.
+    let k = (1.0 - f1 / 0.62).max(0.0);
+    let mound = step(0.165, 0.125, x) * 0.0034 * k * k * (3.0 - 2.0 * k) * step(-0.25, 0.35, noise3(v3(s * 3.7, w, 21.0)));
+    high + mound - 0.0420 * step(0.110, 0.176, slid) - 0.0560 * step(0.156, EDGE, x)
+}
+
+/// The snow that the track lies in, out to `width` on either side.
+fn bed(m: &mut Mesh, line: &Line, from: f32, to: f32, cell: f32, width: f32, lie: impl Fn(f32, f32) -> f32) {
+    // Across, cells are finest at the rails and on the banks' faces.
+    let mut across: Vec<f32> = Vec::new();
+    let mut a = 0.0f32;
+    while a < width - cell * 0.5 {
+        across.push(a);
+        a += cell * lerp(0.75, 1.0, step(0.06, 0.09, a)) * lerp(1.0, 1.8, step(0.150, 0.175, a));
+    }
+    across.push(width);
+    let half = across.len() - 1;
+    let rows = ((to - from) / cell).ceil() as usize;
+    m.sheet(half * 2, rows, SHEET, stuff(SNOW, 0), |u, v| {
+        let i = (u * (half * 2) as f32 + 0.5) as usize;
+        let a = if i < half { -across[half - i] } else { across[i - half] };
+        let s = lerp(from, to, v);
+        line.off(s, a, lie(a, s))
+    });
+}
+
+/// Lumps of frozen snow that the plough has thrown aside.
+fn clods(m: &mut Mesh, line: &Line, from: f32, to: f32, dice: &mut Dice) {
+    for _ in 0..((to - from) * 55.0) as usize {
+        let s = dice.between(from, to);
+        let hand = if dice.unit() < 0.5 { -1.0f32 } else { 1.0 };
+        let a = hand * (0.0960 + 0.0620 * dice.unit().powf(0.8));
+        let r = 0.0013 + 0.0034 * dice.unit().powi(4);
+        let seed = dice.unit() * 90.0;
+        let at = line.off(s, a, lie(a, s) + r * 0.35);
+        let sides = if r > 0.0030 { 16 } else { 10 };
+        m.lump(at, sides, sides * 2 / 3, stuff(SNOW, 0), |d| {
+            let q = d * 1.7 + V3::all(seed);
+            let k = 0.86 + 0.34 * noise3(q) + 0.14 * noise3(q * 2.7);
+            // Broken faces, not a ball.
+            let flat = 1.0 - 0.20 * step(0.3, 0.9, noise3(q * 0.9 + V3::all(7.0)).abs() * 1.6);
+            v3(d.x, d.y * 0.80, d.z) * (r * k * flat)
+        });
+    }
+}
+
+/// Stones of the ballast that stick out of the snow.
+fn stones(m: &mut Mesh, line: &Line, from: f32, to: f32, dice: &mut Dice) {
+    let count = ((to - from) * 420.0) as usize;
+    for _ in 0..count {
+        let s = dice.between(from, to);
+        let a = dice.off(0.098);
+        // They show in patches, and mostly near the rails, where the wheels' wind sweeps.
+        let bare = noise3(v3(a * 14.0, 2.0, s * 9.0)) + 0.7 * step(0.034, 0.008, (a.abs() - RAIL_AT).abs()) - 0.05;
+        if bare < dice.unit() * 0.9 {
+            continue;
+        }
+        let r = dice.between(0.0016, 0.0042);
+        let y = lie(a, s) + r * dice.between(-0.50, 0.30);
+        nugget(m, line.off(s, a, y), v3(r, r * 0.8, r), dice, stuff(GRAVEL, 0));
+    }
+}

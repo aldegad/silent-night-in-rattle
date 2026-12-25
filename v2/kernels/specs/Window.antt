@@ -1,0 +1,10 @@
+-- Which pictures may lend to one.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+
+-- `here` is among them, they are all of its shot, and they are just those that are at most `reach` away.
+abbrev pub IsSpan : (here first end reach from until : ℕ) → Type 0
+IsSpan here first end reach from until =
+    (from ≤ here) × (here < until) × (first ≤ from) × (until ≤ end) × (until ≤ from + 2 * reach + 1)
+    × ((i : ℕ) → from ≤ i → i < until → (here ≤ i + reach) × (i ≤ here + reach))
+    × ((i : ℕ) → first ≤ i → i < end → here ≤ i + reach → i ≤ here + reach → (from ≤ i) × (i < until))

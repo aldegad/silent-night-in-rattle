@@ -1,0 +1,223 @@
+//! A picture's numbers written down in little room, and read back.
+//!
+//! Each number is told by how far it is from what its neighbours foretell, in about as many digits as such differences
+//! took beside it and above it (Rice's codes with the foretelling of JPEG-LS; Weinberger, Seroussi and Sapiro, 2000).
+//! `near` is how many places back in the list the neighbour on the left is, and `wide` the one above.
+//!
+//! What `press` writes, `swell` reads back the same, for every list of numbers. That is the contract of `again`. All the
+//! bytes together are taken as one large number, lowest digits first, and each number's word is on top of the last.
+
+/// With this many noughts a number is written out in full.
+const FULL: u32 = 20;
+
+/// The number `back` places before place `i`, or nought if there is none.
+#[inline(always)]
+fn before(list: &[u16], i: usize, back: usize) -> u16
+    requires { i ≤ length list.now }
+    ensures { result ≡ specs.before list.now i back }
+{
+    if back >= 1 {
+        if back <= i {
+            return list[i - back];
+        }
+    }
+    0
+}
+
+/// One of `low` and `high` if `corner` is beyond the other, and else what lies as far from them as they from it.
+#[inline(always)]
+fn between(low: u16, high: u16, corner: u16) -> u16
+    ensures { result ≡ specs.between low high corner }
+{
+    if corner >= high {
+        low
+    } else if corner <= low {
+        high
+    } else {
+        low + (high - corner)
+    }
+}
+
+/// What the numbers to the left, above, and above that to the left foretell.
+#[inline(always)]
+fn foretold(at: &[u16], i: usize, near: usize, wide: usize) -> u16
+    requires { i ≤ length at.now }
+    ensures { result ≡ specs.foretold at.now i near wide }
+{
+    let left = before(at, i, near);
+    let up = before(at, i, wide);
+    let corner = if near <= i { before(at, i - near, wide) } else { 0 };
+    if left < up { between(left, up, corner) } else { between(up, left, corner) }
+}
+
+/// How far `x` is from `p`, as a small number whichever way it is.
+#[inline(always)]
+fn fold(x: u16, p: u16) -> u16
+    ensures { result ≡ specs.folded x p }
+{
+    let d = x.wrapping_sub(p);
+    if d < 0x8000 { d * 2 } else { (0xffff - d) * 2 + 1 }
+}
+
+#[inline(always)]
+fn unfold(z: u16, p: u16) -> u16
+    ensures { result ≡ specs.unfolded z p }
+{
+    let d = if z % 2 == 0 { z / 2 } else { 0xffff - z / 2 };
+    p.wrapping_add(d)
+}
+
+/// How far each number is from what the ones before it foretell.
+fn differ(at: &[u16], near: usize, wide: usize) -> Vec<u16>
+    ensures { specs.AreFolded at.now near wide result }
+{
+    let mut zs = Vec::with_capacity(at.len());
+    let mut i = 0;
+    'numbers: while i < at.len() {
+        let p = foretold(at, i, near, wide);
+        zs.push(fold(at[i], p));
+        i += 1;
+    }
+    zs
+}
+
+fn gather(zs: &[u16], near: usize, wide: usize) -> Vec<u16>
+    ensures { (full : _) → specs.AreShort full → specs.AreFolded full near wide zs.now → result ≡ full }
+{
+    let mut at = Vec::with_capacity(zs.len());
+    let mut i = 0;
+    'numbers: while i < zs.len() {
+        let p = foretold(&at, i, near, wide);
+        at.push(unfold(zs[i], p));
+        i += 1;
+    }
+    at
+}
+
+/// How many low digits are written plainly, by how large the differences beside and above were.
+#[inline(always)]
+fn plain(zs: &[u16], i: usize, near: usize, wide: usize, on: usize) -> u32
+    requires { i ≤ length zs.now }
+    ensures is { result ≡ specs.plain zs.now i near wide on }
+    ensures few { result ≤ 16 }
+{
+    let left = before(zs, i, near) as u32;
+    let m = (left + left + before(zs, i, wide) as u32 + before(zs, i, on) as u32) / 4;
+    31 - (m + 1).leading_zeros()
+}
+
+/// Adds `v`, which has `n` digits. `held` are the last `count` digits, which don't fill a byte yet.
+#[inline(always)]
+fn put(out: &mut Vec<u8>, held: u64, count: u32, v: u64, n: u32) -> (u64, u32)
+    requires { (count < 8) × (held < 2 ^ count) × (v < 2 ^ n) × (n ≤ 21) }
+    ensures { specs.IsPut out.old held count v n out.new result.0 result.1 }
+{
+    let mut held = held + (v << count);
+    let mut count = count + n;
+    'bytes: while count >= 8 {
+        out.push((held % 256) as u8);
+        held /= 256;
+        count -= 8;
+    }
+    (held, count)
+}
+
+fn write(zs: &[u16], near: usize, wide: usize, on: usize) -> Vec<u8>
+    ensures { specs.value result ≡ specs.stream zs.now near wide on (length zs.now) 0 }
+{
+    let mut out = Vec::with_capacity(zs.len());
+    let mut held = 0u64;
+    let mut count = 0u32;
+    let mut i = 0;
+    'numbers: while i < zs.len() {
+        let z = zs[i] as u64;
+        let k = plain(zs, i, near, wide, on);
+        let q = (z >> k) as u32;
+        if q < FULL {
+            (held, count) = put(&mut out, held, count, 1 << q, q + 1);
+            (held, count) = put(&mut out, held, count, z - (z >> k << k), k);
+        } else {
+            (held, count) = put(&mut out, held, count, 1 << FULL, FULL + 1);
+            (held, count) = put(&mut out, held, count, z, 16);
+        }
+        i += 1;
+    }
+    out.push(held as u8);
+    out
+}
+
+/// Fills up what is held, with noughts after the end.
+#[inline(always)]
+fn fill(raw: &[u8], next: usize, held: u64, count: u32) -> (usize, u64, u32)
+    requires { (next ≤ length raw.now) × (held < 2 ^ count) × (count ≤ 56) }
+    ensures { specs.IsFilled raw.now next held count result.0 result.1 result.2 }
+{
+    let mut next = next;
+    let mut held = held;
+    let mut count = count;
+    'bytes: while count <= 48 {
+        if next < raw.len() {
+            held += (raw[next] as u64) << count;
+            next += 1;
+        }
+        count += 8;
+    }
+    (next, held, count)
+}
+
+fn read(raw: &[u8], len: usize, near: usize, wide: usize, on: usize) -> Option<Vec<u16>>
+    ensures {
+        (full : _) → specs.AreShort full → length full ≡ len
+        → specs.value raw.now ≡ specs.stream full near wide on len 0 → result ≡ Some full
+    }
+{
+    let mut zs = Vec::new();
+    let mut next = 0;
+    let mut held = 0u64;
+    let mut count = 0u32;
+    let mut i = 0;
+    'numbers: while i < len {
+        let k = plain(&zs, i, near, wide, on);
+        (next, held, count) = fill(raw, next, held, count);
+        let q = held.trailing_zeros();
+        if q > FULL {
+            return None;
+        }
+        held >>= q + 1;
+        count -= q + 1;
+        // The digits that follow, and what goes on top of them.
+        let n = if q < FULL { k } else { 16 };
+        let top = if q < FULL { (q as u64) << k } else { 0 };
+        let above = held >> n;
+        let z = top.wrapping_add(held - (above << n));
+        held = above;
+        count -= n;
+        zs.push((z % 65_536) as u16);
+        i += 1;
+    }
+    Some(zs)
+}
+
+/// Writes the numbers down.
+pub fn press(at: &[u16], near: usize, wide: usize) -> Vec<u8>
+    ensures { specs.Tells result at.now near wide }
+{
+    let on = if wide > near { wide - near } else { 0 };
+    write(&differ(at, near, wide), near, wide, on)
+}
+
+/// Reads `len` numbers back. For bytes that `press` didn't write it gives any numbers or none, but it always ends.
+pub fn swell(raw: &[u8], len: usize, near: usize, wide: usize) -> Option<Vec<u16>>
+    ensures { (full : _) → specs.AreShort full → length full ≡ len → specs.Tells raw.now full near wide → result ≡ Some full }
+{
+    let on = if wide > near { wide - near } else { 0 };
+    let zs = read(raw, len, near, wide, on)?;
+    Some(gather(&zs, near, wide))
+}
+
+/// There and back again: the same numbers, whatever they are. This is here to be proved, and nothing calls it.
+pub fn again(at: &[u16], near: usize, wide: usize) -> Option<Vec<u16>>
+    ensures { result ≡ Some at.now }
+{
+    swell(&press(at, near, wide), at.len(), near, wide)
+}

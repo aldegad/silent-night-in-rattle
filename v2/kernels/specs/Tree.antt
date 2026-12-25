@@ -1,0 +1,85 @@
+-- What a tree has to be for no ray to be led astray.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kernels.types use tree-Balls as Balls, tree-Node as Node, tree-Tris as Tris
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub LEAF : ℕ
+LEAF = 2147483648
+
+abbrev pub BALLS : ℕ
+BALLS = 1073741824
+
+abbrev pub NOTHING : ℕ
+NOTHING = 4294967295
+
+abbrev pub DEEPEST : ℕ
+DEEPEST = 18
+
+-- How many steps down the tree goes on from a reference. A pack is the end of the way.
+abbrev pub depth_of : (rank : List ℕ) (at : ℕ) → ℕ
+depth_of rank at = cond (ltb at LEAF) (get_or rank at 0) 0
+
+-- The reference leads to a node or a pack that is there.
+pub record Leads (rank : List ℕ) (tris balls at : ℕ) : Type 0 where
+  pub to_node : at < LEAF → at < length rank
+  pub to_tris : LEAF ≤ at → at < LEAF + BALLS → at - LEAF < tris
+  pub to_balls : LEAF + BALLS ≤ at → at - LEAF - BALLS < balls
+
+abbrev pub IsKnown : (count id : ℕ) → Type 0
+IsKnown count id = (id < count) ⊎ (id ≡ NOTHING)
+
+abbrev pub AreKnown : (count : ℕ) (ids : List ℕ) → Type 0
+AreKnown count ids = (k : ℕ) → k < 8 → IsKnown count (get_or ids k 0)
+
+abbrev pub IsRanked : (rank : List ℕ) (i : ℕ) → Type 0
+IsRanked rank i = (0 < get_or rank i 0) × (get_or rank i 0 ≤ DEEPEST)
+
+-- Each of a node's children leads somewhere, and goes less far down than the node.
+abbrev pub AreWoven : (rank : List ℕ) (tris balls : ℕ) (child : List ℕ) (i : ℕ) → Type 0
+AreWoven rank tris balls child i =
+    (k : ℕ) → k < 8 → Leads rank tris balls (get_or child k 0) × (depth_of rank (get_or child k 0) < get_or rank i 0)
+
+-- ---- The same of a whole list
+
+abbrev pub AreRanked : (rank : List ℕ) (nodes : ℕ) → Type 0
+AreRanked rank nodes = (length rank ≡ nodes) × ((i : ℕ) → i < length rank → IsRanked rank i)
+
+abbrev pub AreAllWoven : (nodes : List Node) (rank : List ℕ) (tris balls : ℕ) → Type 0
+AreAllWoven nodes rank tris balls =
+    (i : ℕ) (node : Node) → get_elem? nodes i ≡ some node → AreWoven rank tris balls node.child i
+
+abbrev pub AreTrisKnown : (count : ℕ) (tris : List Tris) → Type 0
+AreTrisKnown count tris = (i : ℕ) (pack : Tris) → get_elem? tris i ≡ some pack → AreKnown count pack.id
+
+abbrev pub AreBallsKnown : (count : ℕ) (balls : List Balls) → Type 0
+AreBallsKnown count balls = (i : ℕ) (pack : Balls) → get_elem? balls i ≡ some pack → AreKnown count pack.id
+
+-- What `rank_of` finds out.
+abbrev pub IsChecked : (rank : List ℕ) (tris balls after at : ℕ) → Option ℕ → Type 0
+IsChecked rank tris balls after at none = Unit
+IsChecked rank tris balls after at (some deep) =
+    Leads rank tris balls at × (deep ≡ depth_of rank at) × (at < LEAF → after ≤ at)
+
+abbrev pub IsOneOf : (list : List ℕ) (x : ℕ) → Type 0
+IsOneOf list x = (k : ℕ) × (k < 8 × (x ≡ get_or list k 0))
+
+-- One of the children is next, and no more than seven others are put on the stack, above what was there.
+pub record Pushes (child : List ℕ) (top : ℕ) (old : List ℕ) (at above : ℕ) (new : List ℕ) : Type 0 where
+  pub few : top ≤ above × above ≤ top + 7
+  pub below : (i : ℕ) → i < top → get_or new i 0 ≡ get_or old i 0
+  pub pushed : (i : ℕ) → top ≤ i → i < above → IsOneOf child (get_or new i 0)
+  pub next : IsOneOf child at
+
+-- The tree is what was given, or there is none.
+abbrev pub IsSealed :
+    (nodes : List Node) (tris : List Tris) (balls : List Balls) (root count : ℕ)
+    → (nodes' : List Node) (tris' : List Tris) (balls' : List Balls) (root' count' : ℕ) → Type 0
+IsSealed nodes tris balls root count nodes' tris' balls' root' count' =
+    (nodes' ≡ nodes) × (tris' ≡ tris) × (balls' ≡ balls) × (root' ≡ root) × (count' ≡ count)

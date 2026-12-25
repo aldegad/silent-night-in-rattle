@@ -1,0 +1,12 @@
+//! What things are made from: triangles and balls, shapes that melt into each other, and the lamps that they carry.
+#![dialect(Rust)]
+
+pub mod bell;
+pub mod ink;
+pub mod kinds;
+pub mod mesh;
+pub mod model;
+pub mod blob;
+
+pub use mesh::{Mesh, Seams, Stuff, CAPPED, PIPE, SHEET};
+pub use model::{Lamp, Model, Read};

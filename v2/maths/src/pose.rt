@@ -1,0 +1,92 @@
+//! Where a thing stands: turned, scaled the same each way, and moved.
+
+use crate::vec3::{v3, V3};
+
+/// Takes `p` to `at + size * (s * p.x + t * p.y + n * p.z)`. The three ways are of length one and at right angles.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub at: V3,
+    pub s: V3,
+    pub t: V3,
+    pub n: V3,
+    pub size: f32,
+}
+
+impl Pose {
+    pub const HERE: Pose =
+        Pose { at: v3(0.0, 0.0, 0.0), s: v3(1.0, 0.0, 0.0), t: v3(0.0, 1.0, 0.0), n: v3(0.0, 0.0, 1.0), size: 1.0 };
+
+    pub fn at(p: V3) -> Pose {
+        Pose { at: p, ..Pose::HERE }
+    }
+
+    /// At `p`, turned about the upright so that its front, which is z, points along (sin, 0, cos) of the angle.
+    pub fn turned(p: V3, angle: f32) -> Pose {
+        let (s, c) = (angle.sin(), angle.cos());
+        Pose { at: p, s: v3(c, 0.0, -s), t: V3::UP, n: v3(s, 0.0, c), size: 1.0 }
+    }
+
+    /// At `p` with its front along `ahead` and its top as near to `up` as it can be.
+    pub fn facing(p: V3, ahead: V3, up: V3) -> Pose {
+        let n = ahead.unit();
+        let s = up.cross(n).unit();
+        Pose { at: p, s, t: n.cross(s), n, size: 1.0 }
+    }
+
+    /// Turned about an axis of length one through the origin.
+    pub fn about(axis: V3, angle: f32) -> Pose {
+        Pose {
+            at: V3::ZERO,
+            s: v3(1.0, 0.0, 0.0).spin(axis, angle),
+            t: v3(0.0, 1.0, 0.0).spin(axis, angle),
+            n: v3(0.0, 0.0, 1.0).spin(axis, angle),
+            size: 1.0,
+        }
+    }
+
+    pub fn sized(self, k: f32) -> Pose {
+        Pose { size: self.size * k, ..self }
+    }
+
+    pub fn moved(self, d: V3) -> Pose {
+        Pose { at: self.at + d, ..self }
+    }
+
+    #[inline(always)]
+    pub fn point(&self, p: V3) -> V3 {
+        self.at + self.way(p) * self.size
+    }
+
+    /// Turns a direction, whose length stays.
+    #[inline(always)]
+    pub fn way(&self, d: V3) -> V3 {
+        self.s * d.x + self.t * d.y + self.n * d.z
+    }
+
+    #[inline(always)]
+    pub fn back_way(&self, d: V3) -> V3 {
+        v3(d.dot(self.s), d.dot(self.t), d.dot(self.n))
+    }
+
+    #[inline(always)]
+    pub fn back(&self, p: V3) -> V3 {
+        self.back_way(p - self.at) * (1.0 / self.size)
+    }
+
+    /// What `o` does first, and then this.
+    pub fn of(&self, o: &Pose) -> Pose {
+        Pose { at: self.point(o.at), s: self.way(o.s), t: self.way(o.t), n: self.way(o.n), size: self.size * o.size }
+    }
+
+    /// The pose that undoes this one.
+    pub fn undo(&self) -> Pose {
+        let k = 1.0 / self.size;
+        Pose {
+            at: self.back_way(self.at) * -k,
+            s: v3(self.s.x, self.t.x, self.n.x),
+            t: v3(self.s.y, self.t.y, self.n.y),
+            n: v3(self.s.z, self.t.z, self.n.z),
+            size: k,
+        }
+    }
+}

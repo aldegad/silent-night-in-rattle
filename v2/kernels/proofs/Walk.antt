@@ -1,0 +1,134 @@
+-- How a walk goes on, and why it ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.kernels.specs.Tree use AreWoven, IsOneOf, IsRanked, LEAF, Leads, Pushes, depth_of
+from Rattle.kernels.specs.Walk use IsDue, IsWalk, due, weight
+from native.Bool use ltb-eq-true_iff
+from native.List use get_or, length
+from native.Nat use mul-le-mul, pow-suc
+from std.Bool use cond
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a stack weighs
+
+pub weighs : (deep : ℕ) → 1 ≤ weight deep
+weighs zero = omega
+weighs (suc deep) =
+    let next : weight (suc deep) ≡ weight deep * 9 = pow-suc 9 deep in
+    let one = weighs deep in
+    omega
+
+pub below_or_not : (i top : ℕ) → (i < top) ⊎ (top ≤ i)
+below_or_not i zero = inr omega
+below_or_not zero (suc top) = inl omega
+below_or_not (suc i) (suc top) = elim (below_or_not i top) [ inl h ↦ inl omega | inr h ↦ inr omega ]
+
+pub heavier : (a b : ℕ) → a < b → 9 * weight a ≤ weight b
+heavier a zero less = absurd (omega only (less))
+heavier a (suc b) less =
+    let next : weight (suc b) ≡ weight b * 9 = pow-suc 9 b in
+    elim (same_or_not a b) [
+      | inl same ↦ let is : weight a ≡ weight b = ap weight same in omega
+      | inr apart ↦ let below : 9 * weight a ≤ weight b = heavier a b omega in omega
+    ]
+
+pub due-same : (rank old new : List ℕ) (n : ℕ)
+    → ((i : ℕ) → i < n → get_or new i 0 ≡ get_or old i 0)
+    → due rank new n ≡ due rank old n
+unfolding due
+due-same rank old new zero same = refl
+due-same rank old new (suc n) same =
+    let below : due rank new n ≡ due rank old n = due-same rank old new n (λ i h. same i omega) in
+    let last : weight (depth_of rank (get_or new n 0)) ≡ weight (depth_of rank (get_or old n 0)) =
+        ap (λ at. weight (depth_of rank at)) (same n omega) in
+    omega
+
+pub due-more : (rank stack : List ℕ) (m n : ℕ) → m ≤ n → due rank stack m ≤ due rank stack n
+unfolding due
+due-more rank stack m zero le = let is : m ≡ 0 = omega in rw is omega
+due-more rank stack m (suc n) le = elim (same_or_not m (suc n)) [
+  | inl same ↦ rw same omega
+  | inr apart ↦ let below : due rank stack m ≤ due rank stack n = due-more rank stack m n omega in omega
+]
+
+-- Some more entries, none of which weighs more than `most`.
+pub due-some : (rank stack : List ℕ) (top n most : ℕ)
+    → ((i : ℕ) → top ≤ i → i < top + n → weight (depth_of rank (get_or stack i 0)) ≤ most)
+    → due rank stack (top + n) ≤ due rank stack top + n * most
+unfolding due
+due-some rank stack top zero most light = let is : top + 0 ≡ top = omega in rw is omega
+due-some rank stack top (suc n) most light =
+    let is : top + suc n ≡ suc (top + n) = omega in
+    let below : due rank stack (top + n) ≤ due rank stack top + n * most =
+        due-some rank stack top n most (λ i from until. light i from omega) in
+    let last : weight (depth_of rank (get_or stack (top + n) 0)) ≤ most = light (top + n) omega omega in
+    rw is omega
+
+-- ---- Going down
+
+pub deep_as_ranked : (rank : List ℕ) (at : ℕ) → at < LEAF → depth_of rank at ≡ get_or rank at 0
+deep_as_ranked rank at node = ap (λ test. cond test (get_or rank at 0) 0) ((ltb-eq-true_iff at LEAF).1 node)
+
+mod _ {rank : List ℕ} {tris balls : ℕ} {child : List ℕ} {at : ℕ} (node : at < LEAF)
+    (woven : AreWoven rank tris balls child at) where
+  leads : {c : ℕ} → IsOneOf child c → Leads rank tris balls c × (depth_of rank c < depth_of rank at)
+  leads {c} (k, (small, is)) =
+      let it = woven k small in
+      let own : depth_of rank at ≡ get_or rank at 0 = deep_as_ranked rank at node in
+      rw is (it.0, omega (it.1))
+
+  light : {c : ℕ} → IsOneOf child c → weight (depth_of rank c) ≤ weight (depth_of rank at) / 9
+  light {c} one =
+      let below : 9 * weight (depth_of rank c) ≤ weight (depth_of rank at) =
+          heavier (depth_of rank c) (depth_of rank at) (leads one).1 in
+      omega
+
+  pub went_down : {old new : List ℕ} {top next above : ℕ}
+      → IsWalk rank tris balls old top at
+      → Pushes child top old next above new
+      → IsWalk rank tris balls new above next
+        × (due rank new above + weight (depth_of rank next) < due rank old top + weight (depth_of rank at))
+  went_down {old} {new} {top} {next} {above} walk pushes =
+      let low : top ≤ above = pushes.few.0 in
+      let high : above ≤ top + 7 = pushes.few.1 in
+      let room : top + 7 * depth_of rank at ≤ 126 = walk.here.1 in
+      let onward = leads pushes.next in
+      let shallower : depth_of rank next < depth_of rank at = onward.1 in
+      let placed : (i : ℕ) → i < above → IsDue rank tris balls i (get_or new i 0) = λ i below.
+          elim (below_or_not i top) [
+            | inl old_one ↦ rw (pushes.below i old_one) (walk.later i old_one)
+            | inr new_one ↦
+                let it = leads (pushes.pushed i new_one below) in
+                let less : depth_of rank (get_or new i 0) < depth_of rank at = it.1 in
+                (it.0, omega)
+          ] in
+      let most = weight (depth_of rank at) / 9 in
+      let n = above - top in
+      let end : top + n ≡ above = omega in
+      let same : due rank new top ≡ due rank old top = due-same rank old new top pushes.below in
+      let more : due rank new (top + n) ≤ due rank new top + n * most =
+          due-some rank new top n most (λ i from until. light (pushes.pushed i from omega)) in
+      let seven : n * most ≤ 7 * most = mul-le-mul omega omega in
+      let last : weight (depth_of rank next) ≤ most = light pushes.next in
+      let one : 1 ≤ weight (depth_of rank at) = weighs (depth_of rank at) in
+      let whole : due rank new above ≤ due rank new top + n * most = rw end at more in
+      (record { here = (onward.0, omega); later = placed }, omega)
+
+-- ---- Going back up
+
+pub came_up : {rank : List ℕ} {tris balls : ℕ} {stack : List ℕ} {top at left : ℕ} (next : ℕ)
+    → IsWalk rank tris balls stack top at
+    → left < top
+    → get_or stack left 0 ≡ next
+    → IsWalk rank tris balls stack left next
+      × (due rank stack left + weight (depth_of rank next) < due rank stack top + weight (depth_of rank at))
+unfolding due
+came_up {rank} {tris} {balls} {stack} {top} {at} {left} next walk lower is =
+    let rest : due rank stack (suc left) ≤ due rank stack top = due-more rank stack (suc left) top omega in
+    let one : 1 ≤ weight (depth_of rank at) = weighs (depth_of rank at) in
+    let own : weight (depth_of rank (get_or stack left 0)) ≡ weight (depth_of rank next) =
+        ap (λ c. weight (depth_of rank c)) is in
+    (record { here = rw is at (walk.later left lower); later = λ i below. walk.later i omega }, omega)

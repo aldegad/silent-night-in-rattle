@@ -1,0 +1,134 @@
+//! Where the line of light goes in the first act: past the lens and round the key, which it winds; from tooth to tooth
+//! with the tune; and over the wheels to the last of them.
+
+use crate::act1::first;
+use crate::thread::Thread;
+use crate::Keys;
+use maths::{lerp, sat, step, v3, TAU, V3};
+use props::movement as watch;
+use story::chime::Pluck;
+use story::{bar, when, CLICKS, FIRST_BAR, LET_GO};
+
+type Key = (f32, V3, f32);
+
+/// How bright a picture of this act is developed. The line glows as it does in the valley, and the studio's lights are
+/// told for an exposure of one.
+pub const EXPOSURE: f32 = 3.4;
+
+/// The way in: seconds, how far round the key, how far off it, and how high. It falls past the lens from the left, and
+/// races round the key.
+const IN: [(f32, [f32; 3]); 9] = [
+    (-0.11, [1.80, 2.75, 3.95]),
+    (-0.06, [1.36, 2.62, 3.66]),
+    (-0.01, [0.94, 2.50, 3.32]),
+    (0.05, [0.42, 2.36, 2.98]),
+    (0.12, [-0.46, 2.10, 2.66]),
+    (0.21, [-2.05, 1.78, 2.40]),
+    (0.31, [-4.00, 1.52, 2.24]),
+    (0.42, [-5.80, 1.39, 2.15]),
+    (0.55, [-7.10, 1.34, 2.12]),
+];
+
+/// Where the pen is about the key at `t`: once round for a quarter of the key, so that it seems to pull it.
+fn about(t: f32) -> V3 {
+    let last = CLICKS[2];
+    let way = Keys::new(&IN).at(t);
+    let turn = 4.0 * watch::winding(t.min(last));
+    let up = sat((t - 0.50) / (last - 0.50));
+    // Once the spring is wound it goes up over the bow, once and a half round, and then hangs there.
+    let late = (t - last).max(0.0);
+    let over = step(0.0, 0.85, late);
+    let a = way[0] + turn - 9.0 * (1.0 - (-late / 0.42).exp()) - 1.9 * late;
+    let r = lerp(way[1] - 0.22 * up, 0.40, over);
+    let y = lerp(way[2] + 1.36 * up, 4.00, over);
+    v3(watch::BX + a.sin() * r, y, watch::BZ - a.cos() * r)
+}
+
+pub fn lines(plucks: &[Pluck]) -> Vec<Thread> {
+    let mut out = Vec::new();
+    let aslant = v3(0.30, 0.85, -0.42).unit();
+    // The key.
+    let from = -0.11f32;
+    let n = 240;
+    let mut keys: Vec<Key> = (0..=n)
+        .map(|i| {
+            let t = lerp(from, LET_GO, i as f32 / n as f32);
+            (t - from, about(t), 0.046 + 0.026 * (1.0 - step(0.0, 0.5, t)))
+        })
+        .collect();
+    // The click lets go, and it is off.
+    let top = about(LET_GO);
+    let go = LET_GO - from;
+    keys.push((go + 0.10, top + v3(-0.42, 0.10, -0.55), 0.040));
+    keys.push((go + 0.20, top + v3(-1.70, 0.10, -1.10), 0.040));
+    keys.push((go + 0.32, top + v3(-4.60, -0.55, -1.60), 0.040));
+    keys.push((go + 0.50, top + v3(-9.50, -1.20, -3.00), 0.040));
+    out.push(Thread::drawn(from, 2.5, FIRST_BAR, &keys, aslant, |p, t| first(t.clamp(0.0, FIRST_BAR - 0.02)).eye - p).sparking(1.25).throwing(4.5));
+    // The tune: it leaps from tooth to tooth, and comes down on each as that sounds.
+    let from = FIRST_BAR - 0.35;
+    let y = watch::CY + watch::REST + watch::THICK + 0.022;
+    let z = watch::TIP + 0.05;
+    let mut keys: Vec<Key> = Vec::new();
+    let mut last: Option<(f32, f32)> = None;
+    for p in plucks.iter().filter(|p| p.weight > 0.9 && p.at < 2.35) {
+        let (t, x) = (when(p.at) - from, watch::tooth_x(p.tooth as usize));
+        match last {
+            None => {
+                keys.push((0.0, v3(x + 1.30, y + 0.95, z + 0.10), 0.0085));
+                keys.push((t * 0.55, v3(x + 0.42, y + 0.44, z + 0.04), 0.0085));
+            }
+            Some((t0, x0)) if t - t0 > 0.12 => {
+                let high = (0.10 + 0.22 * (t - t0)).min(0.34) + 0.18 * (x - x0).abs();
+                keys.push((lerp(t0, t, 0.5), v3((x0 + x) * 0.5, y + high, z), 0.0080));
+            }
+            Some(_) => continue,
+        }
+        keys.push((t, v3(x, y, z), 0.0052));
+        last = Some((t, x));
+    }
+    if let Some((t, x)) = last {
+        keys.push((t + 0.30, v3(x + 0.6, y + 0.60, z), 0.008));
+        keys.push((t + 0.60, v3(x + 2.2, y + 1.10, z - 0.2), 0.008));
+    }
+    let end = bar(2);
+    out.push(Thread::drawn(from, 2.6, end, &keys, v3(0.35, 0.80, 0.45).unit(), |p, _| v3(2.3, 3.2, 3.2) - p).sparking(0.28).throwing(1.6));
+    // Over the wheels, and round the last one with it.
+    let from = end - 0.25;
+    let (c1, c2, c3) = (watch::c1(), watch::c2(), watch::c3());
+    let on = |c: (f32, f32), x: f32, r: f32, a: f32| v3(x, c.0 + a.cos() * r, c.1 - a.sin() * r);
+    let (r1, r3) = (1.60f32, 1.075f32);
+    let mut keys: Vec<Key> = Vec::new();
+    for i in 0..=6 {
+        let u = i as f32 / 6.0;
+        keys.push((1.05 * u, on(c1, 4.62, r1, lerp(-1.85, -0.95, u)), 0.022));
+    }
+    keys.push((1.22, on(c1, 4.90, 1.50, -0.62), 0.021));
+    keys.push((1.36, on(c1, 5.20, 1.10, -0.42), 0.020));
+    // Before the bridge, once about each jewel as the lens finds it, the way that the wheels turn.
+    for i in 0..=9 {
+        let u = i as f32 / 9.0;
+        keys.push((1.52 + 0.70 * u, on(c1, 5.30, lerp(0.66, 0.42, step(0.0, 0.3, u)), lerp(-0.30, 6.45, u)), 0.018));
+    }
+    keys.push((2.42, on(c1, 5.33, 0.92, 7.30), 0.018));
+    for i in 0..=9 {
+        let u = i as f32 / 9.0;
+        keys.push((2.62 + 0.70 * u, on(c2, 5.36, lerp(0.52, 0.38, step(0.0, 0.3, u)), lerp(-0.45, 6.35, u)), 0.017));
+    }
+    // It has caught up with a tooth of the last wheel when that comes by, and stays with it: three turns to a bar.
+    let cut = bar(4);
+    let rate = TAU * story::TURNS / (bar(4) - bar(3));
+    let start = 3.76f32;
+    let n = 60;
+    let way = 1.0f32;
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let t = lerp(from + start, cut + 0.10, u);
+        // At the cut it is at the wheel's foot.
+        let a = std::f32::consts::PI + way * rate * (t - cut);
+        // Every turn lies a little before the last one, so that no two of them are in the same place.
+        let x = 5.44 + 0.012 * rate / TAU * (t - from - start);
+        keys.push((t - from, on(c3, x, r3, a), 0.020));
+    }
+    out.push(Thread::drawn(from, 1.6, cut, &keys, v3(0.0, 0.62, 0.78).unit(), |p, _| v3(12.0, 2.4, -2.0) - p).sparking(0.75).throwing(1.8));
+    out
+}

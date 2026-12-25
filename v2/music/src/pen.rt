@@ -1,0 +1,191 @@
+//! What the light plays when it is a hand. It winds up round the tree, writes a line across the whole sky, and at the
+//! end one over the village. Every letter is a few notes, high where the letter is tall and low where it hangs under the
+//! line, and every note stands where the pen is at that moment.
+
+use crate::ring;
+use crate::{rise, silence, Track};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// Where the words are done, and the pen goes back for one long sweep beneath them.
+const FIRST_SWEEP: f64 = 87.54;
+const LAST_SWEEP: f64 = 119.80;
+/// And where it turns again, to be off.
+const FIRST_TURN: f64 = 87.97;
+const LAST_TURN: f64 = 120.32;
+
+/// From when to when, in seconds.
+fn span(of: [f32; 2]) -> [f64; 2] {
+    [of[0] as f64, of[1] as f64]
+}
+
+/// Who plays a note.
+#[derive(Clone, Copy, PartialEq)]
+pub enum By {
+    Celesta,
+    Bar,
+    Harp,
+}
+
+/// One note of the pen: when, which key, how strong, from which side, and on what.
+pub struct Dot {
+    pub at: f64,
+    key: f64,
+    level: f64,
+    side: f64,
+    by: By,
+}
+
+pub fn dot(at: f64, key: f64, level: f64, side: f64, by: By) -> Dot {
+    Dot { at, key, level, side, by }
+}
+
+/// The nearest note to `key` that belongs to the chord.
+fn within(key: f64, chord: &[u32; 3]) -> f64 {
+    let mut best = key;
+    let mut off = 99.0;
+    for k in 40..112u32 {
+        let d = (k as f64 - key).abs();
+        if chord.contains(&(k % 12)) && d < off {
+            off = d;
+            best = k as f64;
+        }
+    }
+    best
+}
+
+/// Three times round the tree, an octave higher each time and faster and faster, and with the last note it is the star.
+fn swirl(out: &mut Vec<Dot>) {
+    let row = [74.0, 76.0, 77.0, 79.0, 81.0, 82.0, 84.0, 86.0, 88.0, 89.0, 91.0, 93.0, 94.0, 96.0, 98.0, 100.0, 101.0, 103.0, 105.0, 106.0, 108.0];
+    let [from, to] = span(story::SWIRL);
+    for (k, key) in row.iter().enumerate() {
+        let u = k as f64 / row.len() as f64;
+        let t = from + (to - from) * u.powf(0.74);
+        // The circles grow narrower towards the top.
+        let side = (0.90 - 0.75 * u) * (TAU * k as f64 / 7.0).sin();
+        let level = 0.55 + 0.45 * u + if k % 7 == 0 { 0.12 } else { 0.0 };
+        out.push(dot(t, *key, level, side, By::Celesta));
+        out.push(dot(t + 0.004, *key - 12.0, level * 0.9, side, By::Harp));
+        if k >= 7 {
+            out.push(dot(t, *key, level * 0.45, side, By::Bar));
+        }
+    }
+    for (k, key) in [96.0, 101.0, 105.0, 108.0].iter().enumerate() {
+        out.push(dot(to + 0.003 * k as f64, *key, 1.40, 0.0, By::Bar));
+    }
+}
+
+/// "Silent Night", from the left end of the sky to the right in one breath. The ice below has it upside down.
+fn first_line(out: &mut Vec<Dot>, dice: &mut Dice) {
+    let written = [
+        96.0, 101.0, 93.0, 96.0, 105.0, 96.0, 101.0, 98.0, 96.0, 101.0, 105.0, 101.0, // Silent
+        105.0, 96.0, 108.0, 101.0, 96.0, 89.0, 108.0, 101.0, 105.0, 101.0, // Night
+    ];
+    let first = [true, false, false, true, true, false, true, false, true, false, true, false, true, false, false, true, true, false, true, false, true, false];
+    let [from, to] = span(story::FIRST_LINE);
+    let step = (FIRST_SWEEP - from) / written.len() as f64;
+    let turns = [crate::notes::at(28.0), crate::notes::at(28.5)];
+    for (k, key) in written.iter().enumerate() {
+        let u = k as f64 / written.len() as f64;
+        let t = from + step * k as f64 + dice.off(0.005) as f64;
+        let side = -0.90 + 1.75 * u;
+        let level = if first[k] { 0.95 } else { 0.62 } * (0.92 + 0.16 * dice.unit() as f64);
+        out.push(dot(t, *key, level, side, By::Celesta));
+        if *key > 104.0 || first[k] {
+            out.push(dot(t, *key, level * 0.55, side, By::Bar));
+        }
+        let chord = if t < turns[0] - 0.05 {
+            [5, 9, 0]
+        } else if t < turns[1] - 0.05 {
+            [2, 5, 9]
+        } else {
+            [10, 2, 5]
+        };
+        out.push(dot(t + 0.012, within(172.0 - *key, &chord), level * 0.75, side, By::Harp));
+    }
+    // Back under the line in no time, and then out past the one who looks.
+    let down = [108.0, 106.0, 105.0, 103.0, 101.0, 100.0, 98.0, 96.0, 94.0, 93.0, 91.0, 89.0];
+    let left = FIRST_TURN;
+    for (k, key) in down.iter().enumerate() {
+        let u = k as f64 / down.len() as f64;
+        let t = FIRST_SWEEP + (left - FIRST_SWEEP) * u;
+        out.push(dot(t, *key - 12.0, 0.62 - 0.12 * u, 0.85 - 1.65 * u, By::Harp));
+    }
+    let up = [74.0, 76.0, 77.0, 79.0, 81.0, 82.0, 84.0, 86.0, 88.0, 89.0, 91.0, 93.0, 94.0, 96.0, 98.0, 100.0, 101.0, 103.0, 105.0, 106.0, 108.0];
+    for (k, key) in up.iter().enumerate() {
+        let u = k as f64 / (up.len() - 1) as f64;
+        let t = left + (to - 0.02 - left) * u.powf(0.82);
+        let side = -0.80 + 1.80 * u;
+        out.push(dot(t, *key - 12.0, 0.62 + 0.38 * u * u, side, By::Harp));
+    }
+    // What it leaves in the air hangs there until the music turns away.
+    let gone = crate::notes::at(29.0);
+    for (k, key) in [105.0, 110.0, 101.0, 108.0, 105.0, 98.0, 101.0, 110.0, 105.0].iter().enumerate() {
+        let u = k as f64 / 9.0;
+        let t = to + (gone - to) * u.powf(1.15) + dice.off(0.012) as f64;
+        out.push(dot(t, *key - 12.0, 0.50 * (1.0 - 0.72 * u), 0.80 * (0.9 - 1.5 * u) * if k % 2 == 0 { 1.0 } else { 0.4 }, By::Celesta));
+    }
+}
+
+/// "Merry Christmas", small and near, and at the end of its last sweep one clear little bell.
+fn last_line(out: &mut Vec<Dot>, dice: &mut Dice) {
+    let written = [
+        84.0, 91.0, 88.0, 91.0, 88.0, 79.0, // Merry
+        96.0, 91.0, 96.0, 88.0, 91.0, 93.0, 96.0, 88.0, 91.0, 88.0, 86.0, // Christmas
+    ];
+    let [from, to] = span(story::LAST_LINE);
+    // It comes from the tree, up to the right and over the top of the sky.
+    for (k, key) in [79.0, 84.0, 88.0, 91.0, 96.0, 91.0, 88.0].iter().enumerate() {
+        let x = k as f64 / 7.0;
+        out.push(dot(116.0 + 0.86 * x, *key, 0.36, if k < 3 { 0.15 + 0.2 * k as f64 } else { 0.6 - 0.3 * (k - 3) as f64 }, By::Celesta));
+    }
+    for (k, key) in written.iter().enumerate() {
+        let u = k as f64 / written.len() as f64;
+        // Between the words the hand is lifted for a moment.
+        let t = from + (LAST_SWEEP - from) * (u + if k > 5 { 0.02 * (1.0 - u) } else { 0.0 }) + dice.off(0.014) as f64;
+        let level = (if *key > 95.0 || k == 0 { 0.85 } else { 0.58 }) * (0.85 + 0.30 * dice.unit() as f64);
+        // Every second one is enough: it is a small hand, and the box plays, too.
+        if k % 2 == 0 {
+            out.push(dot(t, *key, level, -0.45 + 0.90 * u, By::Celesta));
+        }
+    }
+    for (k, key) in [91.0, 88.0, 86.0, 84.0, 79.0].iter().enumerate() {
+        let u = k as f64 / 5.0;
+        out.push(dot(LAST_SWEEP + (LAST_TURN - LAST_SWEEP) * u, *key, 0.40 - 0.08 * u, 0.45 - 0.85 * u, By::Celesta));
+    }
+    for (k, key) in [79.0, 84.0, 86.0, 88.0, 91.0, 93.0, 98.0].iter().enumerate() {
+        let u = k as f64 / 7.0;
+        out.push(dot(LAST_TURN + (to - LAST_TURN) * u.powf(0.92), *key, 0.36 + 0.16 * u, -0.40 + 0.45 * u, By::Celesta));
+    }
+    out.push(dot(to, 96.0, 1.90, 0.0, By::Bar));
+    out.push(dot(to, 108.0, 0.60, 0.0, By::Bar));
+}
+
+/// All of it: how it comes straight, and what the hall is to get. `bright` is how strong it is in the great verse, and
+/// `small` at the end.
+pub fn pen(bright: f64, small: f64) -> Track {
+    let mut dice = Dice::new(1224);
+    let mut dots = Vec::new();
+    swirl(&mut dots);
+    first_line(&mut dots, &mut dice);
+    last_line(&mut dots, &mut dice);
+    let mut out = silence();
+    let past = story::FIRST_LINE[1] as f64;
+    for d in &dots {
+        let quiet = d.at > story::LAST_LINE[0] as f64 - 1.0;
+        let gain = if quiet { small } else { bright * (1.0 + 0.4 * rise(FIRST_SWEEP + 0.5, past, d.at) * (1.0 - rise(past, past + 0.1, d.at))) };
+        strike(&mut out, d, gain, if quiet { 3.4 } else { 2.2 }, if quiet { 0.18 } else { 0.28 }, &mut dice);
+    }
+    out
+}
+
+/// Plays one note at its place. `long` and `bright` are for the bars of steel.
+pub fn strike(out: &mut Track, d: &Dot, gain: f64, long: f64, bright: f64, dice: &mut Dice) {
+    let (sound, own) = match d.by {
+        By::Celesta => (ring::celesta(d.at, d.key, d.level, dice), 1.0),
+        By::Bar => (ring::chime(d.at, d.key, d.level, long, bright, dice), 0.55),
+        By::Harp => (ring::harp(d.at, d.key, d.level, dice), 1.0),
+    };
+    sound.around(out, gain * own, d.side);
+}

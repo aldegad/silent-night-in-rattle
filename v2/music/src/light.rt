@@ -1,0 +1,269 @@
+//! The line of light, where it comes near. It never sings, for a tone that glides is soon taken for a voice: it plays.
+//! Quick rows of small notes stand where the light is at that moment, in the harmony of that moment, and where it passes
+//! the lens they carry a push of air and a cloud of sparks with them. Everywhere else the music has it already.
+
+use crate::filter::{through, Biquad, Hiss, Sweep};
+use crate::pen::{self, dot, By, Dot};
+use crate::ring::{self, Sound};
+use crate::scenes::bloom;
+use crate::{db, rise, silence, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// A row of notes from one moment to another, and from one side to the other. With `bend` above one they come faster and
+/// faster, and below one slower and slower. The harp has them too, an octave lower.
+fn row(out: &mut Vec<Dot>, span: [f64; 2], keys: &[f64], side: [f64; 2], level: [f64; 2], bend: f64) {
+    for (k, key) in keys.iter().enumerate() {
+        let x = k as f64 / keys.len() as f64;
+        let t = span[0] + (span[1] - span[0]) * x.powf(1.0 / bend);
+        let (s, a) = (side[0] + (side[1] - side[0]) * x, level[0] + (level[1] - level[0]) * x);
+        out.push(dot(t, *key, a, s, if *key > 100.0 { By::Bar } else { By::Celesta }));
+        out.push(dot(t + 0.003, *key - 12.0, a * 0.85, s, By::Harp));
+    }
+}
+
+/// Air that something hot pushes aside as it passes: a soft body that sinks from `pitch` to `pitch`, as of all that
+/// passes, and above it a hiss that stays a little longer.
+fn push(out: &mut Track, from: f64, swell: f64, long: f64, side: [f64; 2], pitch: [f64; 2], level: f64, seed: u64) {
+    let speed = SPEED as f64;
+    let mut hiss = [Hiss::new(seed), Hiss::new(seed + 1)];
+    let mut body = [[Biquad::high(130.0, 0.6), Biquad::low(520.0, 0.6)]; 2];
+    let mut edge = [Sweep::new(); 2];
+    let mut fine = [[Biquad::high(6_000.0, 0.6), Biquad::low(12_500.0, 0.6)]; 2];
+    let first = (from * speed) as usize;
+    for i in 0..((swell + long * 1.6) * speed) as usize {
+        if first + i >= out.len() {
+            break;
+        }
+        let u = i as f64 / speed;
+        let up = rise(0.0, swell, u);
+        let gone = (u - swell).max(0.0) / long;
+        let s = side[0] + (side[1] - side[0]) * rise(0.0, swell + long * 0.5, u);
+        let (r, l) = ((s + 1.0) * 0.785_398).sin_cos();
+        let f = pitch[0] * (pitch[1] / pitch[0]).powf(rise(0.0, swell + long * 0.8, u));
+        for ch in 0..2 {
+            let x = hiss[ch].next();
+            let y = 1.4 * through(&mut body[ch], x) * (-9.0 * gone).exp() + 0.55 * edge[ch].next(x, f, 0.65).1 * (-6.5 * gone).exp() + 0.08 * through(&mut fine[ch], x) * (-4.6 * gone).exp();
+            out[first + i][ch] += (y * up * level * if ch == 0 { l } else { r }) as f32;
+        }
+    }
+}
+
+/// A cloud of sparks, each a splinter of light a few thousandths of a second long. It is thickest at the start.
+fn sparks(out: &mut Track, from: f64, long: f64, side: [f64; 2], level: f64, seed: u64) {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(seed);
+    let mut t = from;
+    while t < from + long {
+        let x = (t - from) / long;
+        let left = (1.0 - x) * (1.0 - x);
+        let f = 4_200.0 * (dice.between(0.0, 1.05) as f64).exp();
+        let ring = (0.001 + 0.007 * (dice.unit() as f64).powi(2)) * speed;
+        let a = level * 0.045 * left.sqrt() * db(-18.0 * dice.unit() as f64);
+        let s = side[0] + (side[1] - side[0]) * x + dice.off(0.35) as f64;
+        let (r, l) = ((s.max(-1.0).min(1.0) + 1.0) * 0.785_398).sin_cos();
+        let first = (t * speed) as usize;
+        for j in 0..(ring * 6.0) as usize {
+            if first + j >= out.len() {
+                break;
+            }
+            let y = a * (-(j as f64) / ring).exp() * (1.0 - (-(j as f64) / 9.0).exp()) * (TAU * f * j as f64 / speed).sin();
+            out[first + j][0] += (y * l) as f32;
+            out[first + j][1] += (y * r) as f32;
+        }
+        t += -((1.0 - dice.unit() as f64).max(1e-6)).ln() / (200.0 + 2_200.0 * left);
+    }
+}
+
+/// Before the first note the light winds the spring, and with each click of the ratchet a tooth or two of the comb answer:
+/// they stand on the first, the fourth and the fifth chord, each higher than the last, and the box will go on with the
+/// first again. Gives when, which key, and how strong.
+pub fn over_the_comb() -> Vec<(f64, u32, f64)> {
+    let mut out = Vec::new();
+    for (keys, click) in [[72, 76], [77, 81], [79, 83]].iter().zip(&story::CLICKS) {
+        out.push((*click as f64 + 0.004, keys[0], 0.34));
+        out.push((*click as f64 + 0.022, keys[1], 0.30));
+    }
+    out
+}
+
+/// The strings of the harp that it runs over: down them all as it falls past, once and a half round the key, up through
+/// each chord to its click, and away.
+fn over_the_strings(dots: &mut Vec<Dot>) {
+    let falls = [96, 95, 91, 89, 88, 84, 83, 79, 77, 76, 72, 71, 67, 65, 64, 60];
+    for (k, key) in falls.iter().enumerate() {
+        let x = k as f64 / falls.len() as f64;
+        dots.push(dot(0.004 + 0.27 * x, *key as f64, 0.46 + 0.20 * x, -0.9 + 1.8 * x, By::Harp));
+    }
+    for (k, key) in [60.0, 64.0, 67.0, 72.0, 67.0].iter().enumerate() {
+        let x = k as f64 / 5.0;
+        dots.push(dot(0.29 + 0.30 * x.powf(1.2), *key, 0.40 - 0.10 * x, 0.8 * (TAU * (0.2 + 1.3 * x)).sin(), By::Harp));
+    }
+    let wound: [[f64; 6]; 3] = [[55.0, 60.0, 64.0, 67.0, 72.0, 76.0], [57.0, 60.0, 65.0, 69.0, 72.0, 77.0], [59.0, 62.0, 65.0, 67.0, 71.0, 74.0]];
+    for (n, (keys, click)) in wound.iter().zip(&story::CLICKS).enumerate() {
+        for (k, key) in keys.iter().enumerate() {
+            let x = k as f64 / 6.0;
+            dots.push(dot(*click as f64 - 0.38 * (1.0 - x).powf(0.85), *key, 0.34 + 0.05 * n as f64 + 0.24 * x, 0.7 * (TAU * x).sin(), By::Harp));
+        }
+    }
+    let go = story::LET_GO as f64;
+    for (k, key) in [55.0, 59.0, 62.0, 67.0, 71.0, 74.0, 79.0, 83.0].iter().enumerate() {
+        let x = k as f64 / 8.0;
+        dots.push(dot(go + 0.03 + 0.26 * x, *key, 0.46 + 0.14 * x, -0.95 * x, By::Harp));
+    }
+}
+
+/// What else is heard of it there: the blow of its heat, the air, the sparks, and deep strings that take up each click.
+pub fn first_flight() -> Track {
+    let mut dice = Dice::new(2401);
+    let mut out = silence();
+    ring::thud(0.0, 0.46, &mut dice).lay(&mut out, 1.0, 0.0);
+    push(&mut out, 0.0, 0.004, 0.40, [-1.0, 1.0], [2_200.0, 420.0], 0.24, 2402);
+    sparks(&mut out, 0.0, 0.60, [-0.6, 0.6], 0.32, 2404);
+    let go = story::LET_GO as f64;
+    let mut dots = Vec::new();
+    over_the_strings(&mut dots);
+    let deep: [(f64, [f64; 4], f64); 5] = [
+        (0.0, [36.0, 43.0, 48.0, 55.0], 1.0),
+        (story::CLICKS[0] as f64, [36.0, 43.0, 48.0, 52.0], 0.62),
+        (story::CLICKS[1] as f64, [41.0, 48.0, 53.0, 57.0], 0.72),
+        (story::CLICKS[2] as f64, [43.0, 50.0, 55.0, 59.0], 0.84),
+        (go, [31.0, 43.0, 50.0, 55.0], 0.90),
+    ];
+    for (t, keys, level) in deep {
+        for (k, key) in keys.iter().enumerate() {
+            dots.push(dot(t + 0.007 * k as f64, *key, level, -0.3 + 0.2 * k as f64, By::Harp));
+        }
+        sparks(&mut out, t, 0.30, [0.1, if t == go { -1.0 } else { 0.1 }], 0.10, 2410 + (t * 100.0) as u64);
+    }
+    // The catch lets go, and it is off to the left.
+    push(&mut out, go, 0.05, 0.30, [0.0, -1.0], [2_600.0, 600.0], 0.20, 2422);
+    for d in &dots {
+        pen::strike(&mut out, d, 0.076, 2.2, 0.30, &mut dice);
+    }
+    out
+}
+
+/// From the star to midnight. It leaps out of the star and comes down in a high arc to the left, runs once round the clock
+/// of the tower, and then winds about the great bell, until the bronze sings as a glass does under a wet finger.
+fn vigil(out: &mut Track, dots: &mut Vec<Dot>, dice: &mut Dice) {
+    sparks(out, 71.50, 0.5, [0.3, 0.1], 0.45, 2520);
+    row(dots, [71.50, 71.76], &[86.0, 90.0, 93.0, 98.0], [0.2, 0.6], [0.45, 0.70], 1.0);
+    for (k, key) in [102.0, 98.0, 93.0, 98.0, 93.0, 90.0, 86.0].iter().enumerate() {
+        let x = k as f64 / 7.0;
+        dots.push(dot(71.80 + 1.60 * x.powf(1.12), *key, 0.62 - 0.32 * x, 0.65 - 1.55 * x, By::Celesta));
+    }
+    // The hands go round, and the wheel behind them ticks. Then the face lights up, and its little bell strikes.
+    for k in 0..9 {
+        let x = k as f64 / 9.0;
+        let t = 73.62 + 0.87 * x;
+        let mut s = Sound::new(t, 0.06);
+        s.strike(t, &[ring::mode(1_240.0, 0.30, 0.016), ring::mode(3_050.0, 0.42, 0.012), ring::mode(4_720.0, 0.30, 0.008), ring::mode(420.0, 0.20, 0.020)], 0.000_12, dice);
+        s.around(out, 0.020 + 0.020 * x, 0.55 * (TAU * 1.25 * x).sin());
+    }
+    ring::tower(74.49, 74.0, 0.050, 3.6, dice).around(out, 1.0, -0.15);
+    // Each ring of gold on the bell is a chord, the stars are a run, and the leaves are a wreath.
+    let gold: [(f64, &[f64]); 6] = [(78.2, &[81.0, 86.0]), (78.5, &[86.0, 90.0]), (79.4, &[86.0, 91.0, 94.0]), (82.0, &[84.0, 88.0, 91.0]), (82.25, &[88.0, 91.0, 94.0]), (82.5, &[91.0, 94.0, 100.0])];
+    for (t, keys) in gold {
+        for (k, key) in keys.iter().enumerate() {
+            dots.push(dot(t + 0.016 * k as f64, *key, 0.50 + 0.04 * (t - 78.2), -0.25 + 0.25 * k as f64, if t < 82.0 { By::Celesta } else { By::Bar }));
+            dots.push(dot(t + 0.016 * k as f64, *key - 12.0, 0.50 + 0.04 * (t - 78.2), -0.25 + 0.25 * k as f64, By::Harp));
+        }
+    }
+    row(dots, [80.20, 80.62], &[84.0, 86.0, 91.0, 94.0, 96.0, 98.0, 103.0, 106.0], [-0.7, 0.7], [0.45, 0.62], 1.0);
+    row(dots, [81.30, 81.80], &[96.0, 91.0, 94.0, 86.0, 91.0, 84.0, 86.0, 91.0, 94.0], [0.7, -0.7], [0.48, 0.60], 1.0);
+    // The tones of the bell itself, those of them that belong to each chord. They stand still, and it goes round in them.
+    let sings: [(f64, f64, f64, f64); 11] = [
+        (57.0, 77.75, 78.95, 0.030), (69.0, 77.75, 78.95, 0.014),
+        (53.0, 78.80, 81.95, 0.036), (65.0, 78.80, 81.95, 0.022),
+        (60.0, 80.15, 83.34, 0.030), (72.0, 80.15, 83.34, 0.018),
+        (55.0, 81.75, 83.34, 0.040), (64.0, 81.75, 83.34, 0.032),
+        (76.0, 81.75, 83.34, 0.022), (79.0, 82.45, 83.34, 0.020), (84.0, 82.45, 83.34, 0.016),
+    ];
+    let speed = SPEED as f64;
+    for (key, from, to, level) in sings {
+        let (f, first) = (crate::pitch(key), (from * speed) as usize);
+        let mut turn = [dice.unit() as f64, dice.unit() as f64];
+        for i in 0..((to - from) * speed) as usize {
+            let t = from + i as f64 / speed;
+            let round = 5.0 * ((t - 77.75) / 4.8).max(0.0).powf(1.5);
+            let (s, c) = (TAU * round).sin_cos();
+            let e = level * rise(0.0, 0.9_f64.min((to - from) * 0.7), t - from) * (1.0 - rise(to - 0.12, to, t)) * (0.45 + 0.75 * rise(78.0, 83.2, t)) * (1.0 + 0.34 * c);
+            turn[0] += (f - 0.35) / speed;
+            turn[1] += (f + 0.35) / speed;
+            let y = [(turn[0] * TAU).sin(), (turn[1] * TAU).sin()];
+            let (r, l) = ((0.6 * s + 1.0) * 0.785_398).sin_cos();
+            out[first + i][0] += (e * l * (0.8 * y[0] + 0.35 * y[1])) as f32;
+            out[first + i][1] += (e * r * (0.35 * y[0] + 0.8 * y[1])) as f32;
+        }
+    }
+}
+
+/// The places on its way where it is quite near.
+pub fn flight() -> Track {
+    let mut dice = Dice::new(2501);
+    let mut out = silence();
+    let mut dots = Vec::new();
+    // Out of the mountain: to the right, up to the left, close by, and down on the track.
+    push(&mut out, 22.04, 0.05, 0.22, [0.0, 0.8], [2_000.0, 600.0], 0.06, 2502);
+    sparks(&mut out, 22.05, 0.7, [0.4, -0.6], 0.22, 2504);
+    row(&mut dots, [22.06, 22.28], &[72.0, 76.0, 79.0, 84.0, 88.0], [0.0, 0.8], [0.50, 0.70], 1.0);
+    row(&mut dots, [22.28, 22.60], &[91.0, 96.0, 100.0, 103.0, 108.0, 103.0, 100.0], [0.8, -1.0], [0.70, 0.90], 1.0);
+    row(&mut dots, [22.60, 22.78], &[96.0, 91.0, 88.0, 84.0], [-1.0, 0.0], [0.90, 0.80], 1.0);
+    // The rails take it up, and it runs off along them both ways.
+    for (k, late) in [0.0, 0.13, 0.29, 0.50].iter().enumerate() {
+        let (a, side) = (0.85 * db(-4.5 * k as f64), 0.30 + 0.23 * k as f64);
+        dots.push(dot(22.78 + late, 84.0, a, -side, By::Bar));
+        dots.push(dot(22.78 + late + 0.02, 91.0, a * 0.8, side, By::Bar));
+    }
+    vigil(&mut out, &mut dots, &mut dice);
+    // Away from beneath the first line, close past the ear.
+    push(&mut out, 87.99, 0.32, 0.20, [-0.6, 1.0], [1_900.0, 600.0], 0.07, 2512);
+    sparks(&mut out, 88.05, 0.8, [-0.2, 1.0], 0.50, 2514);
+    // Round and round the lantern, nearer and nearer, till the glass is touched.
+    let touch = crate::notes::at(story::TOUCH as f64);
+    let (from, keys) = (99.96, [89.0, 93.0, 96.0, 93.0, 96.0, 101.0, 96.0, 101.0, 105.0, 101.0, 105.0, 108.0, 105.0, 108.0]);
+    for k in 0..40 {
+        let x = k as f64 / 40.0;
+        let t = from + (touch - 0.03 - from) * (1.0 - (1.0 - x).powf(1.0) * (1.0 - 0.45 * x)) / 1.0;
+        let key = keys[(x * 11.0) as usize + k % 3];
+        dots.push(dot(t, key, 0.30 + 0.75 * x * x, (0.95 - 0.85 * x) * (TAU * 6.0 * x.powf(1.4)).sin(), By::Bar));
+    }
+    for d in &dots {
+        pen::strike(&mut out, d, if d.at < 40.0 { 0.017 } else { 0.041 }, 1.8, if d.at < 40.0 { 0.18 } else { 0.26 }, &mut dice);
+    }
+    out
+}
+
+/// It has gone through the glass, and all at once it is in a room that is a hundred times as large: one clear stroke on
+/// the glass, and then a deep, soft chord that opens to both sides.
+pub fn opens(t: f64) -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(2601);
+    let speed = SPEED as f64;
+    for (key, level, side) in [(84.0, 0.230, 0.0), (96.0, 0.026, 0.15), (72.0, 0.080, -0.15)] {
+        ring::glass(t, key, level, 0.000_6, 8.0, &mut dice).around(&mut out, 1.0, side);
+    }
+    let mut tick = Sound::new(t, 0.05);
+    tick.burst(t, 3_000.0, 11_000.0, 0.14, 0.000_15, 0.004, 2602);
+    tick.around(&mut out, 1.0, 0.0);
+    let from = t + 0.18;
+    let first = (from * speed) as usize;
+    for (key, level, long) in [(36.0, 0.34, 2.6), (43.0, 0.16, 2.3), (48.0, 0.20, 2.8), (55.0, 0.09, 2.4), (60.0, 0.05, 2.2)] {
+        for side in [-1.0f64, 1.0] {
+            let f = crate::pitch(key) * (1.0 + side * 0.000_9);
+            let mut turn = dice.unit() as f64;
+            for i in 0..((long * 1.6) * speed) as usize {
+                let u = i as f64 / speed;
+                let e = level * rise(0.0, 0.34, u) * (-4.6 * (u - 0.34).max(0.0) / long).exp() * (1.0 - rise(long * 1.3, long * 1.6, u));
+                turn += f / speed;
+                let y = e * ((turn * TAU).sin() + 0.18 * (2.0 * turn * TAU).sin());
+                let wide = 0.80 * rise(0.0, 0.7, u) * rise(60.0, 130.0, f);
+                out[first + i][0] += (y * (1.0 - side * wide)) as f32 * 0.42;
+                out[first + i][1] += (y * (1.0 + side * wide)) as f32 * 0.42;
+            }
+        }
+    }
+    out
+}

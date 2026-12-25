@@ -1,0 +1,108 @@
+//! Sample points. A pixel's samples follow a Sobol' sequence of two dimensions, scrambled as Owen describes by
+//! Laine and Karras's hash (Burley, "Practical Hash-based Owen Scrambling", 2020), with a new pair for each choice.
+
+pub use kernels::dice::{hash as hash_u32, hash2, hash3, unit_of};
+
+#[inline(always)]
+fn flip(x: u32) -> u32 {
+    let x = (x << 16) | (x >> 16);
+    let x = ((x & 0x00ff_00ff) << 8) | ((x & 0xff00_ff00) >> 8);
+    let x = ((x & 0x0f0f_0f0f) << 4) | ((x & 0xf0f0_f0f0) >> 4);
+    let x = ((x & 0x3333_3333) << 2) | ((x & 0xcccc_cccc) >> 2);
+    ((x & 0x5555_5555) << 1) | ((x & 0xaaaa_aaaa) >> 1)
+}
+
+/// Each bit is changed only by those below it, so on flipped bits this is a nested scramble.
+#[inline(always)]
+fn stir(x: u32, seed: u32) -> u32 {
+    let mut x = x.wrapping_add(seed);
+    x ^= x.wrapping_mul(0x6c50_b47c);
+    x ^= x.wrapping_mul(0xb82f_1e52);
+    x ^= x.wrapping_mul(0xc7af_e638);
+    x ^ x.wrapping_mul(0x8d22_f6e6)
+}
+
+/// The second dimension of Sobol's sequence, from the first: Pascal's triangle of odd numbers as shifts.
+#[inline(always)]
+fn second(x: u32) -> u32 {
+    let mut x = x;
+    x ^= x << 16;
+    x ^= (x & 0x00ff_00ff) << 8;
+    x ^= (x & 0x0f0f_0f0f) << 4;
+    x ^= (x & 0x3333_3333) << 2;
+    x ^ ((x & 0x5555_5555) << 1)
+}
+
+#[derive(Clone, Copy)]
+pub struct Sampler {
+    seed: u32,
+    index: u32,
+    dim: u32,
+}
+
+impl Sampler {
+    #[inline(always)]
+    pub fn new(x: u32, y: u32, frame: u32, index: u32) -> Sampler {
+        Sampler {
+            seed: hash3(x, y, frame),
+            index,
+            dim: 0,
+        }
+    }
+
+    /// The next two choices of this sample, in [0, 1).
+    #[inline(always)]
+    pub fn pair(&mut self) -> (f32, f32) {
+        self.dim = self.dim.wrapping_add(1);
+        let seed = hash2(self.seed, self.dim);
+        if self.dim > 24 {
+            let a = hash2(seed, self.index);
+            return (unit_of(a), unit_of(hash_u32(a ^ 0x5bd1_e995)));
+        }
+        // The order of the samples is shuffled, so that the pairs of different choices are independent.
+        let i = stir(flip(self.index), seed);
+        let a = flip(stir(flip(i), seed ^ 0xa5a5_1c3d));
+        let b = flip(stir(flip(second(i)), seed ^ 0x3c6e_f372));
+        (unit_of(a), unit_of(b))
+    }
+
+    #[inline(always)]
+    pub fn one(&mut self) -> f32 {
+        self.pair().0
+    }
+}
+
+/// Plain random numbers, for building the scene.
+#[derive(Clone, Copy)]
+pub struct Dice {
+    state: u64,
+}
+
+impl Dice {
+    pub fn new(seed: u64) -> Dice {
+        let mut d = Dice { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d };
+        d.bits();
+        d
+    }
+
+    pub fn bits(&mut self) -> u32 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) as u32
+    }
+
+    pub fn unit(&mut self) -> f32 {
+        unit_of(self.bits())
+    }
+
+    pub fn between(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.unit()
+    }
+
+    /// Between -a and a.
+    pub fn off(&mut self, a: f32) -> f32 {
+        self.between(-a, a)
+    }
+}

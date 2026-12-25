@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "render",
+    const_eval = True,
+    deps = [
+        "//accel",
+        "//kernels",
+        "//maths",
+        "//stage",
+        "@rattle//library/std",
+    ],
+)

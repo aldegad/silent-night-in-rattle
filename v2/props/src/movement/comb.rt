@@ -1,0 +1,60 @@
+//! The comb: forty-five teeth of steel, each a model of its own as each one moves.
+
+use crate::movement::*;
+use crate::movement::shape::{cut, Bench, Skins};
+use craft::mesh::{Mesh, CAPPED};
+use craft::mesh::smooth_path;
+use maths::v3;
+
+/// A tooth. Nought is on its top, in its middle, where the comb's body begins, and the tip is at -z.
+pub fn tooth(i: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let long = tooth_long(i);
+    let w = 0.0535;
+    let s = Bench::lying(0.0);
+    let ground = Skins { face: metal(STEEL, ALONG_Z), side: metal(STEEL, SATIN), edge: metal(STEEL, POLISHED) };
+    // Seen from above: broad as far as its shoulders, and then drawn in to a tip as wide as a pin is thick.
+    let neck = 0.40;
+    let tip = 0.0225;
+    let outline = [
+        (0.055, w),
+        (-long + neck, w),
+        (-long + neck * 0.86, w * 0.965),
+        (-long + neck * 0.72, w * 0.86),
+        (-long + 0.055, tip + 0.0050),
+        (-long + 0.008, tip),
+        (-long, tip - 0.007),
+        (-long, -tip + 0.007),
+        (-long + 0.008, -tip),
+        (-long + 0.055, -tip - 0.0050),
+        (-long + neck * 0.72, -w * 0.86),
+        (-long + neck * 0.86, -w * 0.965),
+        (-long + neck, -w),
+        (0.055, -w),
+    ];
+    cut(&mut m, &s, &outline, &[], -THICK, 0.0, 0.0085, ground);
+    // The bass is slowed with lead under its tips.
+    let k = 1.0 - i as f32 / 21.0;
+    if k > 0.0 {
+        let l = 0.16 + 0.62 * k;
+        let deep = 0.07 + 0.17 * k;
+        let from = -long + 0.062;
+        let block = [(from, 0.046), (from, -0.046), (from + l, -0.046), (from + l, 0.046)];
+        let lead = Skins { face: metal(LEAD, SATIN), side: metal(LEAD, SATIN), edge: metal(LEAD, SATIN) };
+        cut(&mut m, &s, &block, &[], -THICK - deep, -THICK + 0.001, 0.010, lead);
+    }
+    // A damper: a hair of steel under the tip, which stills the tooth before a pin takes it up again.
+    if i >= 6 {
+        let z = -long;
+        let y = -THICK - if k > 0.0 { 0.07 + 0.17 * k } else { 0.0 };
+        let path = [
+            v3(0.0, y + 0.004, z + 0.46),
+            v3(0.0, y - 0.045, z + 0.36),
+            v3(0.0, y - 0.078, z + 0.22),
+            v3(0.0, y - 0.070, z + 0.11),
+            v3(0.0, y - 0.022, z + 0.058),
+        ];
+        m.pipe(&smooth_path(&path, 6), 8, CAPPED, metal(STEEL, POLISHED), |_, _| 0.0052);
+    }
+    m
+}

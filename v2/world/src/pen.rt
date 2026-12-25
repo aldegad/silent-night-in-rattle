@@ -1,0 +1,489 @@
+//! Where the line of light goes in the valley, shot by shot: the wheel draws it, it lays the rails and threads the arches,
+//! winds round the bear, lights the houses, follows the skates, climbs the tree, writes across the sky, goes up with the
+//! lantern, through the glass and out of the window, and writes once more.
+//!
+//! Much of it is told by where it shall be in the picture: so far across and up, in halves of the picture's height, and
+//! so far ahead of the lens.
+
+use crate::shots::{self, view};
+use crate::thread::{Page, Thread};
+use crate::valley::{self, Valley, GLOBE_R};
+use crate::{cast, land};
+use letters::script;
+use craft::bell;
+use maths::{lerp, sat, step, v3, Pose, PI, TAU, V3};
+use props::{fir::Fir, railway, town, train};
+use story::{when, FIRST_LINE, LAST_LINE, SIGNED, SWIRL};
+
+/// The place that lies `across` and `up` in the picture of the moment `t`, `far` ahead.
+fn seen(set: &Valley, t: f32, across: f32, up: f32, far: f32) -> V3 {
+    let v = view(set, t);
+    let (ahead, right, over) = axes(set, t);
+    let half = (v.angle.to_radians() * 0.5).tan();
+    v.eye + (ahead + right * (across * half) + over * (up * half)) * far
+}
+
+fn axes(set: &Valley, t: f32) -> (V3, V3, V3) {
+    let v = view(set, t);
+    let ahead = (v.to - v.eye).unit();
+    let right = ahead.cross(V3::UP).unit();
+    (ahead, right, right.cross(ahead))
+}
+
+/// The edge of a broad pen that is held aslant before the lens at `t`.
+fn nib(set: &Valley, t: f32) -> V3 {
+    let (_, right, over) = axes(set, t);
+    (right * 0.72 + over * 0.70).unit()
+}
+
+type Key = (f32, V3, f32);
+
+/// A line through the air that shows its broad side to the lens.
+fn free(set: &Valley, from: f32, stay: f32, until: f32, keys: &[Key]) -> Thread {
+    let edge = nib(set, from + 0.5 * keys[keys.len() - 1].0);
+    Thread::drawn(from, stay, until, keys, edge, |p, t| view(set, (t + 0.25).min(until - 0.02)).eye - p)
+}
+
+pub fn lines(set: &Valley) -> Vec<Thread> {
+    let mut out = Vec::new();
+    wheel(set, &mut out);
+    rails(set, &mut out);
+    arches(set, &mut out);
+    bear(&mut out, set);
+    lane(set, &mut out);
+    skates(set, &mut out);
+    roofs(set, &mut out);
+    tree(set, &mut out);
+    clock(set, &mut out);
+    ring(set, &mut out);
+    sky(set, &mut out);
+    lantern(set, &mut out);
+    rise(set, &mut out);
+    glass(set, &mut out);
+    away(set, &mut out);
+    out
+}
+
+/// A place on the head of one of the two rails.
+fn railhead(set: &Valley, s: f32, hand: f32) -> V3 {
+    let (p, d) = set.rail(s);
+    p + V3::UP.cross(d).unit() * (hand * railway::RAIL_AT) + V3::UP * 0.0016
+}
+
+/// The driving wheel draws it where it rolls, and then it runs ahead, out of the hill.
+fn wheel(set: &Valley, out: &mut Vec<Thread>) {
+    let (a, b) = (when(shots::WHEELS) - 0.8, when(shots::TUNNEL));
+    let go = when(5.2);
+    let keys: Vec<Key> = (0..=80)
+        .map(|i| {
+            let t = lerp(a, b, i as f32 / 80.0);
+            let lead = 2.6 * sat((t - go) / (b - go)).powi(3);
+            (t - a, railhead(set, cast::front(t) + train::AXLES[1] + lead, -1.0), 0.0021)
+        })
+        .collect();
+    let line = Thread::drawn(a, 0.0, b, &keys, V3::UP, |p, t| view(set, t.clamp(a + 0.81, b - 0.02)).eye - p);
+    out.push(line.sparking(0.20).throwing(1.4));
+}
+
+/// It bursts out of the tunnel ahead of the engine, swings once round before the lens, comes down on the line, and is the
+/// rails.
+fn rails(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::VIADUCT);
+    let from = when(shots::TUNNEL) + 0.02;
+    let v = from + 0.4;
+    let mid = |s: f32, y: f32| set.rail(s).0 + V3::UP * y;
+    let keys = [
+        (0.00, mid(-2.0, 0.10), 0.012),
+        (0.16, mid(-0.30, 0.17), 0.012),
+        (0.27, seen(set, v, 0.42, 0.12, 0.80), 0.013),
+        (0.38, seen(set, v, 1.05, 0.42, 0.58), 0.012),
+        (0.49, seen(set, v, 0.62, 0.80, 0.46), 0.010),
+        (0.60, seen(set, v, -0.35, 0.62, 0.40), 0.009),
+        (0.70, seen(set, v, -0.98, 0.02, 0.42), 0.009),
+        (0.79, seen(set, v, -0.62, -0.50, 0.56), 0.010),
+        (0.88, mid(0.42, 0.02), 0.008),
+        (0.93, mid(0.62, 0.002), 0.005),
+    ];
+    out.push(free(set, from, 1.5, end, &keys).sparking(0.30).throwing(1.6));
+    for hand in [-1.0f32, 1.0] {
+        let on = |s0: f32, s1: f32, bend: f32, long: f32| -> Vec<Key> {
+            (0..=24).map(|i| { let u = i as f32 / 24.0; (u * long, railhead(set, lerp(s0, s1, u.powf(bend)), hand), 0.0032) }).collect()
+        };
+        let up = |_: V3, _: f32| V3::UP;
+        let side = |s: f32| V3::UP.cross(set.rail(s).1).unit();
+        out.push(Thread::drawn(from + 0.88, 0.0, end, &on(0.50, 5.2, 1.5, 1.1), side(1.0), up).sparking(0.16));
+        out.push(Thread::drawn(from + 0.88, 0.0, end, &on(0.50, -2.4, 1.2, 0.30), side(0.0), up));
+    }
+}
+
+/// It threads the arches one after another, before the train, and comes down over the ice, which shows it all once more.
+fn arches(set: &Valley, out: &mut Vec<Thread>) {
+    let (cut, end) = (when(shots::VIADUCT), when(shots::WAGON));
+    let bay = (land::VIADUCT.1 - land::VIADUCT.0) / 10.0;
+    let mut keys: Vec<Key> = Vec::new();
+    let place = |s: f32, off: f32, y: f32| { let (p, d) = set.rail(s); p + V3::UP.cross(d).unit() * off + V3::UP * y };
+    keys.push((0.0, place(land::VIADUCT.0 - 1.1, -0.30, 0.16), 0.014));
+    let mut t = 0.22;
+    for k in 0..7 {
+        let s = land::VIADUCT.0 + bay * k as f32;
+        let hand = if k % 2 == 0 { -1.0 } else { 1.0 };
+        keys.push((t, place(s, hand * 0.29, -0.13 + 0.05 * hand), 0.016));
+        t += 0.135;
+        keys.push((t, place(s + bay * 0.5, 0.0, -0.33), 0.014));
+        t += 0.135;
+    }
+    let v = cut + 2.6;
+    // A wide turn back.
+    keys.push((t, seen(set, v, -1.02, 0.27, 1.90), 0.014));
+    keys.push((t + 0.10, seen(set, v, -1.40, 0.00, 1.60), 0.014));
+    keys.push((t + 0.21, seen(set, v, -1.12, -0.42, 1.30), 0.013));
+    keys.push((t + 0.34, seen(set, v, -0.40, -0.62, 1.08), 0.012));
+    keys.push((t + 0.50, seen(set, v, 0.35, -0.50, 0.92), 0.010));
+    keys.push((t + 0.66, seen(set, v, 0.88, -0.10, 0.72), 0.008));
+    keys.push((t + 0.82, seen(set, v, 1.10, 0.55, 0.50), 0.006));
+    keys.push((t + 1.02, seen(set, v, 2.40, 1.30, 0.20), 0.004));
+    out.push(free(set, cut + 0.10, 0.0, end, &keys).sparking(0.45).throwing(2.0));
+}
+
+/// It comes in over the lens's shoulder, winds round the bear, and is off into the night ahead.
+fn bear(out: &mut Vec<Thread>, set: &Valley) {
+    let end = when(shots::STATION);
+    let from = when(shots::WAGON) + 0.30;
+    // Told from the seat, with z towards the lens.
+    let mut keys: Vec<Key> = vec![(0.0, v3(-1.30, 0.55, -0.30), 0.0060), (0.13, v3(-0.42, 0.20, -0.02), 0.0040), (0.24, v3(-0.150, 0.055, 0.050), 0.0030)];
+    // Over its lap, over its breast, and over its head: never before its face.
+    let n = 40;
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let a = -0.75 + u * 3.0 * TAU;
+        let r = 0.080 - 0.012 * u;
+        keys.push((0.31 + 1.50 * u.powf(0.85), v3(a.sin() * r, 0.018 + 0.062 * u + 0.042 * step(0.38, 0.72, u), a.cos() * r + 0.004), 0.0027));
+    }
+    // Once more round, wide and high, and off.
+    for i in 1..=9 {
+        let k = i as f32;
+        let a = -0.75 + k * 0.62;
+        let r = 0.068 + 0.010 * k + 0.0045 * k * k;
+        keys.push((1.81 + 0.082 * k, v3(a.sin() * r, 0.122 + 0.010 * k + 0.0065 * k * k, a.cos() * r - 0.006 * k * k), 0.0027 + 0.0007 * k));
+    }
+    let origin = set.origin;
+    let ride = move |t: f32| train::seat(cast::front(t), &land::rail).moved(-origin);
+    let line = Thread::drawn(from, 1.7, end, &keys, v3(0.70, 0.72, 0.0).unit(), |p, _| v3(-0.10, 0.06, 0.36) - p);
+    out.push(line.sparking(0.075).throwing(1.3).riding(ride));
+}
+
+/// Up the lane from door to door: where it touches a house, its windows light.
+fn lane(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::ICE);
+    let from = when(12.78);
+    let mut keys: Vec<Key> = vec![(0.0, set.at(v3(2.42, 0.20, 3.95)), 0.007)];
+    let doors = [0.115f32, 0.20, 0.335, 0.43, 0.555, 0.65];
+    for (i, t) in doors.into_iter().enumerate() {
+        let hand = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let (p, d) = land::lane_at(t);
+        let at = when(13.0 + 0.5 * i as f32) - from - if i == 0 { 0.30 } else { 0.02 };
+        keys.push((at, set.at(p + v3(-d.z, 0.0, d.x) * (hand * 0.235) + V3::UP * 0.085), 0.0075));
+        // Low over the path between two doors.
+        let next = if i < 5 { (t + doors[i + 1]) * 0.5 } else { 0.80 };
+        let (q, _) = land::lane_at(next);
+        let then = when(13.25 + 0.5 * i as f32) - from;
+        keys.push((then, set.at(q + V3::UP * (land::height(q.x, q.z).max(0.0) + 0.020)), 0.0070));
+    }
+    let last = when(15.75) - from;
+    keys.push((last + 0.30, set.at(v3(0.30, 0.10, 0.86)), 0.007));
+    keys.push((last + 0.60, set.at(v3(-0.30, 0.30, 0.86)), 0.007));
+    let edge = nib(set, when(14.0));
+    out.push(Thread::drawn(from, 0.0, end, &keys, edge, |p, t| view(set, (t + 0.4).clamp(when(shots::LANE) + 0.02, end - 0.02)).eye - p).sparking(0.13).throwing(1.6));
+}
+
+/// Behind the skaters, from their hands.
+fn skates(set: &Valley, out: &mut Vec<Thread>) {
+    let (cut, end) = (when(shots::ICE), when(shots::ROOFS));
+    let from = cut - 1.0;
+    for (n, k) in [0usize, 2, 4, 7, 9].into_iter().enumerate() {
+        let keys: Vec<Key> = (0..=70)
+            .map(|i| {
+                let t = lerp(from, end, i as f32 / 70.0);
+                let p = cast::skater(k, t).at;
+                let wave = 0.012 * (t * 8.0 + n as f32 * 1.7).sin() + 0.006 * (t * 17.0 + n as f32).sin();
+                (t - from, set.at(p + V3::UP * (0.066 + wave)), 0.0042)
+            })
+            .collect();
+        out.push(free(set, from, 1.5, end, &keys).sparking(0.07).throwing(1.5));
+    }
+}
+
+/// Round over the roofs, wider and wider, and the houses light up under it.
+fn roofs(set: &Valley, out: &mut Vec<Thread>) {
+    let (cut, end) = (when(shots::ROOFS), when(shots::TREE));
+    let from = cut + 0.02;
+    let v = cut + 0.3;
+    let mut keys: Vec<Key> = vec![(0.0, seen(set, v, -1.9, 0.9, 0.30), 0.006), (0.22, seen(set, v, -0.7, 0.25, 0.85), 0.009)];
+    let n = 130;
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let a = 2.55 - u * 2.15 * TAU;
+        // Five lobes, a little further on with every round: from above it is a star, or a flower of ice.
+        let r = lerp(0.98, 2.35, u) * (1.0 + 0.17 * (a * 5.0 + 1.0).sin());
+        keys.push((0.50 + 5.6 * u, set.at(v3(a.sin() * r, 0.43 + 0.10 * u, -a.cos() * r)), 0.014));
+    }
+    out.push(free(set, from, 0.0, end, &keys).sparking(0.30).throwing(2.2));
+}
+
+/// The great tree, as far as a line that winds about it needs to know it.
+fn great() -> Fir {
+    Fir { foot: V3::ZERO, height: 1.86, reach: 0.74, tiers: 17, boughs: 15, needle: 0.0220, thick: 1.9, dense: 0.30, snow: 0.40, fine: 0.15, seed: 12 }
+}
+
+/// How far its boughs reach at a share of its height, without their steps.
+fn reach(f: &Fir, s: f32) -> f32 {
+    0.90 * f.reach * (1.0 - s).max(0.0).powf(0.86) + 0.022
+}
+
+/// Round the tree with its lights, up to the star; and once more when the bell strikes, fast, and off into the sky.
+fn tree(set: &Valley, out: &mut Vec<Thread>) {
+    let f = great();
+    let end = when(story::STAR);
+    let from = when(story::TREE_FROM) - 0.10;
+    let n = 160;
+    let wind = |turns: f32, first: f32, gap: f32, wide: f32, time: &dyn Fn(f32) -> f32| -> Vec<Key> {
+        let mut keys: Vec<Key> = (0..=n)
+            .map(|i| {
+                let u = i as f32 / n as f32;
+                let a = first + u * turns * TAU;
+                let r = reach(&f, u) + gap * (1.0 - 0.7 * u);
+                (time(u), set.at(v3(a.sin() * r, 0.05 + 1.80 * u, a.cos() * r)), wide * (1.0 - 0.45 * u))
+            })
+            .collect();
+        let last = keys[keys.len() - 1].0;
+        keys.push((last + 0.05, set.at(v3(0.0, 1.915, 0.0)), wide * 0.4));
+        keys
+    };
+    let climb = wind(6.0, 0.1, 0.050, 0.0085, &|u| (end - from - 0.05) * u);
+    let edge = V3::UP;
+    out.push(Thread::drawn(from, 1.1, when(shots::BELL), &climb, edge, |p, _| { let q = p + set.origin; v3(q.x, 0.25, q.z) }).sparking(0.16).throwing(1.4));
+    // The bell and the harp tell it three rounds, each faster than the last.
+    let span = SWIRL[1] - SWIRL[0];
+    let fast = wind(3.0, 0.6, 0.120, 0.0150, &|u| (span - 0.05) * u.powf(0.74));
+    out.push(Thread::drawn(SWIRL[0], 0.0, when(shots::LAKE), &fast, edge, |p, _| { let q = p + set.origin; v3(q.x, 0.25, q.z) }).sparking(0.50).throwing(2.0));
+}
+
+/// Out of the star and over to the tower, once round the face of the clock, which lights, and up into the belfry.
+fn clock(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::BELL);
+    let from = when(22.95);
+    let at = |x: f32| when(x) - from;
+    let tower = land::CHURCH + town::TOWER - V3::UP * 0.012;
+    let face = tower + v3(0.0, 1.035, town::TOWER_HALF + 0.014);
+    let mut keys: Vec<Key> = vec![
+        (0.0, set.at(v3(0.0, 1.915, 0.0)), 0.005),
+        (at(23.09), set.at(v3(-0.13, 2.17, -0.08)), 0.011),
+        (at(23.28), set.at(v3(-0.42, 2.27, -0.46)), 0.013),
+        (at(23.47), set.at(v3(-0.55, 1.86, -0.98)), 0.012),
+        (at(23.62), set.at(v3(-0.36, 1.18, -1.37)), 0.010),
+        (at(23.70), set.at(face + v3(-0.150, -0.105, 0.030)), 0.008),
+    ];
+    // As the hands go.
+    for i in 0..=14 {
+        let u = i as f32 / 14.0;
+        let a = 3.55 - u * (3.55 - PI * 0.5 + TAU);
+        keys.push((at(lerp(23.745, 24.03, u)), set.at(face + v3(a.cos() * 0.099, a.sin() * 0.099, 0.0)), 0.0075));
+    }
+    // Once round the tower, and in at the arch.
+    for i in 0..=14 {
+        let u = i as f32 / 14.0;
+        let a = lerp(0.55, TAU - 0.42, u);
+        let r = lerp(0.262, 0.300, step(0.0, 0.2, u));
+        keys.push((at(lerp(24.12, 24.72, u)), set.at(tower + v3(a.sin() * r, lerp(1.215, 1.440, u), a.cos() * r)), 0.0085));
+    }
+    keys.push((at(24.80), set.at(tower + v3(-0.040, 1.445, 0.205)), 0.006));
+    keys.push((at(24.90), set.at(tower + v3(0.0, 1.425, 0.105)), 0.004));
+    out.push(free(set, from, 1.6, end, &keys).sparking(0.28).throwing(2.4));
+}
+
+/// From when until when the pen winds about the bell.
+fn winds() -> (f32, f32) {
+    (when(shots::BELL) + 0.27, when(26.72))
+}
+
+/// How far it has come at `t`: faster and faster. When it is through, the glow swells until the
+/// stroke.
+pub fn poured(t: f32) -> f32 {
+    let (a, b) = winds();
+    if t < a || t > when(28.0) {
+        return 0.0;
+    }
+    ((t - a) / (b - a)).min(1.0).powf(1.2) + 0.25 * sat((t - b) / (when(shots::STROKE) - b))
+}
+
+/// It winds about the bell, sets that swinging, and pours itself into its ornaments.
+fn ring(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::STROKE);
+    let from = when(shots::BELL) + 0.04;
+    let (go, done) = winds();
+    let mut keys: Vec<Key> = vec![(0.0, v3(0.26, 0.03, 0.40), 0.0060), (0.12, v3(0.100, -0.140, 0.235), 0.0040)];
+    let n = 170;
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let (a, up) = bell::pen(u);
+        let r = bell::girth(up) + 0.0046;
+        keys.push((go - from + (done - go) * u.powf(1.0 / 1.2), v3(-(a * TAU).sin() * r, bell::DROP - bell::TALL * (1.0 - up), -(a * TAU).cos() * r), 0.0022));
+    }
+    let pin = set.at(valley::PIN);
+    let ride = move |t: f32| Pose::about(v3(1.0, 0.0, 0.0), valley::swing(t).0).moved(pin);
+    let line = Thread::drawn(from, 1.3, end, &keys, V3::UP, |p, _| v3(p.x, 0.0, p.z));
+    out.push(line.sparking(0.10).throwing(7.0).riding(ride));
+}
+
+/// Across the sky over the lake.
+fn sky(set: &Valley, out: &mut Vec<Thread>) {
+    let line = script::line("Silent", "Night", 1.35);
+    // Between the arches and the shore, over the skaters, so low that the ice has all of it once more.
+    let size = 1.16 / (line.right - line.left);
+    let page = Page { middle: set.at(v3(5.43, -0.178, 0.58)), right: v3(0.976, 0.0, 0.218), up: V3::UP, size, bend: 2.0, out: 9.0 };
+    out.push(Thread::written(&line, &page, FIRST_LINE[0], FIRST_LINE[1] - FIRST_LINE[0], 0.0, when(shots::PAWS)).sparking(0.55).throwing(3.0));
+}
+
+/// About the bear and its lantern, and up with that.
+fn lantern(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::RISE);
+    let go = when(cast::LET_GO);
+    let from = go - 0.75;
+    let n = 90;
+    let keys: Vec<Key> = (0..=n)
+        .map(|i| {
+            let u = i as f32 / n as f32;
+            let t = lerp(from, end + 0.3, u);
+            let up = set.flights[0].at(t.max(go + 0.02)).unwrap_or(cast::WISH);
+            let a = 1.2 + 10.5 * (t - from);
+            let near = step(go - 0.1, go + 0.8, t);
+            let r = lerp(0.062, 0.030, near) + 0.030 * step(go + 1.0, end, t);
+            let y = lerp(0.012 + 0.10 * (t - from), up.y + 0.008, near);
+            let c = v3(lerp(cast::WISH.x, up.x, near), y, lerp(cast::WISH.z, up.z, near));
+            (t - from, set.at(c + v3(a.sin() * r, 0.0, a.cos() * r)), lerp(0.0018, 0.0036, step(go, end, t)))
+        })
+        .collect();
+    out.push(free(set, from, 0.9, end, &keys).sparking(0.06).throwing(1.3));
+}
+
+/// Up round the whole village among the lanterns.
+fn rise(set: &Valley, out: &mut Vec<Thread>) {
+    let end = when(shots::GLASS);
+    let from = when(shots::RISE) - 0.6;
+    let n = 90;
+    let keys: Vec<Key> = (0..=n)
+        .map(|i| {
+            let u = i as f32 / n as f32;
+            let a = 0.4 + u * 2.6 * TAU;
+            let r = 1.15 + 1.25 * u;
+            ((end + 0.2 - from) * u.powf(0.9), set.at(v3(a.sin() * r, 0.45 + 4.6 * u * u, a.cos() * r + 1.2 * u * u)), 0.014 + 0.010 * u)
+        })
+        .collect();
+    out.push(free(set, from, 2.2, end, &keys).sparking(0.45).throwing(2.6));
+}
+
+/// Round the lantern, closer and closer, to the end of the sky; and out of it into a room that no one knew of.
+fn glass(set: &Valley, out: &mut Vec<Thread>) {
+    let (cut, hit, end) = (when(shots::GLASS), when(story::TOUCH), when(shots::OUT));
+    let b = cast::face();
+    let side = V3::UP.cross(b).unit();
+    let up = b.cross(side);
+    let from = cut + 0.15;
+    let n = 80;
+    let keys: Vec<Key> = (0..=n)
+        .map(|i| {
+            let u = i as f32 / n as f32;
+            let a = 0.6 + 3.2 * TAU * u.powf(1.25);
+            let r = 0.085 * (1.0 - u).powf(0.75) + 0.0006;
+            let deep = 0.050 * (1.0 - u) + 0.0010;
+            let c = cast::touch() - b * deep - V3::UP * (0.030 * (1.0 - u));
+            ((hit - from) * u, set.at(c + side * (a.cos() * r) + up * (a.sin() * r)), lerp(0.0030, 0.0010, u))
+        })
+        .collect();
+    out.push(free(set, from, 2.4, end, &keys).sparking(0.045).throwing(1.2));
+    // The world of the room has the globe in its origin.
+    let at = |far: f32, x: f32, y: f32| b * far + side * x + up * y;
+    let r = GLOBE_R;
+    let keys = [
+        (0.00, at(r * 0.995, 0.0, 0.0), 0.00012),
+        (0.10, at(r * 1.12, 0.0010, 0.0012), 0.00022),
+        (0.26, at(r * 1.38, 0.0046, 0.0050), 0.00030),
+        (0.44, at(r * 1.62, 0.0006, 0.0098), 0.00036),
+        (0.62, at(r * 1.75, -0.0062, 0.0072), 0.00040),
+        (0.82, at(r * 1.80, -0.0082, -0.0020), 0.00044),
+        (1.02, at(r * 1.85, -0.0010, -0.0085), 0.00048),
+        (1.24, at(r * 2.20, 0.0105, -0.0040), 0.00055),
+        (1.48, at(r * 3.40, 0.0170, 0.0120), 0.00080),
+        (1.80, at(r * 7.00, 0.0060, 0.0300), 0.00120),
+    ];
+    out.push(Thread::drawn(hit, 0.0, end, &keys, (side * 0.7 + up * 0.7).unit(), |p, _| -p).sparking(0.016).throwing(1.6));
+}
+
+/// Round the globe, out through the pane before the lens, on ahead of it over the village, and across the sky.
+fn away(set: &Valley, out: &mut Vec<Thread>) {
+    let end = story::CLOSE + 3.0;
+    let cut = when(shots::OUT);
+    let pane = when(35.25);
+    let from = cut - 0.4;
+    let f = shots::still_point(set) - set.origin;
+    let axis = (shots::HIGH - set.origin - f).unit();
+    let side = axis.cross(V3::UP).unit();
+    let over = side.cross(axis);
+    let span = |t: f32| (view(set, t).eye - f).length();
+    let mut keys: Vec<Key> = Vec::new();
+    // Twice round the glass.
+    let first = 3.5f32;
+    for i in 0..=48 {
+        let u = i as f32 / 48.0;
+        let a = -0.9 + u * 2.55 * TAU;
+        let r = GLOBE_R * lerp(1.12, 1.50, u * u);
+        keys.push((first * u, v3(a.sin() * r, GLOBE_R * lerp(-0.45, 0.42, u), a.cos() * r), 0.00024));
+    }
+    // Then through the pane with the lens, and a spiral about the lens's own way.
+    let t0 = pane - 0.25;
+    let n = 80;
+    let leave = LAST_LINE[0] - 0.9;
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let t = lerp(t0, leave, u * u * 0.3 + u * 0.7);
+        let share = lerp(1.05, 0.54, step(pane + 0.1, pane + 2.0, t));
+        let s = span(t) * share;
+        let a = 0.6 + 1.1 * (s / 0.012).ln();
+        let wide = s * lerp(0.20, 0.25, step(0.03, 0.10, s));
+        let near = f + axis * s + side * (a.cos() * wide) + over * (a.sin() * wide);
+        // Once outside, it swings from one side of the picture to the other, before the lens.
+        let out = step(pane + 0.9, pane + 2.2, t);
+        let b = 0.4 + TAU * (t - pane) / 2.35;
+        let before = seen(set, t, 1.12 * b.cos(), 0.60 * b.sin(), span(t) * 0.46);
+        keys.push((t - from, near.lerp(before, out), s * lerp(0.0085, 0.0125, out)));
+    }
+    // Over the sky to where the first letter begins.
+    let line = script::line("Merry", "Christmas", 1.10);
+    let t = 124.0;
+    let v = view(set, t);
+    let (_, right, up) = axes(set, t);
+    let far = 5.2f32;
+    let width = 2.0 * far * (v.angle.to_radians() * 0.5).tan() * 1.7778;
+    let page = Page { middle: seen(set, t, 0.0, 0.42, far), right, up, size: 0.80 * width / (line.right - line.left), bend: 2.4, out: 7.0 };
+    let first = page.place(&line, line.strokes[0][0].x, line.strokes[0][0].y);
+    let at = LAST_LINE[0] - from;
+    let wide = keys[keys.len() - 1].2;
+    for (early, across, high) in [(0.70f32, 1.13, 0.42), (0.52, 0.72, 0.80), (0.34, 0.02, 0.90), (0.20, -0.72, 0.88), (0.09, -1.28, 0.78)] {
+        keys.push((at - early, seen(set, t, across, high, far), wide * 0.9));
+    }
+    keys.push((at + 0.02, first, wide * 0.8));
+    let _ = PI;
+    out.push(Thread::drawn(from, 2.4, end, &keys, (side * 0.7 + over * 0.7).unit(), |p, t| view(set, t.clamp(cut + 0.02, story::CLOSE)).eye - p).dusty(&[(0.0, 3.85), (11.0, 12.9)]).sparking(0.02).throwing(1.5));
+    out.push(Thread::written(&line, &page, LAST_LINE[0], LAST_LINE[1] - LAST_LINE[0], 0.0, end).sparking(0.60).throwing(3.0));
+    // Signed: whose studio it is, who dreamt of it, and the bear's own face for a seal. The light parts in three for it.
+    let half = (v.angle.to_radians() * 0.5).tan();
+    let unit = 2.0 * half * far / 1080.0;
+    for (what, across, high, tall, from, to) in [
+        (script::name(&["Kuma", "Studio"], 0.75), 1384.0f32, 650.0f32, 36.0f32, SIGNED[0], SIGNED[0] + 1.05),
+        (script::name(&["@darkest", "_", "alex"], -0.10), 1384.0, 760.0, 33.0, SIGNED[0] + 0.25, SIGNED[1] - 0.35),
+        (script::face(), 1776.0, 698.0, 33.0, SIGNED[0] + 0.55, SIGNED[1]),
+    ] {
+        let page = Page { middle: seen(set, t, (across - 960.0) / 540.0, (540.0 - high) / 540.0, far), right, up, size: tall * unit, bend: 0.0, out: 0.0 };
+        out.push(Thread::written(&what, &page, from, to - from, 0.0, end).sparking(0.30).throwing(2.0));
+    }
+}

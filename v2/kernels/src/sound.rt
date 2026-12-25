@@ -1,0 +1,24 @@
+//! Sound on its way into a file.
+
+use std::num::casts::FloatCast;
+
+/// One sample of 24 bits as its three bytes, the low one first. `steps` is its height: 8,388,607 is as loud as can be,
+/// and one more the other way. It is rounded to the nearest step. What is too loud stays at that end and doesn't come
+/// out at the other, and what isn't a number is silence.
+#[inline]
+pub fn sample(steps: f64) -> [u8; 3]
+    ensures is { specs.IsHeld (specs.rounded steps) (specs.heard result) }
+    ensures quiet { specs.is_nan steps ≡ true → specs.heard result ≡ pos 0 }
+{
+    let whole: i32 = steps.round().cast();
+    let held = if whole > 0x7f_ffff {
+        0x7f_ffff
+    } else if whole < -0x80_0000 {
+        -0x80_0000
+    } else {
+        whole
+    };
+    // Numbers below nought are as far below 2^24.
+    let n = (held + 0x100_0000) as u32;
+    [(n % 256) as u8, (n / 256 % 256) as u8, (n / 65_536 % 256) as u8]
+}

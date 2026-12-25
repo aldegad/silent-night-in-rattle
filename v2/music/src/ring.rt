@@ -1,0 +1,464 @@
+//! Things that ring: the teeth of the comb, a harp, a celesta, small bells and great ones, drums, glass. Each is a sum of
+//! modes, and each mode a sine that dies away at its own pace.
+
+use crate::filter::{Biquad, Hiss};
+use crate::{db, pitch, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+const PI: f64 = 3.141_592_653_589_793;
+
+/// `f` is in hertz, `a` its height, and `ring` the seconds in which it falls by 60 decibels.
+#[derive(Clone, Copy)]
+pub struct Mode {
+    pub f: f64,
+    pub a: f64,
+    pub ring: f64,
+}
+
+pub fn mode(f: f64, a: f64, ring: f64) -> Mode {
+    Mode { f, a, ring }
+}
+
+/// One sound, and the sample at which it starts.
+pub struct Sound {
+    pub from: usize,
+    pub at: Vec<f64>,
+}
+
+impl Sound {
+    /// Room for a sound that starts at `at` seconds and lasts for `long`.
+    pub fn new(at: f64, long: f64) -> Sound {
+        let from = (at * SPEED as f64).max(0.0) as usize;
+        let to = (((at + long) * SPEED as f64) as usize).min(crate::samples());
+        Sound { from, at: vec![0.0; to.max(from) - from] }
+    }
+
+    /// Adds modes that are struck at `at`. `soft` is how long the blow takes to tell, in seconds.
+    pub fn strike(&mut self, at: f64, modes: &[Mode], soft: f64, dice: &mut Dice) {
+        let speed = SPEED as f64;
+        for m in modes {
+            if m.f >= speed * 0.46 || m.a == 0.0 {
+                continue;
+            }
+            let start = at * speed - self.from as f64;
+            let first = start.ceil().max(0.0) as usize;
+            if first >= self.at.len() {
+                continue;
+            }
+            let late = (first as f64 - start) / speed;
+            let fall = 6.907_755_278_982_137 / m.ring;
+            let quick = fall + 1.0 / soft;
+            // Near the start of a sine, so that nothing jumps.
+            let phase = TAU * m.f * late + dice.off(0.35) as f64;
+            let (s, c) = phase.sin_cos();
+            // Two sines of one pitch, the second of which dies at once: their difference sets in softly.
+            let (a, b) = (m.a * (-fall * late).exp(), m.a * (-quick * late).exp());
+            let (mut x, mut y) = (a * c, a * s);
+            let (mut u, mut v) = (b * c, b * s);
+            let (ds, dc) = (TAU * m.f / speed).sin_cos();
+            let (ka, kb) = ((-fall / speed).exp(), (-quick / speed).exp());
+            let (ac, asn, bc, bs) = (ka * dc, ka * ds, kb * dc, kb * ds);
+            let ends = (first + ((16.0 / fall) * speed) as usize).min(self.at.len());
+            for o in &mut self.at[first..ends] {
+                *o += y - v;
+                (x, y) = (x * ac - y * asn, x * asn + y * ac);
+                (u, v) = (u * bc - v * bs, u * bs + v * bc);
+            }
+        }
+    }
+
+    /// Adds a burst of noise between two pitches, that rises in `rise` and falls by 60 decibels in `fall` seconds.
+    pub fn burst(&mut self, at: f64, low: f64, high: f64, a: f64, rise: f64, fall: f64, seed: u64) {
+        let speed = SPEED as f64;
+        let first = ((at * speed) as usize).saturating_sub(self.from);
+        let mut hiss = Hiss::new(seed);
+        let (mut h, mut l) = (Biquad::high(low, 0.7), Biquad::low(high, 0.7));
+        let k = 6.907_755_278_982_137 / fall;
+        let n = ((rise + fall * 1.3) * speed) as usize;
+        for i in 0..n {
+            let j = first + i;
+            if j >= self.at.len() {
+                break;
+            }
+            let t = i as f64 / speed;
+            let e = if t < rise { 0.5 - 0.5 * (PI * t / rise).cos() } else { (-(t - rise) * k).exp() };
+            self.at[j] += l.next(h.next(hiss.next())) * e * a;
+        }
+    }
+
+    /// Lets the end down over a few milliseconds.
+    pub fn close(&mut self) {
+        let n = self.at.len();
+        let tail = 480.min(n);
+        for i in 0..tail {
+            self.at[n - 1 - i] *= i as f64 / tail as f64;
+        }
+    }
+
+    /// Lays the sound into a track, `pan` from -1 (left) to 1, with the same power wherever it is.
+    pub fn lay(&self, out: &mut Track, gain: f64, pan: f64) {
+        let a = (pan.max(-1.0).min(1.0) + 1.0) * PI * 0.25;
+        let (l, r) = (a.cos() * gain * 1.414_213_562, a.sin() * gain * 1.414_213_562);
+        for (i, x) in self.at.iter().enumerate() {
+            let o = &mut out[self.from + i];
+            o[0] += (x * l) as f32;
+            o[1] += (x * r) as f32;
+        }
+    }
+
+    /// Puts the sound beside the head, `side` from -1 (at the left ear) to 1. The far ear hears it a little later, softer
+    /// and duller, for the head is in the way.
+    pub fn around(&self, out: &mut Track, gain: f64, side: f64) {
+        let far = side.abs().min(1.0);
+        let late = (far * 0.000_62 * SPEED as f64) as usize;
+        let (near, other) = if side > 0.0 { (1, 0) } else { (0, 1) };
+        let (first, second) = (gain * (1.0 + 0.30 * far), gain * (1.0 - 0.35 * far));
+        let (mut shade, k) = (0.0f64, 1.0 - 0.70 * far);
+        for (i, x) in self.at.iter().enumerate() {
+            shade += (x - shade) * k;
+            out[self.from + i][near] += (x * first) as f32;
+            if self.from + i + late < out.len() {
+                out[self.from + i + late][other] += (shade * second) as f32;
+            }
+        }
+    }
+
+    pub fn times(mut self, g: f64) -> Sound {
+        self.at.iter_mut().for_each(|x| *x *= g);
+        self.close();
+        self
+    }
+}
+
+/// The long teeth carry a drop of lead at the tip. It holds the main tone down more than the others, which so stand
+/// further off.
+fn lead(key: f64) -> f64 {
+    1.0 + 0.34 * ((76.0 - key) / 20.0).max(0.0).min(1.0)
+}
+
+/// The pitches of a tooth's three main modes.
+pub fn modes_of(key: f64) -> [f64; 3] {
+    let f = pitch(key);
+    [f, f * 4.03 * lead(key), f * 8.14 * lead(key)]
+}
+
+/// A tooth of the comb: a bar held at one end. If it were as thick at the root as at the tip, its modes would stand as
+/// 1 : 6.27 : 17.5. But a tooth grows thicker to the root, and measured ones stand near 1 : 4.03 : 8.14, two octaves
+/// and three, a little sharp. That is why a music box sounds sweet. The upper modes are the pluck, and soon gone. A pin
+/// meets the tooth, lifts it and lets go. Before the same tooth is lifted again, at `next`, its damper stops it.
+///
+/// `voice` is how much the maker has filed off or left on for the main tone and for the two above it. `long` lets the
+/// last notes ring on.
+pub fn tooth(at: f64, key: f64, own: u64, voice: [f64; 3], next: f64, more: f64, dice: &mut Dice) -> Sound {
+    let level = voice[0];
+    // What a file left on this tooth stays with it, however often it is plucked.
+    let mut own = Dice::new(own * 7919 + 3);
+    let marks: Vec<f64> = (0..16).map(|_| own.off(1.0) as f64).collect();
+    let mut used = 0;
+    let mut mark = |k: f64| {
+        used += 1;
+        1.0 + k * marks[(used - 1) % 16]
+    };
+    let f = pitch(key) * mark(0.002_4);
+    let long = (4.3 * (523.0 / f).powf(0.45)).min(5.4) * mark(0.14) * more;
+    let high = (620.0 / f).sqrt().min(1.2);
+    let mut s = Sound::new((at - 0.07).max(0.0), long * 1.25 + 0.1);
+    let lead = lead(key);
+    let (second, third) = (f * 4.03 * lead * mark(0.012), f * 8.14 * lead * mark(0.014));
+    let (v2, v3) = (high * voice[1], high * voice[2]);
+    let steel = [
+        // The slow part and the quick part of the main tone, and its swing the other way.
+        mode(f, 0.62, long),
+        mode(f, 0.24, long * 0.28),
+        // A tooth and the comb it is cut from take the swing from each other, so that it dies in slow waves.
+        mode(f + 0.9 + 1.1 * mark(1.0), 0.20 * mark(0.5), long * 0.62),
+        mode(f * 2.0, 0.075 * mark(0.6), long * 0.42),
+        mode(second, 0.46 * v2 * mark(0.20), 0.52 * high * mark(0.30)),
+        mode(second + 3.0 * mark(0.5), 0.12 * v2 * mark(0.50), 0.34 * high),
+        mode(third, 0.38 * v3 * mark(0.25), 0.22 * high * mark(0.25)),
+        // It twists as well as bends.
+        mode(f * 5.9 * lead * mark(0.05), 0.045 * high * mark(0.6), 0.14 * high),
+        mode(f * 13.6 * lead * mark(0.03), 0.070 * high * mark(0.6), 0.09 * high),
+    ];
+    s.strike(at, &steel, 0.000_30, dice);
+    // The root of the tooth gives a little and does not give as much back, so that every multiple of the main tone is
+    // there too, as far as one can hear.
+    let mut whole = Vec::new();
+    for n in 3..18 {
+        let a = db(-27.0 - 1.5 * (n as f64 - 3.0).min(12.0)) * db(own.off(6.0) as f64) * high;
+        whole.push(mode(f * n as f64 * (1.0 + 0.000_4 * own.off(1.0) as f64), a, long * 0.26 * own.between(0.6, 1.3) as f64));
+    }
+    s.strike(at, &whole, 0.000_30, dice);
+    // The jolt that goes into the wood, which knocks at the box as a fingertip would, and the scrape of the pin.
+    let knock = 0.30 * dice.between(0.6, 1.25) as f64;
+    s.strike(at, &[mode(71.0, knock, 0.13), mode(118.0, knock * 0.9, 0.11), mode(176.0, knock * 0.7, 0.085), mode(243.0, knock * 0.5, 0.06)], 0.000_8, dice);
+    let jolt = 0.8 + 0.5 * dice.unit() as f64;
+    s.burst(at - 0.000_6, 240.0, 2_600.0, 0.20 * jolt, 0.000_9, 0.008, dice.bits() as u64);
+    s.burst(at - 0.000_2, 2_600.0, 9_500.0, 0.21 * jolt, 0.000_35, 0.007, dice.bits() as u64);
+    s.burst(at - 0.000_1, 6_000.0, 16_000.0, 0.36 * jolt, 0.000_25, 0.011, dice.bits() as u64);
+    let early = at - 0.030 - 0.022 * dice.unit() as f64;
+    s.burst(early, 1_100.0, 7_500.0, 0.040 * jolt, 0.000_8, 0.009, dice.bits() as u64);
+    s.burst(early + 0.006, 2_500.0, 8_000.0, 0.009 * jolt, 0.012, 0.012, dice.bits() as u64);
+    let stop = ((next - 0.034) * SPEED as f64) as usize;
+    for (i, x) in s.at.iter_mut().enumerate() {
+        *x *= level;
+        if s.from + i > stop {
+            *x *= (-((s.from + i - stop) as f64) / (0.007 * SPEED as f64)).exp();
+        }
+    }
+    s.close();
+    s
+}
+
+/// A string of a harp, plucked by a fingertip near its middle. There every second harmonic stands still, which is why a
+/// harp sounds round. The high harmonics go first. Pulled hard, the string is a little too tight at first, and so sharp.
+pub fn harp(at: f64, key: f64, level: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key + dice.off(0.030) as f64);
+    let long = (5.2 * (130.0 / f).powf(0.46)).min(6.5);
+    let place = 0.36 + dice.off(0.060) as f64;
+    // A harder pluck is a brighter one, and no two are alike.
+    let edge = (1_500.0 + 3_300.0 * level) * dice.between(0.75, 1.35) as f64;
+    let mut s = Sound::new((at - 0.05).max(0.0), long * 1.1);
+    let mut modes = Vec::new();
+    for n in 1..=((9_000.0 / f) as usize).max(3).min(26) {
+        let k = n as f64;
+        let g = f * k * (1.0 + 7e-5 * k * k).sqrt();
+        let a = (PI * k * place).sin() / k.powf(1.45) / (1.0 + (g / edge) * (g / edge)) * (1.0 + dice.off(0.35) as f64);
+        let ring = long / (1.0 + 0.26 * (k - 1.0) + 0.014 * (k - 1.0) * (k - 1.0));
+        // It swings toward the wood, which takes it away soon, and along it, which does not.
+        modes.push(mode(g, 0.72 * a, ring * 0.40 * dice.between(0.8, 1.2) as f64));
+        modes.push(mode(g * 1.000_35 + 0.16, 0.30 * a, ring * 1.15));
+        modes.push(mode(g * (1.0 + 0.003_0 * level), 0.34 * a, ring * 0.05));
+    }
+    s.strike(at, &modes, 0.003_2 - 0.002_4 * level.min(1.0), dice);
+    // The fingertip lies on the string, takes it along, and slips off; the wood hears that too.
+    s.burst(at - 0.026 - 0.012 * dice.unit() as f64, 500.0, 3_000.0, 0.016, 0.010, 0.020, dice.bits() as u64);
+    s.burst(at - 0.003, 700.0, 4_200.0, 0.085, 0.002_5, 0.011, dice.bits() as u64);
+    s.burst(at, 130.0, 620.0, 0.17, 0.001_2, 0.040, dice.bits() as u64);
+    s.times(level)
+}
+
+/// The other strings, which nobody has touched, hum along with those that sound. That is the haze around a harp.
+pub fn haze(x: &[f64], keys: &[f64], long: f64, gain: f64) -> Vec<f64> {
+    let mut out = vec![0.0f64; x.len()];
+    for (i, key) in keys.iter().enumerate() {
+        for (n, a) in [(1.0, 1.0), (2.0, 0.7), (3.0, 0.4)] {
+            let f = pitch(*key + 0.03 * ((i * 7 % 5) as f64 - 2.0)) * n;
+            let w = TAU * f / SPEED as f64;
+            let r = (-6.907_755_278_982_137 / (long * (130.0 / f).powf(0.4).min(1.4) * SPEED as f64)).exp();
+            let (a1, a2) = (2.0 * r * w.cos(), -r * r);
+            let b = (1.0 - r) * w.sin() * 2.0 * a * db(gain);
+            let (mut y1, mut y2) = (0.0f64, 0.0f64);
+            for (o, s) in out.iter_mut().zip(x) {
+                let y = s * b + a1 * y1 + a2 * y2;
+                y2 = y1;
+                y1 = y;
+                *o += y;
+            }
+        }
+    }
+    out
+}
+
+/// A bar of a celesta: steel over a wooden box that sings with it, struck by felt.
+pub fn celesta(at: f64, key: f64, level: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key + dice.off(0.015) as f64);
+    let long = (2.3 * (440.0 / f).powf(0.55)).min(3.4);
+    let mut s = Sound::new(at, long * 1.2 + 0.1);
+    let hard = 0.5 + level;
+    let bar = [
+        mode(f, 0.80, long),
+        mode(f * 1.000_5, 0.22, long * 0.55),
+        mode(f * 2.0, 0.050, long * 0.35),
+        mode(f * 2.756, 0.070 * hard, 0.42),
+        mode(f * 4.0, 0.018 * hard, 0.30),
+        mode(f * 5.404, 0.022 * hard, 0.14),
+    ];
+    s.strike(at, &bar, 0.002_2, dice);
+    s.strike(at, &[mode(236.0, 0.020, 0.07), mode(412.0, 0.022, 0.05), mode(720.0, 0.012, 0.035)], 0.001_5, dice);
+    s.burst(at, 700.0, 3_200.0, 0.030, 0.001_2, 0.018, dice.bits() as u64);
+    s.times(level)
+}
+
+/// A bar of a glockenspiel, or a small thick plate that is tuned: a free bar of steel, struck with a hard head. Its modes
+/// stand as 1 : 2.756 : 5.404 : 8.933.
+pub fn chime(at: f64, key: f64, level: f64, long: f64, bright: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key + dice.off(0.012) as f64);
+    let long = long * (1_400.0 / f).powf(0.35);
+    let mut s = Sound::new(at, long * 1.2 + 0.05);
+    let off = 1.0 + 0.000_9 * (0.5 + dice.unit() as f64);
+    let bar = [
+        mode(f, 0.62, long),
+        mode(f * off, 0.34, long * 0.80),
+        mode(f * 2.756, 0.170 * bright, long * 0.34),
+        mode(f * 2.756 * off, 0.080 * bright, long * 0.26),
+        mode(f * 5.404, 0.075 * bright, long * 0.15),
+        mode(f * 8.933, 0.030 * bright, long * 0.07),
+    ];
+    s.strike(at, &bar, 0.000_7, dice);
+    s.burst(at, 4_500.0, 13_000.0, 0.030 * bright, 0.000_4, 0.005, dice.bits() as u64);
+    s.times(level)
+}
+
+/// A bell in a tower. Founders name its tones: the hum an octave below the note, the prime, the tierce, the quint, and
+/// the nominal an octave above, which is the loudest when the clapper has just struck. Over it stands a row that all
+/// bells have, for it comes from the thick rim: 3.0, 4.1, 5.4, 6.7 times the prime and so on. The high ones are soon
+/// gone, and the hum is still there when all else is silent. This bell has a major tierce, as some are cast to have, for
+/// the sake of the chord. No bell is quite round, so each tone comes twice, a little apart, and beats slowly.
+pub fn tower(at: f64, key: f64, level: f64, long: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key);
+    let mut s = Sound::new(at, long * 1.05);
+    let row = [
+        (0.496, 0.34, 1.60),
+        (1.000, 0.36, 1.05),
+        (1.252, 0.30, 0.90),
+        (1.508, 0.10, 0.45),
+        (2.000, 0.66, 0.46),
+        (2.640, 0.10, 0.26),
+        (2.740, 0.09, 0.22),
+        (3.000, 0.36, 0.42),
+        (3.330, 0.10, 0.34),
+        (3.930, 0.05, 0.22),
+        (4.140, 0.34, 0.36),
+        (4.360, 0.07, 0.17),
+        (4.630, 0.07, 0.17),
+        (5.390, 0.19, 0.27),
+        (6.310, 0.05, 0.18),
+        (6.720, 0.13, 0.23),
+        (8.110, 0.12, 0.17),
+        (9.510, 0.13, 0.14),
+        (10.94, 0.07, 0.11),
+        (12.40, 0.05, 0.09),
+        (13.90, 0.035, 0.07),
+    ];
+    let mut modes = Vec::new();
+    for (r, a, part) in row {
+        let apart = dice.between(0.12, 0.55) as f64 * if r > 3.5 { 2.2 } else { 1.0 };
+        let share = dice.between(0.26, 0.48) as f64;
+        let ring = (long * part).max(0.3);
+        modes.push(mode(f * r - apart * 0.5, a * (1.0 - share), ring));
+        modes.push(mode(f * r + apart * 0.5, a * share, ring * 0.88));
+        // At the blow each is a good deal stronger, and that is soon spent.
+        modes.push(mode(f * r * 1.001_5, a * 0.55, ring * 0.10));
+    }
+    s.strike(at, &modes, 0.001_2, dice);
+    // The clapper is iron, and as heavy as a man: for a moment the whole bell clangs.
+    let mut clang = Vec::new();
+    for _ in 0..70 {
+        let g = 620.0 * (dice.between(0.0, 2.55) as f64).exp();
+        clang.push(mode(g, 0.052 * dice.off(1.0) as f64 * (1_400.0 / g).sqrt().min(1.0), dice.between(0.10, 0.75) as f64 * (2_400.0 / g).powf(0.5).min(1.2)));
+    }
+    s.strike(at, &clang, 0.000_4, dice);
+    s.burst(at, 150.0, 1_200.0, 0.34, 0.001, 0.045, dice.bits() as u64);
+    s.burst(at, 1_500.0, 8_000.0, 0.13, 0.000_5, 0.030, dice.bits() as u64);
+    s.times(level)
+}
+
+/// A kettledrum touched with felt. The air above its skin holds back the modes that ring, which so stand nearly as
+/// 2 : 3 : 4 : 5 : 6, and it is that row which gives it a note. The second of them is as strong as the first. Those that
+/// go round the rim no time, or have a ring at rest within the skin, drive the kettle and are gone at once: they are
+/// the blow.
+pub fn drum(at: f64, key: f64, level: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key);
+    let mut s = Sound::new(at, 3.4);
+    // The harder it is struck, the more of its upper tones speak.
+    let hard = (0.42 + 0.66 * level).min(1.12);
+    let mut skin = Vec::new();
+    for (r, a, ring) in [
+        (1.000, 0.60, 2.70),
+        (1.504, 0.66, 2.30),
+        (1.985, 0.40, 1.85),
+        (2.440, 0.30, 1.45),
+        (2.900, 0.22, 1.15),
+        (3.360, 0.16, 0.95),
+        (3.830, 0.11, 0.78),
+        (4.300, 0.075, 0.64),
+        (4.780, 0.050, 0.52),
+    ] {
+        let a = a * hard.powf(r - 1.0) * (1.0 + dice.off(0.28) as f64);
+        let apart = dice.between(0.2, 0.9) as f64;
+        skin.push(mode(f * r - apart * 0.5, a * 0.62, ring));
+        skin.push(mode(f * r + apart * 0.5, a * 0.38, ring * 0.9));
+    }
+    for (r, a, ring) in [(0.83, 0.55, 0.24), (1.72, 0.42, 0.20), (2.27, 0.30, 0.17), (2.66, 0.24, 0.15), (3.15, 0.20, 0.13), (3.62, 0.17, 0.12), (4.10, 0.14, 0.11), (4.95, 0.11, 0.09), (5.80, 0.085, 0.08), (6.90, 0.065, 0.07), (8.20, 0.050, 0.06)] {
+        skin.push(mode(f * r * (1.0 + dice.off(0.02) as f64), a * hard.powf(r * 0.8) * (1.0 + dice.off(0.35) as f64), ring));
+    }
+    s.strike(at, &skin, 0.002_0 + 0.001_6 * (1.0 - level).max(0.0), dice);
+    s.burst(at, 90.0, 700.0, 0.26, 0.002_5, 0.050, dice.bits() as u64);
+    s.burst(at, 700.0, 3_200.0, 0.11 * hard * hard, 0.001_2, 0.022, dice.bits() as u64);
+    s.times(level)
+}
+
+/// The big drum that is felt more than heard.
+pub fn thud(at: f64, level: f64, dice: &mut Dice) -> Sound {
+    let mut s = Sound::new(at, 2.4);
+    let skin = [mode(41.0, 0.9, 1.5), mode(47.5, 0.4, 1.0), mode(66.0, 0.40, 0.65), mode(88.0, 0.22, 0.42), mode(121.0, 0.13, 0.28), mode(163.0, 0.08, 0.20)];
+    s.strike(at, &skin, 0.004, dice);
+    s.burst(at, 40.0, 260.0, 0.45, 0.004, 0.16, dice.bits() as u64);
+    s.burst(at, 260.0, 1_400.0, 0.06, 0.002, 0.030, dice.bits() as u64);
+    s.times(level)
+}
+
+/// A strap of small round bells, shaken once. Each has a pea in it that rattles more than once.
+pub fn sleigh(at: f64, level: f64, dice: &mut Dice) -> Sound {
+    let mut s = Sound::new((at - 0.01).max(0.0), 0.6);
+    for k in 0..15u64 {
+        let mut own = Dice::new(k * 97 + 11);
+        let f = own.between(2_350.0, 4_300.0) as f64;
+        let hits = 1 + dice.bits() % 3;
+        for h in 0..hits {
+            let when = at + dice.off(0.016) as f64 + h as f64 * dice.between(0.014, 0.034) as f64;
+            let a = 0.10 * db(dice.between(-14.0, 0.0) as f64) / (1.0 + h as f64 * 0.8);
+            let ball = [
+                mode(f, a, 0.20),
+                mode(f * 1.31, a * 0.7, 0.14),
+                mode(f * 1.94, a * 0.8, 0.10),
+                mode(f * 2.62, a * 0.45, 0.07),
+            ];
+            s.strike(when.max(0.0), &ball, 0.000_25, dice);
+        }
+    }
+    s.times(level)
+}
+
+/// A bowl of thin glass that is touched: its modes stand as those of a wineglass. Each comes twice, as no glass is quite
+/// round, and it swells for as long as `swell` says.
+pub fn glass(at: f64, key: f64, level: f64, swell: f64, long: f64, dice: &mut Dice) -> Sound {
+    let f = pitch(key);
+    let mut s = Sound::new(at, long * 1.2);
+    let bowl = [
+        mode(f, 0.55, long),
+        mode(f + 0.55, 0.40, long * 0.9),
+        mode(f * 2.32, 0.16, long * 0.55),
+        mode(f * 2.32 + 1.6, 0.10, long * 0.5),
+        mode(f * 4.25, 0.055, long * 0.28),
+        mode(f * 6.63, 0.022, long * 0.16),
+    ];
+    s.strike(at, &bowl, swell, dice);
+    s.times(level)
+}
+
+/// The other teeth of the comb, which hum along with whatever is played near their own pitch.
+pub fn sympathy(x: &Track, keys: &[f64], long: f64, gain: f64) -> Track {
+    let mut out = vec![[0.0f32; 2]; x.len()];
+    let g = db(gain);
+    for (i, key) in keys.iter().enumerate() {
+        let w = TAU * pitch(*key + 0.02 * ((i * 7 % 5) as f64 - 2.0)) / SPEED as f64;
+        let r = (-6.907_755_278_982_137 / (long * SPEED as f64)).exp();
+        let (a1, a2) = (2.0 * r * w.cos(), -r * r);
+        // One at its own pitch, once it has built up.
+        let b = (1.0 - r) * w.sin() * 2.0 * g;
+        let pan = (i % 7) as f64 / 6.0;
+        let (gl, gr) = ((1.0 - pan * 0.6) * 0.9, (0.4 + pan * 0.6) * 0.9);
+        let (mut y1, mut y2) = (0.0f64, 0.0f64);
+        for (o, s) in out.iter_mut().zip(x.iter()) {
+            let y = (s[0] + s[1]) as f64 * b + a1 * y1 + a2 * y2;
+            y2 = y1;
+            y1 = y;
+            o[0] += (y * gl) as f32;
+            o[1] += (y * gr) as f32;
+        }
+    }
+    out
+}

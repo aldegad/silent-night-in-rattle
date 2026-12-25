@@ -1,0 +1,136 @@
+//! The film's sets, and what happens on them.
+#![dialect(Rust)]
+
+pub mod act1;
+pub mod breath;
+pub mod cast;
+pub mod land;
+pub mod pen;
+pub mod pen1;
+pub mod shots;
+pub mod thread;
+pub mod valley;
+pub mod view;
+
+use air::Air;
+use craft::{Lamp, Mesh, Model};
+use stage::lamps::Lamps;
+use stage::sky::{Sky, Weather};
+use stage::{light, Globe, Moment, Place, Stage, Studio};
+use letters::Plate;
+use maths::V3;
+pub use view::{Keys, View};
+
+/// A part of the film with a set of its own. Everything is told by the second of the film.
+pub trait Act: Sync {
+    fn models(&self) -> &[Model];
+    /// What stands where. A thing keeps its key from one moment to the next.
+    fn places(&self, t: f32) -> Vec<Place>;
+    /// How brightly a lamp burns, over its full.
+    fn power(&self, place: &Place, number: usize, lamp: &Lamp, t: f32) -> f32;
+    /// Lamps that belong to nothing on the set, such as the moon.
+    fn beyond(&self, _t: f32) -> Vec<Lamp> {
+        Vec::new()
+    }
+    fn weather(&self, t: f32) -> Weather;
+    fn globe(&self, _t: f32) -> Option<Globe> {
+        None
+    }
+    /// The room about the set, if it is in one and not under the sky.
+    fn studio(&self, _t: f32) -> Option<Studio> {
+        None
+    }
+    /// The second whose lamps light what is seen at `t`, which is `t` itself as a rule.
+    fn lit(&self, t: f32) -> f32 {
+        t
+    }
+    /// For how many moments of the open shutter its things are set out.
+    fn moments(&self) -> usize {
+        4
+    }
+    fn view(&self, t: f32) -> View;
+    /// What hangs in the air about a lens, given all lamps.
+    fn air(&self, _t: f32, _view: &View, _lamps: &[Lamp]) -> Air {
+        Air::none()
+    }
+    /// The part of the set that lamps matter in, and the size of its cells.
+    fn bounds(&self, t: f32) -> (V3, V3, f32);
+    /// Parts of it that the lens comes close to, with smaller cells, and if they are right beside lamps. The first that
+    /// holds a point is asked.
+    fn close(&self, _t: f32) -> Vec<(V3, V3, f32, bool)> {
+        Vec::new()
+    }
+}
+
+/// What is cut into the brass plate on the stand of the globe: where it was made, and for whom.
+pub fn sign() -> Plate {
+    let mut strokes = Vec::new();
+    for (text, size, air, up) in [("KUMA STUDIO", 0.067f32, 0.25f32, 0.013f32), ("@darkest_alex", 0.049, 0.17, -0.081)] {
+        let (line, wide) = letters::set(text, size, air);
+        strokes.extend(line.iter().map(|k| [k[0] - wide * 0.5, k[1] + up, k[2] - wide * 0.5, k[3] + up]));
+    }
+    Plate::new(&strokes, 0.74, 0.26, 0.0008)
+}
+
+/// All lamps as they burn at a moment.
+pub fn lamps(act: &dyn Act, t: f32) -> Vec<Lamp> {
+    let mut lamps = light(act.models(), &mut act.places(t), |p, i, l| act.power(p, i, l, t));
+    lamps.extend(act.beyond(t));
+    lamps
+}
+
+/// Sets the stage for the moments at which the shutter is open, for a picture `wide` pixels across. Lamps and sky are as
+/// they are in the middle of them.
+pub fn set<'m>(act: &'m dyn Act, sign: &'m Plate, times: &[f32], wide: usize, threads: usize) -> Stage<'m> {
+    let models = act.models();
+    let mid = times[times.len() / 2];
+    let lit = act.lit(mid);
+    let mut first = act.places(lit);
+    let mut lamps = light(models, &mut first, |p, i, l| act.power(p, i, l, lit));
+    lamps.extend(act.beyond(lit));
+    let numbers: Vec<u32> = first.iter().map(|p| p.lamp).collect();
+    let mut made: Vec<Option<Moment>> = Vec::new();
+    std::thread::scope(|scope| {
+        let numbers = &numbers;
+        let jobs: Vec<_> = times
+            .iter()
+            .map(|t| {
+                scope.spawn(move || {
+                    let mut places = act.places(*t);
+                    for (p, n) in places.iter_mut().zip(numbers.iter()) {
+                        p.lamp = *n;
+                    }
+                    Moment::new(models, places)
+                })
+            })
+            .collect();
+        for j in jobs {
+            made.push(j.join().ok());
+        }
+    });
+    let (lo, hi, cell) = act.bounds(mid);
+    let lamps = Lamps::new(lamps, lo, hi, cell, threads);
+    let lamps = act.close(mid).into_iter().fold(lamps, |l, (lo, hi, cell, right)| l.closer(lo, hi, cell, right, threads));
+    Stage {
+        models,
+        moments: made.into_iter().flatten().collect(),
+        lamps,
+        sky: Sky::new(act.weather(mid), wide, threads),
+        globe: act.globe(mid),
+        studio: act.studio(mid),
+        sign,
+        time: mid,
+    }
+}
+
+/// Builds models from meshes, each on its own thread.
+pub fn build(meshes: Vec<(Mesh, Vec<Lamp>)>) -> Vec<Model> {
+    let mut models = Vec::with_capacity(meshes.len());
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = meshes.iter().map(|(m, l)| scope.spawn(move || Model::new(m, l.clone()))).collect();
+        for j in jobs {
+            models.push(j.join().expect("a model holds together"));
+        }
+    });
+    models
+}

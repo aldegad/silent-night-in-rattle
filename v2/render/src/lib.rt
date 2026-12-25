@@ -1,0 +1,19 @@
+//! Light, followed backwards from the lens.
+#![dialect(Rust)]
+
+pub mod bsdf;
+pub mod camera;
+pub mod film;
+pub mod walk;
+
+pub use camera::Camera;
+pub use film::{expose, Film, Plan};
+pub use walk::{Seen, Walker};
+
+use maths::V3;
+
+/// Each colour over another.
+#[inline(always)]
+pub fn over(a: V3, b: V3) -> V3 {
+    maths::v3(a.x / b.x, a.y / b.y, a.z / b.z)
+}

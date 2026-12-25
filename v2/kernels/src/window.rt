@@ -1,0 +1,15 @@
+//! Which pictures of a film may lend their light to one of them.
+
+/// The pictures that `here` may borrow from, as the first of them and the one after the last: those of its own shot,
+/// which goes from `first` to before `end`, that are at most `reach` away. None if `here` isn't in the shot.
+pub fn span(here: usize, first: usize, end: usize, reach: usize) -> (usize, usize)
+    ensures inside { first ≤ here → here < end → specs.IsSpan here first end reach result.0 result.1 }
+    ensures outside { (here < first) ⊎ (end ≤ here) → result.0 ≡ result.1 }
+{
+    if here < first || here >= end {
+        return (here, here);
+    }
+    let from = if here - first > reach { here - reach } else { first };
+    let to = if end - here > reach { here + reach + 1 } else { end };
+    (from, to)
+}

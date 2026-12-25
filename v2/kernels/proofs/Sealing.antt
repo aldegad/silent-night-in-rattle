@@ -1,0 +1,88 @@
+-- What is known of a tree, node by node from the last to the first.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.kernels.crate.proofs.Walk use below_or_not, deep_as_ranked
+from Rattle.kernels.specs.Tree use AreWoven, IsChecked, IsRanked, LEAF, Leads, depth_of
+from Rattle.kernels.specs.Walk use AreAfter
+from Rattle.kernels.types use tree-Node as Node
+from native.Bool use ltb, ltb-eq-false_iff
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use cond, false
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (rank : List ℕ) (i r : ℕ) where
+  pub still_leads : {tris balls c : ℕ} → Leads rank tris balls c → Leads (set rank i r) tris balls c
+  still_leads it = record {
+    to_node = λ h. let own = it.to_node h in rw (length-set rank i r) own;
+    to_tris = it.to_tris;
+    to_balls = it.to_balls;
+  }
+
+  -- What lies below a later node isn't changed.
+  pub still_as_deep : (c : ℕ) → (c < LEAF → i < c) → depth_of (set rank i r) c ≡ depth_of rank c
+  still_as_deep c after = elim (below_or_not c LEAF) [
+    | inl node ↦
+        let later : i < c = after node in
+        deep_as_ranked (set rank i r) c node ∙ get_or-set-ne rank i c r 0 omega ∙ sym (deep_as_ranked rank c node)
+    | inr leaf ↦
+        let no : ltb c LEAF ≡ false = (ltb-eq-false_iff c LEAF).1 leaf in
+        ap (λ test. cond test (get_or (set rank i r) c 0) 0) no
+        ∙ sym (ap (λ test. cond test (get_or rank c 0) 0) no)
+  ]
+
+-- One more node is done, and has its rank.
+pub one_more : {nodes : List Node} {rank : List ℕ} {tris balls i most : ℕ}
+    → length rank ≡ length nodes
+    → i < length nodes
+    → most < 18
+    → ((j : ℕ) → i + 1 ≤ j → j < length rank → IsRanked rank j)
+    → ((j : ℕ) (node : Node) → i + 1 ≤ j → get_elem? nodes j ≡ some node
+        → AreWoven rank tris balls node.child j × AreAfter node.child j)
+    → ((k : ℕ) (node : Node) → k < 8 → get_elem? nodes i ≡ some node
+        → Leads rank tris balls (get_or node.child k 0)
+          × (depth_of rank (get_or node.child k 0) ≤ most)
+          × (get_or node.child k 0 < LEAF → i < get_or node.child k 0))
+    → (length (set rank i (most + 1)) ≡ length nodes)
+      × ((j : ℕ) → i ≤ j → j < length (set rank i (most + 1)) → IsRanked (set rank i (most + 1)) j)
+      × ((j : ℕ) (node : Node) → i ≤ j → get_elem? nodes j ≡ some node
+          → AreWoven (set rank i (most + 1)) tris balls node.child j × AreAfter node.child j)
+one_more {nodes} {rank} {tris} {balls} {i} {most} size inside few ranked woven lanes =
+    let r = most + 1 in
+    let same_size : length (set rank i r) ≡ length rank = length-set rank i r in
+    let own : get_or (set rank i r) i 0 ≡ r = get_or-set_same rank i r 0 omega in
+    let others : (j : ℕ) → i + 1 ≤ j → get_or (set rank i r) j 0 ≡ get_or rank j 0 =
+        λ j later. get_or-set-ne rank i j r 0 omega in
+    (same_size ∙ size,
+      λ j from below. elim (same_or_not j i) [
+        | inl same ↦ rw (same, own) (omega, omega)
+        | inr apart ↦ rw (others j omega) (ranked j omega omega)
+      ],
+      λ j node from found. elim (same_or_not j i) [
+        | inl same ↦
+            let found' : get_elem? nodes i ≡ some node = rw same at found in
+            rw same
+              (λ k small.
+                  let it = lanes k node small found' in
+                  let deep = still_as_deep rank i r (get_or node.child k 0) it.2 in
+                  (still_leads rank i r it.0, rw (deep, own) (omega (it.1))),
+                λ k small. (lanes k node small found').2)
+        | inr apart ↦
+            let it = woven j node omega found in
+            (λ k small.
+                let one = it.0 k small in
+                let after : get_or node.child k 0 < LEAF → i < get_or node.child k 0 =
+                    λ h. let own_after : j < get_or node.child k 0 = it.1 k small h in omega in
+                let deep = still_as_deep rank i r (get_or node.child k 0) after in
+                (still_leads rank i r one.0, rw (deep, others j omega) one.1),
+              it.1)
+      ])
+
+pub checked : {rank : List ℕ} {tris balls after at r : ℕ} {result : Option ℕ}
+    → IsChecked rank tris balls after at result
+    → result ≡ some r
+    → Leads rank tris balls at × (r ≡ depth_of rank at) × (at < LEAF → after ≤ at)
+checked {rank} {tris} {balls} {after} {at} it is = subst (IsChecked rank tris balls after at) is it

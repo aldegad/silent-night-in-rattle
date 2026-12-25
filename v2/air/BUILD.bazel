@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "air",
+    const_eval = True,
+    deps = [
+        "//craft",
+        "//maths",
+        "//post",
+        "//render",
+        "@rattle//library/std",
+    ],
+)

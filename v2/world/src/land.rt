@@ -1,0 +1,387 @@
+//! The land under the dome: a village on a shelf above a frozen lake, a ring of rails about it that crosses the lake on
+//! a viaduct and runs through a hill, and mountains at the rim. One unit is twelve metres. x points east, y up and z
+//! south, and the middle of the square is the origin.
+
+use craft::kinds::*;
+use craft::{Mesh, Seams, Stuff};
+use maths::{clamp, fbm, lerp, noise3, ridged, sat, step, v3, Dice, PI, TAU, V3};
+
+/// Where the land ends, and the dome over it.
+pub const RIM: f32 = 9.62;
+pub const DOME: f32 = 10.2;
+pub const HEART: V3 = v3(0.0, 3.4, 0.0);
+/// The lake: the height of its ice, its middle, and how far it reaches.
+pub const ICE: f32 = -0.45;
+const LAKE_X: f32 = 4.35;
+const LAKE_Z: f32 = -0.10;
+const LAKE_R: f32 = 1.75;
+/// The ring of rails: its radius, and the way from north, by east, to the tunnel's mouth.
+pub const RING: f32 = 4.3;
+const MOUTH: f32 = 0.6109;
+pub const ROUND: f32 = RING * TAU;
+/// Where the viaduct begins and ends, and how long the tunnel is, along the line from the tunnel's mouth.
+pub const VIADUCT: (f32, f32) = (1.55, 6.45);
+pub const TUNNEL: f32 = 7.3;
+
+/// The height of the rails' heads, `s` along the line from the tunnel's mouth.
+fn grade(s: f32) -> f32 {
+    let s = s - (s / ROUND).floor() * ROUND;
+    0.25 - 0.21 * step(5.4, 8.3, s) * step(19.0, 11.6, s)
+}
+
+/// A point on the line at the height of the rails, and the way that trains go there.
+pub fn rail(s: f32) -> (V3, V3) {
+    let a = MOUTH + s / RING;
+    let (sin, cos) = (a.sin(), a.cos());
+    let up = (grade(s + 0.05) - grade(s - 0.05)) * 10.0;
+    (v3(RING * sin, grade(s), -RING * cos), v3(cos, up, sin).unit())
+}
+
+/// How far along the line the point nearest to a place is, from the tunnel's mouth, and how far off the line that is.
+fn along(x: f32, z: f32) -> (f32, f32) {
+    let a = x.atan2(-z) - MOUTH;
+    let a = if a < 0.0 { a + TAU } else { a };
+    (a * RING, (x * x + z * z).sqrt() - RING)
+}
+
+/// How far out over the lake: 1 at its shore and nought in its middle.
+fn shore(x: f32, z: f32) -> f32 {
+    let (dx, dz) = (x - LAKE_X, z - LAKE_Z);
+    (dx * dx + dz * dz).sqrt() / LAKE_R + 0.09 * noise3(v3(x * 0.9, 3.0, z * 0.9)) + 0.03 * noise3(v3(x * 3.1, 5.0, z * 3.1))
+}
+
+/// The lane from the station to the square, as points on the ground.
+pub const LANE: [(f32, f32); 6] = [(2.02, 3.34), (1.72, 2.82), (1.36, 2.28), (1.08, 1.66), (0.82, 1.08), (0.46, 0.62)];
+
+/// How far a place is from the lane, and how far along the lane that is, from 0 to 1.
+pub fn lane(x: f32, z: f32) -> (f32, f32) {
+    let n = LANE.len() - 1;
+    let mut best = (f32::INFINITY, 0.0f32);
+    for i in 0..n {
+        let (a, b) = (LANE[i], LANE[i + 1]);
+        let (ex, ez) = (b.0 - a.0, b.1 - a.1);
+        let t = sat(((x - a.0) * ex + (z - a.1) * ez) / (ex * ex + ez * ez));
+        let (dx, dz) = (x - a.0 - ex * t, z - a.1 - ez * t);
+        let d = (dx * dx + dz * dz).sqrt();
+        if d < best.0 {
+            best = (d, (i as f32 + t) / n as f32);
+        }
+    }
+    best
+}
+
+/// A point on the lane, and the way towards the square there.
+pub fn lane_at(t: f32) -> (V3, V3) {
+    let n = LANE.len() - 1;
+    let k = clamp(t, 0.0, 1.0) * n as f32;
+    let i = (k as usize).min(n - 1);
+    let (a, b) = (LANE[i], LANE[i + 1]);
+    let f = k - i as f32;
+    let p = v3(lerp(a.0, b.0, f), 0.0, lerp(a.1, b.1, f));
+    let d = v3(b.0 - a.0, 0.0, b.1 - a.1).unit();
+    (v3(p.x, height(p.x, p.z), p.z), d)
+}
+
+/// The land without its fine relief.
+fn shape(x: f32, z: f32) -> f32 {
+    let r = (x * x + z * z).sqrt();
+    let a = x.atan2(-z);
+    let p = v3(x, 0.0, z);
+    let mut y = 0.055 * fbm(p * 0.8, 4) * step(1.0, 2.6, r);
+    // The knoll that the church stands on.
+    let d2 = x * x + (z + 2.45) * (z + 2.45);
+    y += 0.105 * (-d2 / 0.55).exp();
+    // Hills, and mountains behind them, the highest in the north.
+    let far = step(4.9, 8.3, r);
+    let north = 0.5 + 0.5 * a.cos();
+    let east = (a - 1.6).cos().max(0.0);
+    let tall = 1.05 + 1.9 * north * north + 0.35 * east;
+    // Broad ridges with smaller ones on them, and no needles.
+    let peaks = 0.72 * ridged(v3(x * 0.27 + 3.7, 1.0, z * 0.27 + 1.2), 2) + 0.28 * ridged(v3(x * 0.80 + 1.1, 4.0, z * 0.80 + 7.0), 4);
+    let peaks = peaks / (1.0 + (peaks - 0.62).max(0.0) * 1.1);
+    // A saddle in the north-west, where the moon looks in.
+    let pass = 1.0 - 0.62 * (-((a + 0.86) / 0.30) * ((a + 0.86) / 0.30)).exp();
+    let tall = tall * pass;
+    let hills = 0.5 + 0.5 * fbm(v3(x * 0.55, 7.0, z * 0.55), 4);
+    let mountain = far * far * tall * (0.22 + 1.45 * peaks * peaks) + step(4.7, 6.4, r) * 0.55 * hills;
+    y += mountain * step(RIM, RIM - 1.15, r);
+    // The lake's bowl.
+    let e = shore(x, z);
+    y = lerp(y, ICE - 0.035, step(1.46, 0.985, e));
+    // The hill over the tunnel, cut off at its mouth.
+    let (s, off) = along(x, z);
+    let back = ROUND - s;
+    if back < TUNNEL + 1.0 {
+        let long = step(TUNNEL + 0.9, TUNNEL - 1.3, back) * step(0.015, 0.16, back);
+        let wide = step(1.15, 0.10, off.abs() + 0.10 * noise3(p * 2.0));
+        let hill = (0.98 + 0.42 * fbm(p * 0.9 + V3::all(5.0), 4)) * long * wide;
+        y = y.max(lerp(y, 0.10 + hill, sat(hill * 3.0)));
+    }
+    // The bed of the rails, but for where they are in the hill or on the viaduct.
+    let s0 = if back < 0.5 { -back } else { s };
+    let open = step(-0.01, 0.03, s0) * step(ROUND - TUNNEL, ROUND - TUNNEL - 0.1, s) * (1.0 - step(VIADUCT.0 - 0.05, VIADUCT.0 + 0.25, s) * step(VIADUCT.1 + 0.05, VIADUCT.1 - 0.25, s));
+    let bed = step(0.46, 0.135, off.abs()) * open;
+    y = lerp(y, grade(s) - 0.036, bed);
+    // The square, the lane and the yard of the station lie flat.
+    let (l, _) = lane(x, z);
+    let flat = step(1.25, 0.85, r).max(step(0.26, 0.10, l));
+    lerp(y, 0.0, flat * step(0.0, 0.2, off.abs() - 0.05))
+}
+
+/// The height of the snow.
+pub fn height(x: f32, z: f32) -> f32 {
+    let p = v3(x, 0.0, z);
+    let r = (x * x + z * z).sqrt();
+    let (l, _) = lane(x, z);
+    let paved = step(0.88, 0.70, r).max(step(0.115, 0.070, l));
+    let soft = 0.0075 * noise3(p * 5.5) + 0.0030 * noise3(p * 17.0) + 0.0012 * noise3(p * 46.0);
+    // Banks where the lane and the square were swept.
+    let bank = 0.016 * (-(r - 0.93) * (r - 0.93) * 260.0).exp() * step(0.16, 0.24, l) + 0.015 * (-(l - 0.150) * (l - 0.150) * 700.0).exp() * step(0.80, 0.92, r);
+    shape(x, z) + soft * (1.0 - 0.9 * paved) + bank * (1.0 + 0.8 * noise3(p * 13.0))
+}
+
+/// The land as one sheet, finest in the village, with rock where it is steep, and the ice.
+pub fn meshes() -> Vec<Mesh> {
+    let mut land = Mesh::new();
+    let n = 900usize;
+    let reach = RIM + 0.03;
+    let spread = |u: f32| -> f32 {
+        let w = u * 2.0 - 1.0;
+        reach * (0.34 * w + 0.66 * w * w * w)
+    };
+    let snow = Stuff { kind: SNOW, tag: 0 };
+    land.sheet(n, n, craft::SHEET, snow, |u, v| {
+        let (x, z) = (spread(u), -spread(v));
+        // Corners of the square are drawn in to the round.
+        let r = (x * x + z * z).sqrt();
+        let k = if r > reach { reach / r } else { 1.0 };
+        let (x, z) = (x * k, z * k);
+        v3(x, height(x, z), z)
+    });
+    for k in 0..land.at.len() {
+        // How much snow lies on the stones: nought where it was swept.
+        let p = land.at[k];
+        let r = (p.x * p.x + p.z * p.z).sqrt();
+        let (l, _) = lane(p.x, p.z);
+        let swept = step(0.90, 0.60, r).max(step(0.115, 0.045, l));
+        land.uv[k] = (0.0, 0.62 * (1.0 - swept));
+    }
+    let mut keep = Vec::with_capacity(land.tri.len());
+    let mut stuff = Vec::with_capacity(land.tri.len());
+    for (t, s) in land.tri.iter().zip(land.stuff.iter()) {
+        let (a, b, c) = (land.at[t[0] as usize], land.at[t[1] as usize], land.at[t[2] as usize]);
+        let mid = (a + b + c) * (1.0 / 3.0);
+        let r = (mid.x * mid.x + mid.z * mid.z).sqrt();
+        let (at, off) = along(mid.x, mid.z);
+        let back = ROUND - at;
+        // The way in and out of the hill.
+        let low = a.y.min(b.y).min(c.y);
+        if off.abs() < 0.190 && low < 0.665 && back < TUNNEL + 0.14 && (back < 0.6 || back > TUNNEL - 1.6) {
+            continue;
+        }
+        let n = (b - a).cross(c - a);
+        let (l, _) = lane(mid.x, mid.z);
+        let kind = if r < 0.915 || l < 0.108 {
+            COBBLE
+        } else if n.y < n.length() * (0.66 + 0.10 * noise3(mid * 2.3)) && r > 2.8 {
+            ROCK
+        } else {
+            s.kind
+        };
+        keep.push(*t);
+        stuff.push(Stuff { kind, tag: 0 });
+    }
+    land.tri = keep;
+    land.stuff = stuff;
+    // What is pressed against the glass under the land, for eyes outside.
+    let mut bank = Mesh::new();
+    bank.sheet(900, 60, Seams { around: true, start: false, end: false }, snow, |u, v| {
+        let a = u * TAU;
+        let y = lerp(-3.9, 0.10, v);
+        let d = v3(a.cos(), 0.0, -a.sin());
+        let r = (DOME * DOME - (y - HEART.y) * (y - HEART.y)).sqrt();
+        let q = v3(d.x * 4.0, y * 2.0, d.z * 4.0);
+        let gap = 0.05 + 0.07 * sat(0.5 + 0.8 * fbm(q, 4)) + 0.10 * step(0.90, 1.0, v);
+        let top = height(d.x * RIM, d.z * RIM);
+        let y = if v > 0.93 { lerp(y, top, (v - 0.93) / 0.07) } else { y };
+        d * (r - gap) + V3::UP * y
+    });
+    let mut ice = Mesh::new();
+    ice.sheet(420, 120, Seams { around: true, start: false, end: false }, Stuff { kind: LAKE, tag: 0 }, |u, v| {
+        let a = u * TAU;
+        let r = LAKE_R * 1.13 * (1.0 - v);
+        v3(LAKE_X + r * a.cos(), ICE, LAKE_Z - r * a.sin())
+    });
+    for k in 0..ice.at.len() {
+        let p = ice.at[k];
+        ice.uv[k] = (0.0, 0.55 * step(0.62, 1.0, shore(p.x, p.z)));
+    }
+    vec![land, bank, ice]
+}
+
+/// Something that stands on the land.
+#[derive(Clone, Copy, Debug)]
+pub struct Site {
+    pub at: V3,
+    pub turn: f32,
+    pub kind: u32,
+    pub size: f32,
+    /// When its lights come on among the others, from 0 at the station to 1 at the church.
+    pub way: f32,
+}
+
+/// The way that something faces when it looks from one place to another.
+pub fn towards(from: V3, to: V3) -> f32 {
+    (to.x - from.x).atan2(to.z - from.z)
+}
+
+/// Where the middle of the front wall of the house with the globe in its window stands. It faces south.
+pub const HOME: V3 = v3(1.04, 0.0, -1.02);
+pub const CHURCH: V3 = v3(0.0, 0.092, -2.35);
+
+/// The houses, those on the lane first and in the order that one comes to them from the station.
+pub fn houses() -> Vec<Site> {
+    let mut out = Vec::new();
+    let mut put = |x: f32, z: f32, turn: f32, kind: u32, way: f32| {
+        out.push(Site { at: v3(x, height(x, z).min(0.05) - 0.006, z), turn, kind, size: 1.0, way });
+    };
+    // Along the lane, one on the left and one on the right by turns.
+    for (i, t) in [0.115f32, 0.20, 0.335, 0.43, 0.555, 0.65].into_iter().enumerate() {
+        let (p, d) = lane_at(t);
+        let hand = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let side = v3(-d.z, 0.0, d.x) * hand;
+        let q = p + side * 0.385;
+        put(q.x, q.z, towards(q, p), [1u32, 2, 0, 3, 4, 1][i], i as f32 / 40.0);
+    }
+    // About the square.
+    for (i, (a, r, kind)) in [(158.0f32, 1.36f32, 2u32), (196.0, 1.33, 3), (229.0, 1.37, 1), (262.0, 1.34, 4), (295.0, 1.40, 2), (324.0, 1.52, 3), (77.0, 1.42, 4), (108.0, 1.40, 1)].into_iter().enumerate() {
+        let a = a * PI / 180.0;
+        let q = v3(a.sin() * r, 0.0, -a.cos() * r);
+        put(q.x, q.z, towards(q, V3::ZERO), kind, (7 + i) as f32 / 40.0);
+    }
+    // The rows behind.
+    let mut dice = Dice::new(9);
+    for (i, (a, r, kind)) in [
+        (176.0f32, 2.10f32, 0u32),
+        (202.0, 2.05, 2),
+        (222.0, 2.22, 0),
+        (243.0, 2.05, 3),
+        (262.0, 2.18, 0),
+        (281.0, 2.08, 1),
+        (303.0, 2.20, 0),
+        (324.0, 2.34, 4),
+        (33.0, 2.42, 0),
+        (212.0, 2.90, 0),
+        (236.0, 2.86, 4),
+        (258.0, 2.95, 2),
+        (279.0, 2.84, 0),
+        (299.0, 2.96, 3),
+        (190.0, 2.78, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = a * PI / 180.0;
+        let q = v3(a.sin() * r, 0.0, -a.cos() * r);
+        put(q.x, q.z, towards(q, V3::ZERO) + dice.off(0.35), kind, (16 + i) as f32 / 40.0);
+    }
+    out
+}
+
+/// Street lamps along the lane and about the square, in the order that they are lit.
+pub fn posts() -> Vec<Site> {
+    let mut out = Vec::new();
+    for i in 0..7 {
+        let t = 0.06 + 0.135 * i as f32;
+        let (p, d) = lane_at(t);
+        let hand = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let q = p + v3(-d.z, 0.0, d.x) * (hand * 0.150);
+        out.push(Site { at: v3(q.x, height(q.x, q.z) - 0.004, q.z), turn: 0.0, kind: 0, size: 1.0, way: i as f32 / 40.0 });
+    }
+    for i in 0..9 {
+        let a = (i as f32 * 36.0 + 185.0) * PI / 180.0;
+        let q = v3(a.sin() * 0.97, 0.0, -a.cos() * 0.97);
+        out.push(Site { at: v3(q.x, height(q.x, q.z) - 0.004, q.z), turn: a, kind: 0, size: 1.0, way: (8 + i) as f32 / 40.0 });
+    }
+    out
+}
+
+/// Where the lens stands low in some shot, or looks from close by, and how much room it needs.
+const LENS: [(f32, f32, f32); 13] = [
+    (3.00, -2.54, 0.42),
+    (2.87, -2.82, 0.30),
+    (2.72, -3.10, 0.28),
+    (3.22, -2.36, 0.34),
+    (5.72, 1.05, 0.45),
+    (5.42, 0.60, 0.35),
+    (-2.30, 2.75, 0.40),
+    (-2.05, 2.45, 0.34),
+    (-1.85, 2.80, 0.40),
+    (-1.70, 2.35, 0.30),
+    (-1.30, 2.85, 0.40),
+    (0.15, 1.40, 0.30),
+    (0.75, 0.95, 0.30),
+];
+
+/// Whether a fir may stand here, `room` away from houses, rails, lane and ice.
+fn free(x: f32, z: f32, sites: &[Site], room: f32) -> bool {
+    let r = (x * x + z * z).sqrt();
+    let (l, _) = lane(x, z);
+    let (s, off) = along(x, z);
+    if r < 1.0 || r > RIM - 0.55 || l < 0.27 || shore(x, z) < 1.12 {
+        return false;
+    }
+    let back = ROUND - s;
+    if off.abs() < 0.24 && !(back < TUNNEL - 0.3 && back > 0.35) {
+        return false;
+    }
+    // The yard of the station, the church, and the way from it to the square.
+    if (x - 2.1).abs() < 0.75 && (z - 3.55).abs() < 0.55 || x.abs() < 0.62 && z < -0.9 && z > -3.25 {
+        return false;
+    }
+    if (x - HOME.x).abs() < 0.52 && z < HOME.z + 0.4 && z > HOME.z - 0.8 {
+        return false;
+    }
+    for (a, b, r) in LENS {
+        if (x - a) * (x - a) + (z - b) * (z - b) < r * r {
+            return false;
+        }
+    }
+    for s in sites {
+        let (dx, dz) = (x - s.at.x, z - s.at.z);
+        if dx * dx + dz * dz < room * room {
+            return false;
+        }
+    }
+    true
+}
+
+/// The woods. `kind` below 4 is for a fir with all its needles, near where the lens goes, and the others are for hills.
+pub fn firs() -> Vec<Site> {
+    let sites = houses();
+    let mut dice = Dice::new(2024);
+    let mut out: Vec<Site> = Vec::new();
+    let mut tries = 0;
+    while out.len() < 1500 && tries < 60000 {
+        tries += 1;
+        let a = dice.unit() * TAU;
+        let r = lerp(1.6, RIM - 0.6, dice.unit().sqrt());
+        let (x, z) = (a.sin() * r, -a.cos() * r);
+        // They stand in woods, with glades between them, and thin out on the heights.
+        let wood = 0.5 + 0.5 * fbm(v3(x * 0.55, 2.0, z * 0.55), 3);
+        let y = height(x, z);
+        let steep = (height(x + 0.06, z) - y).abs().max((height(x, z + 0.06) - y).abs()) / 0.06;
+        let want = step(0.30, 0.62, wood + 0.16 * step(4.0, 6.5, r)) * step(1.25, 0.8, steep) * step(2.3, 1.2, y) * step(1.9, 3.2, r).max(0.25);
+        if dice.unit() > want || !free(x, z, &sites, 0.42) {
+            continue;
+        }
+        let size = dice.between(0.62, 1.22) * lerp(0.85, 1.05, step(2.0, 5.0, r));
+        if out.iter().any(|o| (o.at.x - x) * (o.at.x - x) + (o.at.z - z) * (o.at.z - z) < 0.040 * size) {
+            continue;
+        }
+        let near = r < 5.2;
+        let kind = (dice.bits() >> 7) % 4 + if near { 0 } else { 4 };
+        out.push(Site { at: v3(x, y - 0.014, z), turn: dice.unit() * TAU, kind, size, way: 1.0 });
+    }
+    out
+}

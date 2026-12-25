@@ -1,0 +1,369 @@
+//! The movement of the music box: where everything stands, how it all turns, and its parts. One unit is a centimetre,
+//! nought is the top of the bedplate, x runs along the cylinder and z to the front, where the comb is.
+//!
+//! The cylinder goes round once in fourteen bars. Its great wheel of 84 teeth drives a pinion of 12, the wheel of 72 on
+//! that arbor another pinion of 12, and so the last wheel turns three times in a bar. Its 60 slanted teeth drive an
+//! endless screw with two threads, and on that stands the fly, which the air holds back.
+
+pub mod comb;
+pub mod flake;
+pub mod frame;
+pub mod key;
+pub mod shape;
+pub mod train;
+
+use craft::mesh::{Mesh, Stuff};
+use maths::{sat, step, v3, Pose, PI, TAU, V3};
+use story::chime::{Pluck, TEETH, TURN};
+use story::{CLICKS, FIRST_BAR, LET_GO, LONG};
+
+// ---- What it is made of ----
+
+/// The metals of a watchmaker, a kind of this act's own: the tag is sixteen times the metal, and the finish.
+pub const METAL: u16 = 72;
+
+pub const GILT: u16 = 0;
+pub const ROSE: u16 = 1;
+pub const STEEL: u16 = 2;
+pub const DARK: u16 = 3;
+pub const BLUE: u16 = 4;
+pub const NICKEL: u16 = 5;
+pub const LEAD: u16 = 6;
+/// Not a metal, but in this act always set in one: ruby.
+pub const STONE: u16 = 7;
+/// Nor is this: a crystal of snow.
+pub const ICE: u16 = 8;
+
+pub const POLISHED: u16 = 0;
+pub const SATIN: u16 = 1;
+/// Small overlapping rounds (perlage), broad stripes, and circles about the model's own origin.
+pub const ROUNDS: u16 = 2;
+pub const STRIPES: u16 = 3;
+pub const CIRCLES: u16 = 4;
+/// Turned on a lathe about x, or about y.
+pub const LATHE_X: u16 = 5;
+pub const LATHE_Y: u16 = 6;
+/// Ground along x, or along z.
+pub const ALONG_X: u16 = 7;
+pub const ALONG_Z: u16 = 8;
+pub const FROSTED: u16 = 9;
+/// Circles about the origin of the bench that a plate was cut on, and about the axis of a turned face.
+pub const AROUND: u16 = 10;
+pub const TURNED: u16 = 11;
+
+pub const fn metal(metal: u16, finish: u16) -> Stuff {
+    Stuff { kind: METAL, tag: metal * 16 + finish }
+}
+
+// ---- Where it is ----
+
+/// The height of the cylinder's axis, its radius, half its length, and where its pins end and how thick they are.
+pub const CY: f32 = 1.80;
+pub const R: f32 = 1.15;
+pub const HALF: f32 = 3.85;
+pub const PIN: f32 = 1.25;
+pub const PIN_R: f32 = 0.021;
+/// From one tooth of the comb to the next, how far from the axis they end, how high over it their undersides rest, and
+/// how thick they are.
+pub const GAP: f32 = 0.16;
+pub const TIP: f32 = 1.21;
+pub const REST: f32 = 0.238;
+pub const THICK: f32 = 0.062;
+
+/// The train: teeth and modules.
+pub const Z1: usize = 84;
+pub const P2: usize = 12;
+pub const Z2: usize = 72;
+pub const P3: usize = 12;
+pub const Z3: usize = 60;
+pub const M1: f32 = 0.036;
+pub const M2: f32 = 0.034;
+/// The last wheel, and the endless screw: how many threads it has, and its radius.
+pub const R3: f32 = 1.02;
+pub const M3: f32 = 2.0 * R3 / Z3 as f32;
+pub const STARTS: usize = 2;
+pub const SCREW: f32 = 0.13;
+
+/// The middles of the wheels along x.
+pub const X1: f32 = 4.36;
+pub const X2: f32 = 4.67;
+pub const X3: f32 = 5.28;
+
+/// The way from the first arbor to the second and from the second to the third: angles from upright towards the front.
+pub const WAY12: f32 = -1.430;
+pub const WAY23: f32 = -1.675;
+
+/// The middles of the arbors, as (height, front).
+pub fn c1() -> (f32, f32) {
+    (CY, 0.0)
+}
+pub fn c2() -> (f32, f32) {
+    let d = (Z1 + P2) as f32 * M1 * 0.5;
+    (CY + d * WAY12.cos(), d * WAY12.sin())
+}
+pub fn c3() -> (f32, f32) {
+    let (y, z) = c2();
+    let d = (Z2 + P3) as f32 * M2 * 0.5;
+    (y + d * WAY23.cos(), z + d * WAY23.sin())
+}
+/// The screw stands behind the last wheel, so near that its threads all but touch the teeth.
+pub fn screw() -> V3 {
+    let (y, z) = c3();
+    v3(X3, y, z - R3 - SCREW + 0.0045)
+}
+
+/// The barrel's middle, and the heights of its bridge's top and of the ratchet's middle.
+pub const BX: f32 = 1.0;
+pub const BZ: f32 = -4.05;
+pub const DECK: f32 = 1.72;
+pub const RATCHET: f32 = 1.80;
+/// The ratchet's teeth and size.
+pub const NOTCHES: usize = 28;
+pub const RATCHET_R: f32 = 0.86;
+/// The click's pivot from the barrel's middle, as (x, front), and the angle (from the front towards x) of the notch that
+/// its beak lies in.
+pub const CLICK: (f32, f32) = (-1.24, 0.42);
+pub const BEAK: f32 = -1.62;
+/// The screw that holds the foot of the click's spring, from the barrel's middle, as (x, front).
+pub const SPRING: (f32, f32) = (-1.72, 0.12);
+/// How the key's bow stands before it is turned.
+pub const KEY_FACES: f32 = -0.05;
+
+pub fn tooth_x(tooth: usize) -> f32 {
+    (tooth as f32 - 22.0) * GAP
+}
+
+/// How long a tooth is, from where it is held to its tip.
+pub fn tooth_long(tooth: usize) -> f32 {
+    1.05 + 1.30 * (1.0 - tooth as f32 / 44.0).powf(1.35)
+}
+
+// ---- How it turns ----
+
+/// Where the cylinder is, in bars of the tune. It stands until the click lets go, and is at speed at the first bar.
+pub fn roll(t: f32) -> f32 {
+    if t >= FIRST_BAR {
+        return story::place(t);
+    }
+    let long = FIRST_BAR - LET_GO;
+    let u = sat((t - LET_GO) / long);
+    -(long / LONG[0]) * (0.5 - u * u * u + 0.5 * u * u * u * u)
+}
+
+/// Turns of the cylinder about x: its front goes up.
+pub fn cylinder(t: f32) -> f32 {
+    -TAU * roll(t) / TURN
+}
+
+/// The angle over the level at which a pin lets go of its tooth.
+pub fn release() -> f32 {
+    (TIP / (PIN * PIN + PIN_R * PIN_R).sqrt()).acos() - (PIN_R / PIN).atan()
+}
+
+/// The angle on the cylinder of the pin for a note: at `cylinder`'s nought it stands so far over the level in front.
+pub fn pin_angle(at: f32) -> f32 {
+    release() - TAU * at / TURN
+}
+
+/// How high a tooth's tip is over its rest: lifted by a pin that comes, or ringing after one that has let it go. The
+/// ringing is slowed down some twenty times and more, so that an eye can follow it.
+pub fn lift(plucks: &[Pluck], tooth: usize, t: f32) -> f32 {
+    let x = roll(t);
+    let go = release();
+    let top = TIP * go.tan() + PIN_R / go.cos() - REST;
+    let mut out = 0.0f32;
+    let mut last = -99.0f32;
+    let mut weight = 0.0f32;
+    for p in plucks {
+        if p.tooth as usize != tooth {
+            continue;
+        }
+        for turn in [0.0f32, TURN, 2.0 * TURN] {
+            let at = p.at + turn;
+            if at <= x {
+                if at > last {
+                    last = at;
+                    weight = p.weight;
+                }
+            } else if at - x < 1.0 {
+                let a = go - TAU * (at - x) / TURN;
+                out = out.max(TIP * a.tan() + PIN_R / a.cos() - REST);
+            }
+        }
+    }
+    if last > -90.0 {
+        let s = t - story::when(last);
+        let rate = 6.5 + 3.0 * tooth as f32 / 44.0;
+        let hold = 0.42 - 0.16 * tooth as f32 / 44.0;
+        let ring = top * (0.75 + 0.25 * weight) * (-s / hold).exp() * (TAU * rate * s).cos();
+        // The next pin takes it up from wherever it is.
+        return if out > 0.0 { out.max(ring) } else { ring };
+    }
+    out
+}
+
+/// The turns of the second arbor, the pinion of the third, the last wheel, and the screw.
+pub fn train(t: f32) -> [f32; 4] {
+    let x = roll(t);
+    let one = -TAU * x / TURN;
+    let two = shape::mesh(one, WAY12, Z1, P2);
+    let three = shape::mesh(two, WAY23, Z2, P3);
+    // The last wheel stands upright at the end of the act, as the engine's wheel does when it takes over.
+    let turns = story::TURNS * (x - 4.0);
+    let screw = turns * (Z3 / STARTS) as f32;
+    [two, three, -TAU * (turns - turns.floor()), TAU * (screw - screw.floor())]
+}
+
+/// How far the key has been turned about the upright: three quarter turns, each a little too far and then back against
+/// the click, and from `LET_GO` on it goes back with the spring.
+pub fn winding(t: f32) -> f32 {
+    let quarter = -PI * 0.5;
+    let long = 0.44;
+    let mut a = 0.0f32;
+    for c in CLICKS {
+        if t >= c {
+            a += quarter;
+            // Past the notch, and back on the click.
+            let s = t - c;
+            let x = s / 0.24;
+            if x < 1.0 {
+                a -= 1.15 * s * (1.0 - x) * (1.0 - x) * 3.4;
+            } else {
+                a += 0.010 * (-(s - 0.24) / 0.05).exp() * ((s - 0.24) * 75.0).sin();
+            }
+        } else if t > c - long {
+            let s = (t - c + long) / long;
+            let speed = 1.15 * 3.4 * long / (PI * 0.5);
+            a += quarter * (3.0 * s * s - 2.0 * s * s * s + speed * (s * s * s - s * s));
+        }
+    }
+    if t > LET_GO {
+        let s = t - LET_GO;
+        a += (roll(t) - roll(LET_GO)) * TAU / 7.0;
+        a += 0.085 * (1.0 - (-s / 0.055).exp() * (s * 26.0).cos());
+    }
+    a
+}
+
+/// How wide the spring lies in its drum, over its widest. Every turn of the key draws it in, and as the click lets go
+/// it widens again and trembles.
+fn breath(t: f32) -> f32 {
+    let mut k = 1.0;
+    for c in CLICKS {
+        k -= 0.014 * step(c - 0.44, c + 0.02, t);
+    }
+    if t > LET_GO {
+        let s = t - LET_GO;
+        k += 0.022 * (1.0 - (-s / 0.20).exp() * (s * 30.0).cos());
+    }
+    k
+}
+
+/// How far the click is lifted out of the ratchet, in radians.
+pub fn click(t: f32) -> f32 {
+    if t >= LET_GO {
+        let s = t - LET_GO;
+        return 0.30 * (1.0 - (-s / 0.07).exp() * (s * 60.0).cos());
+    }
+    let one = TAU / NOTCHES as f32;
+    let k = -winding(t) / one;
+    let k = k - (k + 0.02).floor();
+    // It rides up the back of a tooth and drops behind it.
+    0.005 + 0.150 * sat(k)
+}
+
+/// How far its spring bends about its foot, so that it always lies against the beak.
+fn bend(click: f32) -> f32 {
+    0.79 * click - 0.040
+}
+
+// ---- Its parts ----
+
+/// The parts, in the order that `parts` makes them.
+pub const FRAME: usize = 0;
+pub const CASE: usize = 1;
+pub const CYLINDER: usize = 2;
+pub const SECOND: usize = 3;
+pub const THIRD: usize = 4;
+pub const LAST: usize = 5;
+pub const FLY: usize = 6;
+pub const KEY: usize = 7;
+pub const RATCHET_WHEEL: usize = 8;
+pub const COIL: usize = 9;
+pub const BEAK_PART: usize = 10;
+pub const DRUM: usize = 11;
+pub const BLADE: usize = 12;
+pub const TOOTH: usize = 13;
+pub const COUNT: usize = TOOTH + TEETH;
+
+/// All the parts, each made on a thread of its own.
+pub fn parts() -> Vec<Mesh> {
+    let mut out: Vec<Mesh> = Vec::new();
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..TOOTH).map(|i| scope.spawn(move || part(i))).collect();
+        for j in jobs {
+            out.push(j.join().expect("a part is made"));
+        }
+    });
+    for i in 0..TEETH {
+        out.push(comb::tooth(i));
+    }
+    out
+}
+
+fn part(i: usize) -> Mesh {
+    match i {
+        FRAME => frame::frame(),
+        CASE => frame::case(),
+        CYLINDER => train::cylinder(),
+        SECOND => train::second(),
+        THIRD => train::third(),
+        LAST => train::last(),
+        FLY => train::fly(),
+        KEY => key::key(),
+        RATCHET_WHEEL => key::ratchet(),
+        COIL => key::coil(),
+        BEAK_PART => key::click(),
+        BLADE => key::blade(),
+        _ => key::drum(),
+    }
+}
+
+/// Where each part is at a time, in the order of `parts`.
+pub fn poses(plucks: &[Pluck], t: f32) -> Vec<Pose> {
+    let x = v3(1.0, 0.0, 0.0);
+    let at = |c: (f32, f32)| v3(0.0, c.0, c.1);
+    let [two, three, last, screw_turn] = train(t);
+    let wound = winding(t);
+    let barrel = v3(BX, 0.0, BZ);
+    let mut out = Vec::with_capacity(COUNT);
+    out.push(Pose::HERE);
+    out.push(Pose::HERE);
+    out.push(Pose::about(x, cylinder(t)).moved(at(c1())));
+    out.push(Pose::about(x, two).moved(at(c2())));
+    out.push(Pose::about(x, three).moved(at(c3())));
+    out.push(Pose::about(x, last).moved(at(c3()) + v3(X3, 0.0, 0.0)));
+    out.push(Pose::about(V3::UP, screw_turn).moved(screw()));
+    out.push(Pose::about(V3::UP, wound + KEY_FACES).moved(barrel + v3(0.0, RATCHET, 0.0)));
+    out.push(Pose::about(V3::UP, wound + BEAK).moved(barrel + v3(0.0, RATCHET, 0.0)));
+    let size = breath(t);
+    out.push(Pose::about(V3::UP, wound).sized(size).moved(barrel + v3(0.0, 0.80 * (1.0 - size), 0.0)));
+    out.push(Pose::about(V3::UP, click(t)).moved(barrel + v3(CLICK.0, RATCHET, CLICK.1)));
+    out.push(Pose::at(barrel));
+    out.push(Pose::about(V3::UP, bend(click(t))).moved(barrel + v3(SPRING.0, RATCHET - 0.005, SPRING.1)));
+    for i in 0..TEETH {
+        let long = tooth_long(i);
+        let up = lift(plucks, i, t) / long;
+        out.push(Pose::about(x, up).moved(v3(tooth_x(i), CY + REST + THICK, TIP + long)));
+    }
+    out
+}
+
+/// How brightly the key has made it so far: nought, and a third more with every click.
+pub fn clicks(t: f32) -> f32 {
+    let mut k = 0.0;
+    for c in CLICKS {
+        k += step(c - 0.01, c + 0.13, t) / 3.0;
+    }
+    k
+}

@@ -1,0 +1,1447 @@
+//! How each thing looks where a ray meets it: its colours, its gloss, the lie of its surface, and its glow.
+
+use crate::{Meet, Place, Stage};
+use accel::NOTHING;
+use craft::kinds::*;
+use craft::{Lamp, Stuff};
+use maths::{cells, clamp, fbm, hash2, lerp, noise3, ridged, sat, step, unit_of, v3, vnoise, Frame, TAU, V3};
+
+mod watch;
+
+#[derive(Clone, Copy)]
+pub struct Surface {
+    pub p: V3,
+    /// The normal of the triangle, and the one to shade by. Both are on the side that the ray came from.
+    pub ng: V3,
+    pub n: V3,
+    /// What it scatters back, and what it lets through scattered.
+    pub base: V3,
+    pub through: V3,
+    /// What it mirrors head on, and how rough that mirror is.
+    pub f0: V3,
+    pub rough: f32,
+    /// The way across the marks of a brush or a wheel, as long as they make the mirror rougher that way.
+    pub brush: V3,
+    /// A clear coat over all that.
+    pub coat: f32,
+    pub coat_rough: f32,
+    /// Its glow as an eye sees it, and its number among the lamps.
+    pub glow: V3,
+    pub light: u32,
+    /// How much it sparkles as fresh snow does.
+    pub glint: f32,
+    /// What a thin clear pane lets straight through. Nought for all that isn't one.
+    pub clear: V3,
+    /// Set if there is nothing here yet, or any more: a ray goes on as if it had met nothing.
+    pub none: bool,
+}
+
+/// The number of a glow whose light is told by lamps that stand for it, but aren't it: only an eye and a mirror see it.
+pub const ELSEWHERE: u32 = NOTHING - 1;
+
+fn tint(tag: u16, k: u32) -> f32 {
+    unit_of(hash2(tag as u32, k))
+}
+
+/// Tilts a normal by the slope of a height over the surface.
+fn bump(n: V3, p: V3, size: f32, k: f32, h: impl Fn(V3) -> f32) -> V3 {
+    let f = Frame::about(n);
+    let h0 = h(p);
+    let (a, b) = (h(p + f.s * size) - h0, h(p + f.t * size) - h0);
+    (n - (f.s * a + f.t * b) * (k / size)).unit()
+}
+/// The planks of the table: colour, how far a pore sinks, and the tilt at a joint.
+fn plank(p: V3) -> (V3, f32, f32) {
+    let wide = 1.32;
+    let row = ((p.z + 0.30) / wide).floor();
+    let z = p.z + 0.30 - row * wide;
+    let id = row as i32 as u16;
+    let seed = tint(id, 1) * 60.0;
+    let x = p.x + tint(id, 2) * 30.0;
+    let heart = (0.25 + 0.5 * tint(id, 3)) * wide;
+    let deep = 0.16 + 0.30 * tint(id, 4) + 0.10 * noise3(v3(x * 0.22, seed, 1.0));
+    let c = z - heart + 0.13 * noise3(v3(x * 0.33, z * 0.7, seed)) + 0.030 * noise3(v3(x * 1.1, z * 3.0, seed));
+    let r = (c * c + deep * deep).sqrt();
+    let ring = r * 17.0 + 0.30 * noise3(v3(x * 0.9, z * 9.0, seed)) + 0.12 * noise3(v3(x * 3.0, z * 34.0, seed));
+    let k = ring - ring.floor();
+    let late = step(0.25, 0.92, k) * step(1.0, 0.955, k);
+    let year = 0.5 + 0.5 * noise3(v3(ring.floor() * 7.3, seed, 0.5));
+    let fibre = noise3(v3(x * 2.6, z * 95.0, seed)) * 0.6 + noise3(v3(x * 5.0, z * 210.0, seed)) * 0.4;
+    let pore = step(0.42, 0.62, noise3(v3(x * 7.0, z * 150.0, seed + 9.0))) * (1.0 - 0.6 * late);
+    let cloud = noise3(v3(x * 0.6, z * 1.8, seed + 3.0));
+    let light = v3(0.300, 0.152, 0.074);
+    let dark = v3(0.058, 0.0250, 0.0120);
+    let mix = sat(0.34 + 0.46 * late * (0.6 + 0.6 * year) - 0.22 * fibre + 0.22 * cloud);
+    let mut colour = light.lerp(dark, mix) * (0.72 + 0.42 * tint(id, 5));
+    colour = colour * (1.0 - 0.55 * pore);
+    let edge = z.min(wide - z);
+    let joint = step(0.0070, 0.0025, edge);
+    colour = colour * (1.0 - 0.90 * joint);
+    let tilt = if z < wide * 0.5 { -1.0 } else { 1.0 } * step(0.016, 0.003, edge);
+    (colour, pore * 0.7 + 0.15 * fibre, tilt)
+}
+
+/// Walnut on the lathe: layers that wander, with fibres along them.
+fn turned_wood(p: V3) -> (V3, f32) {
+    let q = v3(p.x * 1.1, p.y * 2.0, p.z * 1.1);
+    let layer = p.y * 21.0 + 2.1 * noise3(q) + 0.7 * noise3(q * 2.7 + V3::all(4.0));
+    let k = layer - layer.floor();
+    let late = step(0.20, 0.90, k) * step(1.0, 0.94, k);
+    let a = p.x.atan2(p.z);
+    let fibre = noise3(v3(a * 9.0, p.y * 150.0, 2.0)) * 0.6 + noise3(v3(a * 17.0, p.y * 330.0, 7.0)) * 0.4;
+    let pore = step(0.40, 0.62, noise3(v3(a * 26.0, p.y * 230.0, 5.0)));
+    let light = v3(0.215, 0.098, 0.044);
+    let dark = v3(0.046, 0.0175, 0.0080);
+    let c = light.lerp(dark, sat(0.36 + 0.42 * late - 0.24 * fibre + 0.25 * noise3(q * 0.8 + V3::all(9.0))));
+    (c * (1.0 - 0.5 * pore), pore)
+}
+
+/// A random number that is another for every sample: the marks of a wheel or a brush are finer than a pixel, so each
+/// ray may meet one that lies its own way, and together they are the streak that ground metal has.
+#[inline(always)]
+fn chance(p: V3, k: u32) -> f32 {
+    unit_of(hash2(p.x.to_bits() ^ p.y.to_bits().rotate_left(11) ^ p.z.to_bits().rotate_left(22), k))
+}
+
+/// About a bell curve, from -1 to 1 and mostly within a half.
+#[inline(always)]
+fn bell(p: V3, k: u32) -> f32 {
+    chance(p, k) + chance(p, k + 7) + chance(p, k + 13) - 1.5
+}
+
+/// Lays snow over what looks up: `much` is how much of it, and `size` how fine its edge is.
+fn settle(s: &mut Surface, up: f32, p: V3, much: f32, size: f32) -> f32 {
+    let edge = 0.30 * fbm(p * size, 3) + 0.16 * noise3(p * (size * 5.3));
+    let k = step(0.02, 0.16, up - 1.0 + much + edge);
+    if k > 0.0 {
+        s.base = s.base.lerp(v3(0.880, 0.905, 0.945), k);
+        s.f0 = s.f0.lerp(V3::all(0.022), k);
+        s.rough = lerp(s.rough, 0.42, k);
+        s.coat *= 1.0 - k;
+        s.glint = 0.7 * k;
+    }
+    k
+}
+
+struct Spot<'a> {
+    /// In the thing's own measure.
+    p: V3,
+    u: f32,
+    v: f32,
+    stuff: Stuff,
+    /// Toward the eye.
+    wo: V3,
+    place: &'a Place,
+    /// The lamps of its model as they are now, in the world, and as they are at their full.
+    now: &'a [Lamp],
+    full: &'a [Lamp],
+    /// The first thing that a lens sees is worked out finely, and what light bounces off need not be.
+    fine: bool,
+}
+
+impl Spot<'_> {
+    fn lamp(&self) -> (Lamp, f32) {
+        let i = self.stuff.tag as usize;
+        let (a, b) = (self.now[i], self.full[i]);
+        (a, a.glow.most() / b.glow.most().max(1e-9))
+    }
+
+    fn number(&self) -> u32 {
+        self.place.lamp + self.stuff.tag as u32
+    }
+
+    /// A number between nought and one that the place has for its own.
+    fn own(&self, k: u32) -> f32 {
+        unit_of(hash2(self.place.tag.wrapping_mul(2_654_435_761) ^ 0x51f1, k))
+    }
+}
+
+/// Enamel colours of the train and the toys.
+fn enamel(tag: u16) -> V3 {
+    match tag {
+        0 => v3(0.012, 0.013, 0.015),
+        1 => v3(0.330, 0.014, 0.012),
+        2 => v3(0.010, 0.085, 0.040),
+        3 => v3(0.560, 0.430, 0.250),
+        4 => v3(0.012, 0.035, 0.120),
+        5 => v3(0.620, 0.600, 0.560),
+        _ => v3(0.480, 0.240, 0.030),
+    }
+}
+
+/// Wool colours.
+fn wool(tag: u16) -> V3 {
+    match tag {
+        0 => v3(0.235, 0.120, 0.055),
+        1 => v3(0.460, 0.290, 0.165),
+        2 => v3(0.420, 0.018, 0.016),
+        3 => v3(0.700, 0.640, 0.540),
+        4 => v3(0.020, 0.090, 0.050),
+        5 => v3(0.025, 0.018, 0.015),
+        10 => v3(0.620, 0.345, 0.140),
+        11 => v3(0.830, 0.710, 0.540),
+        12 => v3(0.200, 0.205, 0.215),
+        13 => v3(0.820, 0.170, 0.012),
+        14 => v3(0.940, 0.575, 0.235),
+        _ => v3(0.060, 0.090, 0.180),
+    }
+}
+
+// railway: from here
+/// The railway's colours: the last is for all that is grey with age.
+fn livery(tag: u16) -> V3 {
+    match tag {
+        0 => v3(0.010, 0.011, 0.012),
+        1 => v3(0.310, 0.012, 0.010),
+        2 => v3(0.008, 0.072, 0.036),
+        3 => v3(0.560, 0.430, 0.250),
+        4 => v3(0.012, 0.035, 0.120),
+        5 => v3(0.620, 0.600, 0.560),
+        6 => v3(0.150, 0.010, 0.014),
+        9 => v3(0.560, 0.490, 0.370),
+        _ => v3(0.060, 0.060, 0.062),
+    }
+}
+
+/// Dressed stone laid in courses, `u` along and `v` up, with tooled faces, sunk joints and snow in what looks up. The
+/// tag's first bit says how large the stones are, and the second that they are black with soot. With the third it is one
+/// stone, cut to its own shape, and the bits above are its number.
+fn ashlar(s: &mut Surface, p: V3, u: f32, v: f32, tag: u16, fine: bool) {
+    let tall = if tag & 1 == 0 { 0.0230 } else { 0.0150 };
+    // One spot's stone: its number, and how far the nearest joint is.
+    let lay = |u: f32, v: f32| -> (u32, f32) {
+        let row = (v / tall).floor();
+        let up = v - row * tall;
+        let k = hash2(row as i32 as u32, 77);
+        let wide = tall * 2.05;
+        let x = u / wide + unit_of(k);
+        let i = x.floor();
+        // Joints wander by up to a third, each its own way.
+        let joint = |i: f32| -> f32 { i + 0.34 * (unit_of(hash2(i as i32 as u32 ^ 0x5bd1, row as i32 as u32)) - 0.5) };
+        let (a, b, c) = (joint(i), joint(i + 1.0), joint(i - 1.0));
+        let (lo, hi, id) = if x < a { (c, a, i - 1.0) } else if x > b { (b, joint(i + 2.0), i + 1.0) } else { (a, b, i) };
+        let side = (x - lo).min(hi - x) * wide;
+        (hash2(id as i32 as u32, row as i32 as u32 ^ 0x9e37), side.min(up).min(tall - up))
+    };
+    let single = tag & 4 != 0;
+    let (id, off) = if single { (hash2(tag as u32 >> 3, 0x51ed), 1.0) } else { lay(u, v) };
+    let own = unit_of(id);
+    let c = v3(0.430, 0.400, 0.355).lerp(v3(0.250, 0.238, 0.226), own).lerp(v3(0.420, 0.345, 0.270), step(0.74, 0.98, unit_of(hash2(id, 5))));
+    let grain = 0.5 + 0.5 * fbm(p * 60.0, 4);
+    let wet = step(0.52, 0.86, 0.5 + 0.5 * fbm(v3(p.x * 6.0, p.y * 1.7, p.z * 6.0), 4));
+    let soot = if tag & 2 == 0 { 0.0 } else { 0.72 };
+    let joint = step(0.0016, 0.0004, off);
+    s.base = c * (0.62 + 0.62 * grain) * (1.0 - 0.42 * wet) * (1.0 - soot);
+    s.base = s.base.lerp(v3(0.180, 0.162, 0.142) * (1.0 - soot), joint * 0.8);
+    s.f0 = V3::all(0.04);
+    s.rough = 0.55;
+    s.coat = 0.45 * wet * (1.0 - joint);
+    s.coat_rough = 0.22;
+    if fine {
+        let hump = |q: V3| -> f32 { fbm(q * 150.0, 3) * 0.55 };
+        s.n = bump(s.n, p, 0.0008, 0.0011, hump);
+        // The arris of each stone is rounded.
+        let e = 0.0005;
+        let f = |o: f32| step(0.0, 0.0024, o);
+        let side = V3::UP.cross(s.n);
+        if !single && side.length2() > 0.02 {
+            let (h0, hu, hv) = (f(off), f(lay(u + e, v).1), f(lay(u, v + e).1));
+            let side = side.unit();
+            s.n = (s.n - (side * (hu - h0) + s.n.cross(side) * (hv - h0)) * (0.0011 / e)).unit();
+        }
+    }
+    // Powder clings to the rough of it and lies in the joints.
+    let caught = step(0.60, 0.92, 0.36 + 0.5 * fbm(p * 24.0 + V3::all(2.0), 4) + 0.26 * joint + 0.10 * noise3(p * 210.0) - soot * 0.5);
+    s.base = s.base.lerp(v3(0.80, 0.84, 0.90), caught * 0.85);
+    s.coat *= 1.0 - caught;
+    settle(s, s.n.y, p, 0.46, 26.0);
+}
+
+// railway: to here
+/// Fills in what a thing is made of. Everything here is in the thing's own measure.
+fn dress(s: &mut Surface, at: &Spot, stage: &Stage) {
+    let (p, u, v, tag) = (at.p, at.u, at.v, at.stuff.tag);
+    let time = stage.time;
+    let facing = s.n.dot(at.wo).abs();
+    let fine = at.fine;
+    match at.stuff.kind {
+        SNOW => {
+            let soft = 0.5 + 0.5 * noise3(p * 26.0);
+            s.base = v3(0.900, 0.925, 0.960) * (0.97 + 0.03 * soft);
+            if fine && tag == 3 {
+                // Snow that the lens comes close to: grains, and the pits between them.
+                s.n = bump(s.n, p, 0.00008, 0.000026, |q| noise3(q * 1500.0) + 0.7 * noise3(q * 4100.0));
+            } else if fine {
+                s.n = bump(s.n, p, 0.0006, 0.00013, |q| noise3(q * 420.0) + 0.7 * noise3(q * 1150.0));
+            }
+            s.f0 = V3::all(0.022);
+            s.rough = 0.42;
+            s.glint = if tag == 0 { 1.0 } else { 0.7 };
+        }
+        NEEDLE => {
+            let shade = v.floor() / 31.0;
+            let white = v - v.floor();
+            let bough = tint(tag, 1);
+            let deep = v3(0.022, 0.082, 0.042).lerp(v3(0.027, 0.092, 0.060), bough);
+            let young = v3(0.090, 0.212, 0.082).lerp(v3(0.066, 0.190, 0.106), bough);
+            let c = deep.lerp(young, sat(0.20 + 0.45 * shade + 0.35 * u));
+            let frost = step(0.25, 0.75, white + 0.35 * noise3(p * 55.0));
+            s.base = c.lerp(v3(0.82, 0.87, 0.92), frost * 0.85);
+            s.through = c * v3(0.55, 0.62, 0.35);
+            s.f0 = V3::all(0.040);
+            s.rough = 0.30;
+        }
+        TWIG => s.base = v3(0.105, 0.062, 0.036),
+        BARK => {
+            let k = 0.5 + 0.5 * fbm(v3(p.x * 90.0, p.y * 22.0, p.z * 90.0), 3);
+            s.base = v3(0.060, 0.036, 0.023).lerp(v3(0.200, 0.128, 0.080), k);
+            s.rough = 0.7;
+        }
+        LOG => {
+            let seed = tint(tag, 1) * 50.0;
+            let a = u * TAU;
+            let ring = v3(a.cos() * 1.4, v * 5.0 + seed, a.sin() * 1.4);
+            let streak = fbm(v3(a.cos() * 7.0, v * 7.0 + seed, a.sin() * 7.0), 3);
+            let knot = step(0.45, 0.70, noise3(v3(a.cos() * 1.1, v * 13.0 + seed * 2.0, a.sin() * 1.1)));
+            let tone = 0.75 + 0.5 * tint(tag, 2);
+            let c = v3(0.330, 0.178, 0.082).lerp(v3(0.150, 0.074, 0.034), sat(0.45 + 0.9 * streak + 0.3 * noise3(ring)));
+            s.base = c.lerp(v3(0.060, 0.030, 0.016), knot * 0.7) * tone;
+            s.f0 = V3::all(0.035);
+            s.rough = 0.42;
+            s.n = bump(s.n, p, 0.0009, 0.0009, |q| fbm(q * 260.0, 2));
+        }
+        LOG_END => {
+            let r = (u * u + v * v).sqrt();
+            let seed = tint(tag, 1) * 50.0;
+            let k = r * 7.0 + 0.8 * noise3(v3(u * 2.0, v * 2.0, seed));
+            let k = k - k.floor();
+            let crack = step(0.05, 0.02, ((v.atan2(u) * 2.0 + seed).sin()).abs()) * step(0.1, 0.5, r) * 0.6;
+            s.base = v3(0.52, 0.33, 0.17).lerp(v3(0.27, 0.145, 0.066), step(0.35, 0.95, k)) * (1.0 - crack);
+            s.base = s.base * (1.0 - 0.65 * step(0.88, 0.98, r));
+            s.rough = 0.6;
+        }
+        BOARD => {
+            let grain = 0.5 + 0.5 * fbm(v3(p.x * 60.0, p.y * 60.0, p.z * 60.0), 3) + 0.22 * noise3(v3(u * 900.0, v * 60.0, tag as f32));
+            s.base = match tag {
+                1 => v3(0.330, 0.020, 0.018).lerp(v3(0.200, 0.010, 0.010), grain),
+                2 => v3(0.026, 0.120, 0.058).lerp(v3(0.014, 0.070, 0.034), grain),
+                3 => v3(0.560, 0.440, 0.300).lerp(v3(0.400, 0.290, 0.180), grain),
+                _ => v3(0.200, 0.112, 0.058).lerp(v3(0.085, 0.045, 0.024), grain) * (0.8 + 0.1 * tag as f32),
+            };
+            s.f0 = V3::all(0.04);
+            s.rough = 0.38;
+        }
+        PANE => {
+            // A hole into a room.
+            let (_, k) = at.lamp();
+            let l = at.full[tag as usize];
+            let (wide, tall) = (l.a.length(), l.b.length());
+            let d = -at.wo;
+            let d = v3(d.dot(l.a) / wide, d.dot(l.b) / tall, -d.dot(l.n));
+            // The room is worked out for a window of one size, and grows with the window.
+            let size = (tall / 0.030).max(0.25);
+            let half = (wide / size, tall / size);
+            let which = at.place.tag.wrapping_mul(7).wrapping_add(tag as u32);
+            let seen = crate::room::inside((u * 2.0 - 1.0) * half.0, (v * 2.0 - 1.0) * half.1, d, half, which, time);
+            s.glow = seen * (k * 1.25);
+            s.light = at.number();
+            s.base = V3::all(0.02);
+            s.coat = 1.0;
+            s.coat_rough = 0.04;
+        }
+        STONE => {
+            let t = tint(tag, 1);
+            let c = v3(0.230, 0.205, 0.185).lerp(v3(0.120, 0.108, 0.104), t);
+            let c = c.lerp(v3(0.260, 0.180, 0.125), step(0.70, 0.95, tint(tag, 2)));
+            s.base = c * (0.75 + 0.5 * fbm(p * 130.0, 3));
+            s.rough = 0.55;
+            s.n = bump(s.n, p, 0.0008, 0.0012, |q| fbm(q * 240.0, 3));
+        }
+        MORTAR => s.base = v3(0.260, 0.215, 0.165) * (0.8 + 0.4 * noise3(p * 160.0)) * if tag == 1 { 0.6 } else { 0.5 },
+        ICICLE => {
+            s.base = v3(0.10, 0.13, 0.16);
+            s.through = v3(0.58, 0.74, 0.84);
+            s.coat = 1.0;
+            s.coat_rough = 0.03;
+            s.f0 = V3::all(0.05);
+            s.rough = 0.15;
+        }
+        GOLD => {
+            s.base = V3::ZERO;
+            s.f0 = v3(1.0, 0.735, 0.330) * 0.95;
+            s.rough = match tag {
+                0 => 0.09,
+                2 => 0.05,
+                _ => 0.16,
+            };
+        }
+        BRASS => {
+            let worn = 0.5 + 0.5 * fbm(p * 5.0, 4);
+            let hair = noise3(v3(p.x * 40.0, p.y * 260.0, p.z * 40.0));
+            s.base = V3::ZERO;
+            s.f0 = v3(0.900, 0.660, 0.310).lerp(v3(0.720, 0.470, 0.200), sat(worn * 0.9));
+            s.rough = 0.115 + 0.12 * worn + 0.02 * hair;
+            if tag == 2 {
+                s.rough += 0.05;
+            }
+            if tag >= 3 && fine {
+                plate(s, p, tag);
+            }
+        }
+        IRON => {
+            s.base = v3(0.018, 0.018, 0.020);
+            s.f0 = V3::all(0.09);
+            s.rough = 0.32;
+        }
+        BAUBLE => bauble(s, at, facing),
+        BULB => {
+            // Coloured glass about a hot wire: the middle is all but white and the rim is deep.
+            let (l, _) = at.lamp();
+            let full = at.full[tag as usize].glow;
+            let hue = full * (1.0 / full.most());
+            let k = facing;
+            let rim = hue * hue * 0.20 + hue * (0.05 + 0.16 * (1.0 - k));
+            let heart = hue.lerp(V3::ONE, 0.35) * (0.55 * k.powf(6.0) + 1.70 * k.powf(26.0));
+            // Seen, it is a fraction as bright as what it gives, as if through a filter: film can't hold both.
+            s.glow = (rim + hue * (0.34 * k * k) + heart) * (l.glow.most() * 0.110);
+            s.light = at.number();
+            s.base = hue * 0.07;
+            s.coat = 1.0;
+            s.coat_rough = 0.03;
+        }
+        LAMP => {
+            let (l, _) = at.lamp();
+            s.glow = l.glow * (2.9 / at.full[tag as usize].glow.x * (0.40 + 1.30 * facing.powf(3.0)));
+            s.light = at.number();
+        }
+        WALNUT => {
+            let (c, pore) = turned_wood(p);
+            s.base = c;
+            if tag == 1 {
+                let h = sat(v);
+                s.base = c * lerp(0.40, 1.30, step(0.0, 0.75, h));
+            }
+            s.f0 = V3::all(0.04);
+            s.rough = 0.34;
+            s.coat = 0.9;
+            s.coat_rough = 0.13 + 0.10 * pore + 0.05 * (0.5 + 0.5 * noise3(p * 7.0));
+        }
+        PLAQUE => {
+            let f = Frame::along(s.n, v3(s.n.z, 0.0, -s.n.x));
+            // Letters are set across the front, so measure along the bend.
+            let r = (p.x * p.x + p.z * p.z).sqrt();
+            let (x, y) = (p.x.atan2(p.z) * r, (p.y + 1.055) * 1.06);
+            let d = stage.sign.off(x, y);
+            let e = 0.0008;
+            let (dx, dy) = (stage.sign.off(x + e, y) - stage.sign.off(x - e, y), stage.sign.off(x, y + e) - stage.sign.off(x, y - e));
+            let w = 0.0056;
+            let cut = step(w, w - 0.0012, d);
+            let brushed = noise3(v3(x * 14.0, y * 520.0, 3.0)) * 0.5 + noise3(v3(x * 40.0, y * 1300.0, 5.0)) * 0.5;
+            s.base = V3::all(0.012) * cut;
+            s.f0 = v3(0.950, 0.720, 0.360) * lerp(1.0, 0.13, cut);
+            s.rough = lerp(0.17 + 0.05 * brushed, 0.35, cut);
+            if d < w {
+                let k = 0.55 / (2.0 * e);
+                s.n = (s.n - (f.s * dx + V3::UP * dy) * -k).unit();
+            } else {
+                s.n = (s.n + V3::UP * (0.030 * brushed)).unit();
+            }
+        }
+        TABLE => {
+            let (c, pore, tilt) = plank(p);
+            s.base = c;
+            s.f0 = V3::all(0.04);
+            s.rough = 0.36;
+            s.coat = 1.35;
+            let smear = 0.5 + 0.5 * fbm(v3(p.x * 1.3, 0.0, p.z * 1.9), 3);
+            s.coat_rough = 0.034 + 0.050 * smear + 0.08 * pore;
+            if s.n.y > 0.5 {
+                let a = noise3(v3(p.x * 1.7, 1.0, p.z * 5.0)) * 0.006 + noise3(v3(p.x * 9.0, 3.0, p.z * 40.0)) * 0.004;
+                s.n = v3(a, 1.0, a * 1.4 + tilt * 0.35).unit();
+            }
+        }
+        GIFT => {
+            s.base = match tag {
+                0 => v3(0.420, 0.018, 0.022),
+                1 => v3(0.030, 0.170, 0.085),
+                2 => v3(0.620, 0.560, 0.460),
+                _ => v3(0.045, 0.075, 0.230),
+            };
+            let (a, b) = (u * 190.0, v * 190.0);
+            let dot = ((a - a.floor() - 0.5) * (a - a.floor() - 0.5) + (b - b.floor() - 0.5) * (b - b.floor() - 0.5)).sqrt();
+            if tag != 2 && dot < 0.17 {
+                s.base = v3(0.80, 0.62, 0.30);
+            }
+            s.f0 = V3::all(0.05);
+            s.rough = 0.26;
+        }
+        RIBBON => {
+            if tag == 0 {
+                s.base = v3(0.460, 0.014, 0.020);
+                s.f0 = v3(0.25, 0.06, 0.06);
+            } else if tag == 2 {
+                // The bow tie.
+                s.base = v3(0.860, 0.200, 0.012);
+                s.f0 = v3(0.24, 0.11, 0.05);
+            } else {
+                s.base = v3(0.240, 0.135, 0.040);
+                s.f0 = v3(0.90, 0.64, 0.27);
+            }
+            s.rough = 0.24;
+        }
+        WAX => {
+            // The wax about the flame is full of its light, and the glow fades down the side.
+            let rim = 0.80;
+            let side = (-(rim - v).max(0.0) * 7.5).exp();
+            let well = step(rim, 1.0, v);
+            s.base = v3(0.500, 0.390, 0.260);
+            s.through = v3(0.06, 0.035, 0.015);
+            let (_, k) = at.lamp();
+            s.glow = v3(1.0, 0.36, 0.085).lerp(v3(1.0, 0.52, 0.19), side) * ((0.30 * side + 0.40 * well + 0.012) * k);
+            s.f0 = V3::all(0.04);
+            s.rough = 0.22;
+        }
+        FLAME => {
+            let hot = facing.powf(1.4);
+            let body = v3(1.0, 0.62, 0.20).lerp(v3(1.0, 0.86, 0.56), hot);
+            let blue = v3(0.10, 0.22, 0.90) * (0.10 * step(0.20, 0.02, v));
+            let (_, k) = at.lamp();
+            s.glow = (body * (step(0.02, 0.30, v) * (0.35 + 0.65 * hot)) + blue) * (13.0 * k);
+            s.light = at.number();
+            s.base = V3::ZERO;
+        }
+        STAR => {
+            // Bright along the ridges and at the heart, and each facet its own.
+            let (l, _) = at.lamp();
+            let facet = 0.22 + 0.95 * sat(s.n.dot(v3(-0.45, 0.70, 0.55).unit()) * 0.6 + 0.4);
+            let heart = (1.0 - u).powf(2.2);
+            s.glow = l.glow * (1.0 / 30.0) * (1.15 * facet + 3.0 * heart);
+            s.light = at.number();
+            s.base = V3::ZERO;
+            s.f0 = v3(1.0, 0.74, 0.34) * 0.5;
+            s.rough = 0.10;
+        }
+        BERRY => {
+            s.base = v3(0.480, 0.012, 0.014).lerp(v3(0.360, 0.006, 0.010), tint(tag, 1));
+            let foot = step(-0.86, -0.95, s.n.y);
+            s.base = s.base * (1.0 - 0.8 * foot);
+            s.coat = 1.0;
+            s.coat_rough = 0.07;
+            s.f0 = V3::all(0.04);
+            s.rough = 0.3;
+        }
+        FLAKE => {
+            s.base = v3(0.62, 0.66, 0.72);
+            s.through = v3(0.30, 0.32, 0.35);
+            s.coat = 1.0;
+            s.coat_rough = 0.16;
+            s.f0 = V3::all(0.10);
+            s.rough = 0.22;
+        }
+        DUST => {
+            s.base = v3(0.80, 0.84, 0.90);
+        }
+        WIRE => {
+            s.base = if tag == 0 { v3(0.012, 0.040, 0.020) } else { v3(0.020, 0.055, 0.030) };
+            s.f0 = V3::all(0.04);
+            s.rough = 0.35;
+        }
+        CONE => {
+            let edge = step(0.55, 1.0, v);
+            let vein = 0.5 + 0.5 * noise3(v3(u * 14.0, v * 3.0, tint(tag, 2) * 20.0));
+            s.base = v3(0.092, 0.045, 0.023).lerp(v3(0.330, 0.200, 0.110), edge * 0.8 + 0.2 * vein) * (0.75 + 0.5 * tint(tag, 1));
+            s.f0 = V3::all(0.04);
+            s.rough = 0.42;
+        }
+        STEEL => {
+            // Ground along x, or along z for an odd tag. The marks tilt it across.
+            let along = if tag % 2 == 0 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) };
+            let across = s.n.cross(along);
+            let line = noise3(v3(p.dot(along) * 6.0, p.dot(across.unit()) * 900.0, 3.0));
+            s.base = V3::ZERO;
+            s.f0 = v3(0.620, 0.610, 0.590) * (0.90 + 0.14 * line);
+            s.rough = 0.13;
+            if fine && across.length2() > 0.1 {
+                s.n = (s.n + across.unit() * (0.16 * bell(p, 1) + 0.03 * line)).unit();
+            }
+            if tag >= 2 {
+                // Blued by heat, as a watch's screws are.
+                s.f0 = v3(0.090, 0.130, 0.420).lerp(v3(0.200, 0.110, 0.380), sat(0.5 + 0.5 * noise3(p * 9.0)));
+                s.rough = 0.09;
+            }
+        }
+        PAINT => {
+            s.base = enamel(tag);
+            s.f0 = V3::all(0.04);
+            s.rough = 0.35;
+            s.coat = 1.0;
+            s.coat_rough = 0.045;
+            if fine {
+                s.n = bump(s.n, p, 0.0012, 0.00010, |q| noise3(q * 90.0));
+                let dust = 0.5 + 0.5 * fbm(p * 14.0, 3);
+                s.coat_rough += 0.10 * dust * dust;
+            }
+            if s.n.y > 0.45 {
+                settle(s, s.n.y, p, 0.32, 34.0);
+            }
+        }
+        FELT if tag >= 100 => {
+            // One fibre. As much light goes through it as comes back, so it hardly matters which way it lies.
+            // The apricot wool is so light that light goes on from fibre to fibre many times, more often than it is followed.
+            let more = if tag == 114 || tag == 111 { lerp(2.30, 1.62, u) } else { 1.0 };
+            let c = wool(tag - 100) * ((0.62 + 0.70 * v) * lerp(0.50, 1.20, u) * more);
+            s.base = c * 0.60;
+            s.through = c * 0.55;
+            s.f0 = V3::all(0.03);
+            s.rough = 0.45;
+        }
+        FELT => {
+            // From 20 on it is the same wool, spun fine for small things.
+            let more = if tag == 14 || tag == 11 { 1.42 } else { 1.0 };
+            let c = wool(tag % 20) * more;
+            let spun = if tag >= 20 { 4.5 } else { 1.0 };
+            let tuft = if fine { 0.5 + 0.5 * fbm(p * (260.0 * spun), 3) } else { 0.5 };
+            let rim = (1.0 - facing).powi(3);
+            let deep = if tag >= 20 { 0.35 } else { 0.70 };
+            s.base = c * (0.97 - 0.5 * deep + deep * tuft) + (c * 0.55 + V3::all(0.05)) * (rim * 0.8);
+            s.through = c * 0.16;
+            s.f0 = V3::all(0.03);
+            s.rough = 0.65;
+            if fine {
+                s.n = bump(s.n, p, 0.0012 / spun, if tag >= 20 { 0.0013 } else { 0.0030 } / spun, |q| noise3(q * (330.0 * spun)));
+            }
+        }
+        VELVET => {
+            let rim = (1.0 - facing).powi(2);
+            let nap = 0.5 + 0.5 * noise3(p * 60.0);
+            s.base = v3(0.150, 0.008, 0.012) * (0.5 + 0.5 * nap) + v3(0.420, 0.040, 0.045) * (rim * 0.7);
+            s.rough = 0.7;
+        }
+        LEATHER => {
+            s.base = v3(0.105, 0.045, 0.020) * (0.8 + 0.4 * noise3(p * 90.0));
+            s.f0 = V3::all(0.04);
+            s.rough = 0.38;
+            if fine && tag == 0 {
+                s.n = bump(s.n, p, 0.001, 0.0010, |q| cells(q * 220.0).0);
+            }
+            if fine && tag == 1 {
+                // On a chair: a finer grain, and worn pale where one sits and leans.
+                s.base = v3(0.150, 0.058, 0.024) * (0.75 + 0.35 * noise3(p * 120.0) + 0.15 * noise3(p * 520.0));
+                s.n = bump(s.n, p, 0.00020, 0.00007, |q| cells(q * 900.0).0);
+            }
+        }
+        PLASTER => {
+            let own = at.own(1);
+            let c = match (own * 7.0) as u32 {
+                0 => v3(0.640, 0.560, 0.430),
+                1 => v3(0.620, 0.440, 0.230),
+                2 => v3(0.560, 0.300, 0.220),
+                3 => v3(0.400, 0.440, 0.400),
+                4 => v3(0.350, 0.400, 0.480),
+                5 => v3(0.660, 0.600, 0.520),
+                _ => v3(0.480, 0.190, 0.130),
+            };
+            let c = if tag == 1 { v3(0.600, 0.560, 0.480) } else { c };
+            let worn = 0.5 + 0.5 * fbm(p * 11.0, 4);
+            let low = step(0.10, 0.0, p.y);
+            s.base = c * (0.80 + 0.26 * worn) * (1.0 - 0.35 * low);
+            s.rough = 0.6;
+            if fine {
+                s.n = bump(s.n, p, 0.0012, 0.0016, |q| fbm(q * 75.0, 3));
+            }
+            settle(s, s.n.y, p, 0.35 + 0.10 * low, 40.0);
+        }
+        BEAM => {
+            let grain = 0.5 + 0.5 * fbm(v3(p.x * 40.0, p.y * 40.0, p.z * 40.0), 3) + 0.25 * noise3(v3(u * 300.0, v * 300.0, 1.0));
+            s.base = v3(0.110, 0.060, 0.033).lerp(v3(0.040, 0.022, 0.013), grain);
+            s.f0 = V3::all(0.035);
+            s.rough = 0.5;
+            settle(s, s.n.y, p, 0.36, 60.0);
+        }
+        TILE => {
+            let row = (v * 1.0).floor();
+            let k = hash2(row as i32 as u32, (u + 0.5 * (row as i32 & 1) as f32).floor() as i32 as u32);
+            let c = v3(0.270, 0.095, 0.055).lerp(v3(0.150, 0.060, 0.042), unit_of(k));
+            s.base = c * (0.8 + 0.3 * noise3(p * 60.0));
+            s.f0 = V3::all(0.04);
+            s.rough = 0.45;
+            settle(s, s.n.y, p, 0.62, 28.0);
+        }
+        COBBLE => {
+            let q = v3(p.x * 34.0, 0.0, p.z * 34.0);
+            let (a, b, id) = cells(q);
+            let gap = step(0.02, 0.16, b - a);
+            let c = v3(0.150, 0.140, 0.135).lerp(v3(0.240, 0.215, 0.190), unit_of(hash2(id, 3)));
+            s.base = c * (0.35 + 0.65 * gap);
+            s.f0 = V3::all(0.045);
+            s.rough = lerp(0.7, 0.24, gap);
+            s.coat = 0.55 * gap;
+            s.coat_rough = 0.16;
+            // Swept, but not everywhere: snow in the joints and in drifts.
+            let drift = 0.55 + 0.9 * fbm(v3(p.x * 2.6, 0.0, p.z * 2.6), 4) + 0.35 * (1.0 - gap) + 0.10 * noise3(p * 90.0);
+            let k = step(0.52, 0.80, drift + v);
+            s.base = s.base.lerp(v3(0.880, 0.905, 0.945), k);
+            s.coat *= 1.0 - k;
+            s.rough = lerp(s.rough, 0.42, k);
+            s.glint = 0.7 * k;
+            if fine {
+                let hump = |q: V3| -> f32 {
+                    let (a, b, _) = cells(v3(q.x * 34.0, 0.0, q.z * 34.0));
+                    step(0.0, 0.40, b - a)
+                };
+                let n = bump(s.n, p, 0.0010, 0.0045 * (1.0 - 0.8 * k), hump);
+                s.n = bump(n, p, 0.0010, 0.0008, |q| noise3(q * 240.0));
+            }
+        }
+        LAKE => {
+            // Black ice: a clean mirror over deep green, with white cracks in it, scratches of skates, and blown snow.
+            let q = v3(p.x, 0.0, p.z);
+            let deep = 0.5 + 0.5 * fbm(q * 1.7, 4);
+            let mut c = v3(0.010, 0.030, 0.042).lerp(v3(0.022, 0.062, 0.076), deep);
+            let mut rough = 0.012 + 0.040 * step(0.45, 0.85, 0.5 + 0.5 * fbm(q * 3.1 + V3::all(7.0), 3));
+            if fine {
+                let warp = v3(fbm(q * 2.3, 3), 0.0, fbm(q * 2.3 + V3::all(31.0), 3)) * 0.35;
+                let (a, b, _) = cells((q + warp) * 1.15);
+                let crack = step(0.030, 0.0, b - a) * (0.4 + 0.6 * noise3(q * 5.0).abs());
+                let (a, b, _) = cells((q + warp * 0.6) * 4.1 + V3::all(3.0));
+                let hair = step(0.022, 0.0, b - a) * step(0.0, 0.5, noise3(q * 1.3));
+                let veil = step(0.55, 0.95, 0.5 + 0.5 * fbm((q + warp) * 5.0, 4)) * 0.10;
+                c = c.lerp(v3(0.55, 0.70, 0.76), sat(crack * 0.75 + hair * 0.45 + veil));
+                // The marks of blades, in long arcs.
+                for k in 0..3 {
+                    let o = v3(k as f32 * 1.9 - 1.6, 0.0, (k * k) as f32 * 0.7 - 1.0);
+                    let r = (q - o).length() * 62.0 + 2.0 * noise3(q * 1.1 + V3::all(k as f32 * 9.0));
+                    let line = step(0.10, 0.02, (r - r.floor() - 0.5).abs()) * step(0.15, 0.5, noise3(q * 2.7 + V3::all(k as f32 * 5.0)));
+                    c = c.lerp(v3(0.50, 0.58, 0.62), line * 0.30);
+                    rough += 0.05 * line;
+                }
+                s.n = bump(s.n, p, 0.004, 0.00022, |q| noise3(q * 16.0) + 0.5 * noise3(q * 47.0));
+            }
+            s.base = c;
+            s.f0 = V3::all(0.02);
+            s.rough = 0.3;
+            s.coat = 1.0;
+            s.coat_rough = rough;
+            let drift = 0.5 + 0.9 * fbm(v3(p.x * 1.3 + 9.0, 0.0, p.z * 3.4), 4) + 0.10 * noise3(q * 40.0);
+            let k = step(0.60, 0.92, drift + v) * 0.92;
+            if k > 0.0 {
+                s.base = s.base.lerp(v3(0.880, 0.905, 0.945), k);
+                s.coat *= 1.0 - k;
+                s.glint = 0.7 * k;
+                s.rough = lerp(s.rough, 0.42, k);
+            }
+        }
+        ROCK => {
+            let k = 0.5 + 0.5 * fbm(p * 3.0, 5);
+            let bed = 0.5 + 0.5 * noise3(v3(p.x * 1.2, p.y * 14.0 + 2.0 * noise3(p * 1.7), p.z * 1.2));
+            s.base = v3(0.060, 0.058, 0.064).lerp(v3(0.170, 0.155, 0.150), k * 0.7 + bed * 0.3);
+            s.rough = 0.6;
+            if fine {
+                s.n = bump(s.n, p, 0.004, 0.006, |q| ridged(q * 17.0, 4));
+            }
+            settle(s, s.n.y, p, 0.58, 7.0);
+        }
+        GRAVEL => {
+            let (a, b, id) = cells(p * 95.0);
+            let c = v3(0.090, 0.082, 0.076).lerp(v3(0.190, 0.175, 0.160), unit_of(hash2(id, 5)));
+            s.base = c * (0.4 + 0.6 * step(0.0, 0.2, b - a));
+            s.rough = 0.6;
+            if fine {
+                s.n = bump(s.n, p, 0.0008, 0.0030, |q| -cells(q * 95.0).0);
+            }
+            settle(s, s.n.y, p, 0.50, 21.0);
+        }
+        SLEEPER => {
+            let grain = 0.5 + 0.5 * fbm(v3(p.x * 9.0, p.y * 60.0, p.z * 60.0), 3);
+            s.base = v3(0.075, 0.048, 0.032).lerp(v3(0.030, 0.020, 0.015), grain);
+            s.rough = 0.6;
+            settle(s, s.n.y, p, 0.46, 24.0);
+        }
+        RAIL => {
+            if tag == 0 {
+                // The running face.
+                s.base = V3::ZERO;
+                s.f0 = v3(0.60, 0.59, 0.57);
+                s.rough = 0.10;
+            } else {
+                s.base = v3(0.110, 0.050, 0.028) * (0.6 + 0.8 * (0.5 + 0.5 * noise3(p * 40.0)));
+                s.f0 = V3::all(0.05);
+                s.rough = 0.5;
+                settle(s, s.n.y, p, 0.55, 40.0);
+            }
+        }
+        BRONZE | COPPER => {
+            let worn = 0.5 + 0.5 * fbm(p * 7.0, 4);
+            s.base = V3::ZERO;
+            s.f0 = if at.stuff.kind == BRONZE { v3(0.640, 0.400, 0.190) } else { v3(0.900, 0.500, 0.330) };
+            s.f0 = s.f0 * (0.72 + 0.34 * worn);
+            s.rough = 0.16 + 0.16 * worn;
+            if at.stuff.kind == BRONZE {
+                // A breath of green in the hollows.
+                let green = step(0.62, 0.90, 0.5 + 0.5 * fbm(p * 13.0 + V3::all(4.0), 4)) * 0.6;
+                s.base = v3(0.060, 0.170, 0.130) * green;
+                s.f0 = s.f0 * (1.0 - 0.8 * green);
+                s.rough = lerp(s.rough, 0.6, green);
+                // Light has run into the ornaments of the bell, like gold into a mould.
+                let up = (p.y - craft::bell::DROP) / craft::bell::TALL + 1.0;
+                if tag == 0 && at.place.tag > 0 && up < 0.93 {
+                    let (much, white) = craft::bell::glow(at.place.tag as f32 * 1e-6, u, up);
+                    s.glow = (craft::ink::GOLD * 1.5 + craft::ink::HOT * white) * (much * (0.35 + 0.65 * facing));
+                    s.light = ELSEWHERE;
+                }
+            }
+        }
+        INK => {
+            let ink = craft::ink::Ink::read(at.place.tag);
+            let age = ink.age(tag);
+            // Where it goes out it crumbles, along its own grain.
+            let old = if ink.stay > 0.0 { age / ink.stay } else { 0.0 };
+            let grain = if v > 0.0 {
+                // To dust, where the lens is so near that one would see the pieces: `v` tells how far along it is.
+                let q = v3(v * 2.0, (u * TAU).cos(), 0.0);
+                sat(0.5 + 0.55 * noise3(q * 3.6) + 0.35 * noise3(q * 0.9 + V3::all(5.0)))
+            } else {
+                0.5 + 0.5 * noise3(v3(tag as f32 * 0.013 * ink.span, u * 9.0, v * 5.0))
+            };
+            let end = 0.55 + 0.45 * grain;
+            if age < 0.0 || old >= 1.0 || old > end {
+                s.none = true;
+                return;
+            }
+            // White hot where the pen is, then gold. It is brightest along its middle, as a bar of molten metal looks.
+            let hot = (-age * 9.0).exp();
+            let k = facing * (0.45 + 0.55 * facing);
+            let dim = 1.0 - 0.75 * step(0.35, 1.0, old);
+            // It takes no light itself: the lamps that stand for it stand within it, and would show on it as joints.
+            s.base = V3::ZERO;
+            s.f0 = V3::ZERO;
+            s.glow = (craft::ink::GOLD * (0.20 + 0.80 * k) + craft::ink::HOT * (hot * (0.30 + 0.70 * k))) * dim;
+            if v > 0.0 {
+                // The rim of what is left of it glows once more.
+                s.glow += craft::ink::HOT * (0.17 * step(0.06, 0.0, end - old) * step(0.55, 0.62, old));
+            }
+            s.light = ELSEWHERE;
+            s.rough = 0.25;
+        }
+        GLASS => {
+            s.clear = if tag == 1 { v3(1.0, 0.86, 0.62) } else { v3(0.97, 0.985, 0.98) };
+            if fine && tag >= 2 {
+                // Frost creeps in from the frame. Of the third and fourth kind there is a thin film near the edge
+                // alone, for panes that have their feathers of frost as shapes.
+                let e = (u - 0.5).abs().max((v - 0.5).abs()) * 2.0;
+                let k = if tag == 2 {
+                    let fern = ridged(v3(p.x * 160.0, p.y * 160.0, p.z * 160.0), 4);
+                    step(0.30, 1.25, e + 0.55 * (fern - 0.45))
+                } else {
+                    let grit = ridged(p * 520.0, 3);
+                    let from = if tag == 3 { 0.93 } else { 0.70 };
+                    step(from, 1.12, e + 0.20 * (grit - 0.5) + 0.08 * noise3(p * 90.0)) * 0.62
+                };
+                s.clear = s.clear * (1.0 - 0.8 * k);
+                s.base = V3::all(0.55 * k);
+                s.through = V3::all(0.35 * k);
+                s.f0 = V3::all(0.04);
+                s.rough = 0.4;
+            }
+        }
+        PAPER => {
+            // Rice paper about a flame. What comes through is what falls on it from within: most low down, where the
+            // flame is near, and less on each fold that turns away.
+            let (_, k) = at.lamp();
+            let to = p - v3(0.0, 0.0050, 0.0);
+            let far2 = to.length2();
+            let near = (0.017 * 0.017 / far2).min(2.6);
+            let facing = s.n.dot(to * (1.0 / far2.sqrt())).abs();
+            let fibre = 0.92 + 0.10 * noise3(v3(p.x * 700.0, p.y * 240.0, p.z * 700.0)) + 0.08 * noise3(p * 160.0);
+            let rib = u * 4.0 - (u * 4.0 + 0.5).floor();
+            let rib = 1.0 - 0.50 * step(0.030, 0.004, rib.abs());
+            let warm = v3(1.0, 0.360, 0.070).lerp(v3(1.0, 0.560, 0.190), sat(near * 0.45));
+            s.glow = warm * (k * fibre * rib * (0.045 + 0.34 * facing * facing * near));
+            s.light = at.number();
+            s.base = v3(0.62, 0.50, 0.36);
+            s.through = v3(0.20, 0.14, 0.08);
+        }
+        EMBER => {
+            let (_, k) = at.lamp();
+            let f = 0.5 + 0.5 * fbm(v3(p.x * 60.0, p.y * 60.0 - time * 1.2, p.z * 60.0 + time * 0.4), 3);
+            s.glow = v3(1.0, 0.25 + 0.30 * f, 0.03 + 0.10 * f * f) * (k * (2.0 + 9.0 * f * f));
+            s.light = at.number();
+            s.base = v3(0.02, 0.012, 0.01);
+        }
+        RUBY => {
+            s.base = v3(0.220, 0.004, 0.018);
+            s.through = v3(0.260, 0.008, 0.030);
+            s.coat = 1.6;
+            s.coat_rough = 0.012;
+        }
+        EYE => {
+            s.base = v3(0.006, 0.004, 0.003);
+            if tag == 1 {
+                // A black bead, with a little brown about its middle, looking ahead and a little out.
+                let ahead = v3(if s.n.x > 0.0 { 0.10 } else { -0.10 }, 0.02, 1.0).unit();
+                let a = clamp(s.n.dot(ahead), -1.0, 1.0).acos();
+                let ray = 0.5 + 0.5 * noise3(v3(s.n.x * 30.0, s.n.y * 30.0, a * 2.0));
+                let ring = step(0.64, 0.76, a) * step(1.35, 0.90, a);
+                s.base = v3(0.006, 0.004, 0.003).lerp(v3(0.034, 0.015, 0.006) * (0.6 + 0.8 * ray), ring);
+                if fine {
+                    // What a soft lamp high beside the lens would give, and the ground below: without it no eye looks
+                    // alive.
+                    let up = at.place.pose.back_way(V3::UP);
+                    let left = at.wo.cross(up).unit();
+                    let mirror = s.n * (2.0 * s.n.dot(at.wo)) - at.wo;
+                    let high = mirror.dot((at.wo + up * 0.80 + left * 0.85).unit());
+                    let low = mirror.dot((at.wo - up * 0.95 - left * 0.60).unit());
+                    // The toy sits in a bright room, and the bear walks by night.
+                    let k = if at.place.pose.size < 0.5 { 1.0 } else { 0.36 };
+                    s.glow = v3(1.0, 0.90, 0.76) * (k * (0.80 * step(0.940, 0.965, high) + 0.022 * step(0.72, 1.0, low).powi(2)));
+                }
+            }
+            s.coat = 1.0;
+            s.coat_rough = 0.015;
+        }
+        PEG => {
+            // A little figure of turned wood: a skirt or trousers, a coat, a face, a hat.
+            let c = match tag {
+                0 => v3(0.660, 0.440, 0.290),
+                1 => v3(0.430, 0.022, 0.020),
+                2 => v3(0.024, 0.120, 0.070),
+                3 => v3(0.030, 0.055, 0.180),
+                4 => v3(0.640, 0.610, 0.560),
+                6 => v3(0.600, 0.235, 0.165),
+                7 => v3(0.200, 0.380, 0.560),
+                8 => v3(0.480, 0.290, 0.125),
+                9 => v3(0.075, 0.270, 0.135),
+                _ => v3(0.070, 0.035, 0.020),
+            };
+            s.base = c * (0.85 + 0.25 * noise3(v3(p.x * 40.0, p.y * 180.0, p.z * 40.0)));
+            s.f0 = V3::all(0.04);
+            s.rough = 0.3;
+            s.coat = 0.8;
+            s.coat_rough = 0.08;
+        }
+        CANDY => {
+            let k = u * 3.0 + v * 14.0;
+            let red = step(0.45, 0.50, k - k.floor()) * step(1.0, 0.95, k - k.floor());
+            s.base = v3(0.75, 0.72, 0.68).lerp(v3(0.55, 0.012, 0.016), red);
+            s.coat = 1.0;
+            s.coat_rough = 0.05;
+        }
+        CARROT => {
+            s.base = v3(0.640, 0.170, 0.024) * (0.8 + 0.3 * noise3(v3(p.x * 30.0, p.y * 90.0, p.z * 30.0)));
+            s.rough = 0.5;
+        }
+        FROST => {
+            s.base = v3(0.82, 0.88, 0.95);
+            s.through = v3(0.30, 0.36, 0.42);
+            if tag == 1 {
+                // A feather of it on a pane is thin.
+                let grit = 0.80 + 0.35 * noise3(p * 2600.0);
+                s.base = v3(0.36, 0.40, 0.45) * grit;
+                s.through = v3(0.40, 0.45, 0.50) * grit;
+            }
+            s.f0 = V3::all(0.06);
+            s.rough = 0.2;
+            s.glint = 1.0;
+        }
+        CLOTH => {
+            let weave = 0.5 + 0.25 * (u * 900.0).sin() + 0.25 * (v * 900.0).sin();
+            let c = if tag == 1 { v3(0.340, 0.018, 0.020) } else { v3(0.560, 0.520, 0.450) };
+            s.base = c * (0.7 + 0.4 * weave);
+            s.through = c * 0.35;
+            s.rough = 0.7;
+        }
+        STAINED => {
+            let (_, k) = at.lamp();
+            let l = at.full[tag as usize];
+            let (x, y) = ((u - 0.5) * l.a.length() * 2.0, (v - 0.5) * l.b.length() * 2.0);
+            let q = v3(x * 95.0, y * 95.0, tag as f32 * 3.0);
+            let (a, b, id) = cells(q);
+            let lead = step(0.02, 0.09, b - a);
+            let hue = match id % 7 {
+                0 => v3(1.0, 0.16, 0.06),
+                1 => v3(0.10, 0.28, 1.0),
+                2 => v3(1.0, 0.62, 0.12),
+                3 => v3(0.10, 0.62, 0.30),
+                4 => v3(1.0, 0.80, 0.45),
+                5 => v3(0.55, 0.12, 0.75),
+                _ => v3(1.0, 0.45, 0.10),
+            };
+            // A ring of gold about the middle of the light, as over an altar.
+            let r = (x * x + (y - l.b.length() * 0.35) * (y - l.b.length() * 0.35)).sqrt() / l.a.length();
+            let halo = step(0.12, 0.02, (r - 0.62).abs());
+            let hue = hue.lerp(v3(1.0, 0.72, 0.26), 0.35 + 0.65 * halo);
+            s.glow = hue * (lead * k * (0.9 + 0.5 * vnoise(q * 0.7)) * 1.7);
+            s.light = at.number();
+            s.base = V3::all(0.015);
+            s.coat = 1.0;
+            s.coat_rough = 0.08;
+        }
+        DIAL => {
+            // Hours in dark iron on milk glass, lit from behind, and two hands that stand near midnight.
+            let (_, k) = at.lamp();
+            let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+            let r = (x * x + y * y).sqrt();
+            let a = x.atan2(y) / TAU * 12.0;
+            let h = a - (a + 0.5).floor();
+            let mark = step(0.10, 0.07, h.abs() * r) * step(0.70, 0.72, r) * step(0.92, 0.90, r);
+            let ring = step(0.015, 0.008, (r - 0.95).abs()).max(step(0.010, 0.005, (r - 0.66).abs()));
+            let hand = |turn: f32, long: f32, wide: f32| -> f32 {
+                let (s, c) = (turn * TAU).sin_cos();
+                let (al, ac) = (x * s + y * c, x * c - y * s);
+                step(wide, wide * 0.7, ac.abs()) * step(-0.12, -0.10, al) * step(long, long - 0.02, al)
+            };
+            let turn = time / 3600.0;
+            let dark = mark.max(ring).max(hand(0.965 + turn, 0.80, 0.030)).max(hand(0.9971, 0.52, 0.048));
+            s.glow = v3(1.0, 0.72, 0.36) * (k * (1.0 - dark) * (1.05 - 0.35 * r) * 1.4);
+            s.light = at.number();
+            s.base = V3::all(0.02);
+            s.coat = 1.0;
+            s.coat_rough = 0.05;
+        }
+        WALLPAPER => {
+            // Broad stripes with a sprig in every other one, printed on old paper.
+            let (a, b) = (if s.n.x.abs() > 0.5 { p.z } else { p.x } * 62.0, p.y * 62.0);
+            let k = a.floor();
+            let odd = (k as i32 & 1) as f32;
+            let (x, y) = (a - k - 0.5, b - (b + 0.5 * k).floor() + 0.5 * k - 0.5 * (k as i32 & 1) as f32);
+            let y = y - y.floor() - 0.5;
+            let stem = step(0.035, 0.015, (x - 0.06 * (y * 9.0).sin()).abs()) * step(0.40, 0.36, y.abs());
+            let leaf = |cx: f32, cy: f32, t: f32| -> f32 {
+                let (dx, dy) = (x - cx, y - cy);
+                let (q, r) = (dx * t.cos() + dy * t.sin(), dy * t.cos() - dx * t.sin());
+                step(1.0, 0.7, (q * q) / 0.0100 + (r * r) / 0.0012)
+            };
+            let sprig = stem.max(leaf(0.13, 0.12, 0.7)).max(leaf(-0.13, -0.02, 2.4)).max(leaf(0.13, -0.18, 0.7)).max(leaf(0.0, 0.33, 1.5));
+            let c = v3(0.330, 0.074, 0.056).lerp(v3(0.400, 0.118, 0.078), odd);
+            let c = c.lerp(v3(0.600, 0.390, 0.180), sprig * odd * 0.9);
+            let line = step(0.47, 0.485, x.abs());
+            s.base = c.lerp(v3(0.640, 0.430, 0.220), line * 0.7) * (0.88 + 0.16 * noise3(p * 9.0));
+            s.f0 = V3::all(0.03);
+            s.rough = 0.55;
+        }
+        RUG => {
+            // Borders within borders about a field of small stars, all in wool.
+            let (x, y) = ((u - 0.5) * 2.0, (v - 0.5) * 2.0);
+            let e = (1.0 - x.abs()).min((1.0 - y.abs()) * 0.72);
+            let red = v3(0.330, 0.030, 0.026);
+            let blue = v3(0.030, 0.050, 0.130);
+            let cream = v3(0.560, 0.450, 0.290);
+            let (a, b) = (u * 22.0, v * 15.0);
+            let (fa, fb) = ((a - a.floor() - 0.5).abs(), (b - b.floor() - 0.5).abs());
+            let star = step(0.30, 0.24, fa + fb) * step(0.08, 0.12, fa + fb);
+            let mut c = red.lerp(cream, star * 0.8);
+            if (x * x * 2.2 + y * y * 2.2) < 0.62 {
+                let r = (x * x * 2.2 + y * y * 2.2).sqrt() + 0.05 * (y.atan2(x) * 8.0).cos();
+                c = if r < 0.30 { cream } else if r < 0.62 { blue.lerp(cream, star * 0.7) } else { c };
+            }
+            if e < 0.22 {
+                c = if e < 0.03 || (0.17..0.19).contains(&e) { cream } else { blue.lerp(v3(0.480, 0.240, 0.070), step(0.32, 0.26, fa + fb)) };
+            }
+            let knot = 0.5 + 0.5 * noise3(v3(p.x * 900.0, p.y * 900.0, p.z * 900.0));
+            s.base = c * (0.70 + 0.45 * knot);
+            s.rough = 0.8;
+        }
+        PLAID => {
+            let band = |x: f32| -> f32 {
+                let k = x - x.floor();
+                if k < 0.30 { 1.0 } else if (0.42..0.46).contains(&k) || (0.84..0.88).contains(&k) { 0.55 } else { 0.0 }
+            };
+            let (a, b) = (band(u * 7.0), band(v * 7.0));
+            let c = v3(0.330, 0.022, 0.022).lerp(v3(0.014, 0.070, 0.040), a * 0.5).lerp(v3(0.014, 0.060, 0.036), b * 0.5);
+            let k = u * 7.0 + 0.36;
+            let c = if step(0.012, 0.006, (k - k.floor() - 0.5).abs()) > 0.5 { v3(0.600, 0.480, 0.200) } else { c };
+            let weave = 0.5 + 0.5 * ((u + v) * 1500.0).sin();
+            let rim = (1.0 - facing).powi(3);
+            s.base = c * (0.75 + 0.35 * weave) + (c * 0.5 + V3::all(0.04)) * (rim * 0.7);
+            s.through = c * 0.15;
+            s.rough = 0.75;
+        }
+        CANVAS => {
+            // A small winter landscape in oils: hills, a moon, and a house with one lit window.
+            let sky = v3(0.030, 0.060, 0.130).lerp(v3(0.330, 0.240, 0.190), step(0.95, 0.40, v));
+            let hill = 0.40 + 0.09 * (u * 7.0 + 1.0).sin() + 0.03 * (u * 19.0).sin();
+            let near = 0.24 + 0.06 * (u * 5.0 + 3.0).sin();
+            let mut c = sky;
+            let m = (u - 0.74) * (u - 0.74) * 1.9 + (v - 0.78) * (v - 0.78);
+            c = c.lerp(v3(0.85, 0.78, 0.60), step(0.0034, 0.0024, m) + 0.25 * step(0.05, 0.0, m));
+            if v < hill { c = v3(0.140, 0.180, 0.260); }
+            if v < near { c = v3(0.420, 0.450, 0.520); }
+            if (u - 0.36).abs() < 0.075 && v > 0.20 && v < 0.36 { c = v3(0.120, 0.060, 0.035); }
+            if (u - 0.36).abs() < 0.10 && v >= 0.34 && v < 0.46 - (u - 0.36).abs() * 1.1 { c = v3(0.500, 0.520, 0.580); }
+            if (u - 0.375).abs() < 0.018 && (v - 0.275).abs() < 0.028 { c = v3(0.95, 0.60, 0.18); }
+            s.base = c * (0.85 + 0.25 * noise3(v3(u * 60.0, v * 160.0, 1.0)));
+            s.coat = 0.8;
+            s.coat_rough = 0.12;
+            s.f0 = V3::all(0.04);
+        }
+        BOOK => {
+            let c = match hash2(tag as u32, 3) % 9 {
+                0 | 1 => v3(0.170, 0.030, 0.022),
+                2 => v3(0.030, 0.075, 0.045),
+                3 => v3(0.028, 0.042, 0.100),
+                4 | 5 => v3(0.150, 0.078, 0.036),
+                6 => v3(0.300, 0.220, 0.130),
+                7 => v3(0.050, 0.030, 0.026),
+                _ => v3(0.220, 0.110, 0.030),
+            };
+            s.base = c * (0.75 + 0.5 * noise3(p * 220.0).abs() + 0.3 * tint(tag, 5));
+            let band = step(0.00036, 0.00018, (v.abs() - 0.0068).abs()).max(step(0.00030, 0.00014, (v - 0.0034).abs()));
+            if tint(tag, 6) < 0.75 && band > 0.0 {
+                s.base = s.base.lerp(v3(0.050, 0.030, 0.010), band);
+                s.f0 = s.f0.lerp(v3(0.90, 0.64, 0.27), band);
+            } else {
+                s.f0 = V3::all(0.04);
+            }
+            s.rough = 0.36;
+        }
+        SHADE => {
+            // Parchment over a bulb: brightest where that is, with a pleat here and there.
+            let (_, k) = at.lamp();
+            let high = (v - 0.42) / 0.42;
+            let mottle = 0.90 + 0.14 * noise3(p * 180.0);
+            s.glow = v3(1.0, 0.50, 0.17) * (k * mottle * (0.20 + 0.42 * (-high * high).exp()) * (0.80 + 0.20 * facing));
+            s.light = at.number();
+            s.base = v3(0.40, 0.30, 0.18);
+        }
+        BLAZE => {
+            // Hot and pale within and low down, red where it thins out, with streaks that run up it.
+            let (_, k) = at.lamp();
+            let own = at.own(2) * 40.0;
+            let run = 0.5 + 0.5 * fbm(v3(p.x * 6.0 + own, p.y * 2.6 - time * 2.4, p.z * 6.0), 3);
+            let heat = sat((1.10 - v) * (0.30 + 0.90 * facing.powf(1.3)) * (0.45 + 1.05 * run));
+            let c = v3(1.0, 0.085 + 0.58 * heat, 0.010 + 0.24 * heat * heat * heat);
+            s.glow = c * (k * step(0.0, 0.10, v) * (0.10 + 1.0 * heat + 2.6 * heat * heat * heat));
+            s.light = at.number();
+            s.base = V3::ZERO;
+        }
+        COAL => {
+            s.base = v3(0.012, 0.010, 0.010);
+            if tag == 2 {
+                // Brick under soot.
+                let k = 0.5 + 0.5 * fbm(p * 170.0, 3);
+                s.base = v3(0.060, 0.030, 0.020) * (0.25 + 0.85 * k * k);
+                s.rough = 0.7;
+            }
+        }
+        72 => watch::metal(s, at),
+        // railway's kinds: from here
+        ENAMEL => {
+            let worn = (tag >> 4) as f32;
+            if tag & 15 == 7 {
+                // Gold leaf, laid by hand.
+                s.base = V3::ZERO;
+                s.f0 = v3(1.0, 0.720, 0.330) * (0.86 + 0.10 * noise3(p * 300.0));
+                s.rough = 0.24;
+            } else {
+                s.base = livery(tag & 15);
+                s.f0 = V3::all(0.04);
+                s.rough = 0.35;
+            }
+            s.coat = 1.0;
+            s.coat_rough = 0.035;
+            if fine {
+                // Brushed by hand, rubbed down and varnished: its mirror wavers a little.
+                s.n = bump(s.n, p, 0.0011, 0.00007, |q| noise3(q * 75.0) + 0.5 * noise3(q * 190.0));
+            }
+            if worn > 0.0 {
+                // Oil and soot that have dried on it, and powder of snow that has blown in and frozen.
+                let film = step(0.40, 0.95, 0.42 + 0.5 * fbm(p * 41.0, 4) + 0.13 * worn);
+                s.base = s.base.lerp(v3(0.020, 0.015, 0.011), film * 0.72);
+                s.f0 = s.f0.lerp(V3::all(0.04), film * 0.72);
+                s.coat *= 1.0 - 0.55 * film;
+                s.coat_rough += 0.16 * film;
+                let rime = step(0.62, 0.84, 0.44 + 0.5 * fbm(p * 63.0 + V3::all(5.0), 4) + 0.10 * noise3(p * 420.0) + 0.045 * worn) * (0.22 + 0.78 * step(-0.1, 0.6, s.n.y));
+                s.base = s.base.lerp(v3(0.80, 0.84, 0.90), rime * 0.80);
+                s.f0 = s.f0.lerp(V3::all(0.03), rime);
+                s.coat *= 1.0 - rime;
+                s.glint = 0.5 * rime;
+            }
+        }
+        OILED => {
+            let round = |a: V3| if a.length2() > 1e-9 { a.unit() } else { v3(0.0, 1.0, 0.0) };
+            let along = match tag & 3 {
+                0 => v3(1.0, 0.0, 0.0),
+                1 => v3(0.0, 0.0, 1.0),
+                2 => round(v3(0.0, -p.z, p.y)),
+                _ => round(v3(-p.y, p.x, 0.0)),
+            };
+            let across = s.n.cross(along);
+            s.base = V3::ZERO;
+            s.f0 = v3(0.610, 0.600, 0.580);
+            s.rough = 0.15;
+            if fine && across.length2() > 0.05 {
+                let across = across.unit();
+                let q = p.dot(across);
+                let line = noise3(v3(p.dot(along) * 9.0, q * 1100.0, 3.0));
+                s.f0 = s.f0 * (0.92 + 0.12 * line);
+                s.n = (s.n + across * (0.13 * bell(p, 1) + 0.03 * line)).unit();
+            }
+            // Oil has run over it, thin and clear, and in places it has gathered dust and dried.
+            let oil = step(0.35, 0.80, 0.5 + 0.5 * fbm(p * 27.0, 3));
+            s.coat = 0.75 * oil;
+            s.coat_rough = 0.05;
+            s.f0 = s.f0 * V3::ONE.lerp(v3(0.84, 0.70, 0.50), oil * 0.75);
+            let crust = step(0.60, 0.86, 0.46 + 0.5 * fbm(p * 58.0 + V3::all(8.0), 4));
+            s.base = v3(0.026, 0.019, 0.013) * crust;
+            s.f0 = s.f0 * (1.0 - 0.82 * crust);
+            s.rough = lerp(s.rough, 0.42, crust);
+        }
+        SALOON => {
+            // A hole into the carriage.
+            let (_, k) = at.lamp();
+            let l = at.full[tag as usize];
+            let (wide, tall) = (l.a.length(), l.b.length());
+            let d = -at.wo;
+            let d = v3(d.dot(l.a) / wide, d.dot(l.b) / tall, -d.dot(l.n));
+            let which = at.place.tag.wrapping_mul(13).wrapping_add(tag as u32);
+            let (x, y) = ((u * 2.0 - 1.0) * wide, (v * 2.0 - 1.0) * tall);
+            let seen = if wide > tall * 9.0 {
+                // The row of small panes under the roof is of amber glass that hides what is behind.
+                v3(1.0, 0.52, 0.17) * (0.62 + 0.30 * vnoise(v3(x * 60.0, y * 60.0, tag as f32)))
+            } else {
+                crate::saloon::inside(x, y, d, (wide, tall), which, time)
+            };
+            s.glow = seen * (k * 0.80);
+            s.light = at.number();
+            s.base = V3::all(0.02);
+            s.coat = 1.0;
+            s.coat_rough = 0.03;
+        }
+        COALS => {
+            s.base = V3::all(0.007 + 0.008 * tint(tag, 1));
+            s.f0 = V3::all(0.060);
+            s.rough = 0.14 + 0.26 * vnoise(p * 260.0);
+            // Powder lies in drifts over the heap, more in its hollows than by the way that a lump is turned.
+            let drift = 0.5 + 0.5 * fbm(p * 26.0 + V3::all(3.0), 4) + 0.24 * (s.n.y - 0.6) + 0.10 * noise3(p * 330.0);
+            let snow = step(0.66, 0.90, drift) * step(-0.1, 0.5, s.n.y);
+            s.base = s.base.lerp(v3(0.80, 0.84, 0.90), snow * 0.92);
+            s.rough = lerp(s.rough, 0.5, snow);
+            s.glint = 0.5 * snow;
+        }
+        ASHLAR => ashlar(s, p, u, v, tag, fine),
+        CRUST => {
+            let soft = 0.5 + 0.5 * noise3(p * 40.0);
+            s.base = v3(0.840, 0.870, 0.915) * (0.90 + 0.10 * soft);
+            if fine {
+                s.n = bump(s.n, p, 0.0006, 0.00035, |q| noise3(q * 260.0) + 0.6 * noise3(q * 700.0));
+            }
+            s.f0 = V3::all(0.022);
+            s.rough = 0.45;
+            s.glint = 0.6;
+        }
+        SHINE => {
+            if tag == 2 {
+                // A buffer's face: turned steel, rubbed by its neighbours, with their grease in the middle.
+                let out = p - v3(if p.x < 0.0 { -0.0640 } else { 0.0640 }, 0.0880, p.z);
+                let r = out.length();
+                let ring = noise3(v3(r * 900.0, 3.0, p.x * 4.0));
+                let dirt = 0.5 + 0.5 * fbm(p * 74.0, 3);
+                let grease = step(0.0135, 0.0050, r + 0.0060 * (dirt - 0.5)) * (0.40 + 0.60 * dirt);
+                s.base = v3(0.030, 0.024, 0.018) * grease;
+                s.f0 = v3(0.600, 0.585, 0.560) * ((0.92 + 0.10 * ring) * (1.0 - 0.60 * grease) * (1.0 - 0.30 * step(0.60, 0.95, dirt)));
+                s.rough = 0.20 + 0.15 * grease + 0.10 * dirt;
+                if fine && r > 1e-4 {
+                    s.n = (s.n + out * (0.060 * ring / r)).unit();
+                }
+            } else {
+                // Rubbed bright with a rag, but for a breath of tarnish where the rag doesn't reach.
+                let worn = 0.5 + 0.5 * fbm(p * 31.0, 3);
+                let (new, old) = if tag == 0 { (v3(0.930, 0.700, 0.330), v3(0.700, 0.460, 0.190)) } else { (v3(0.930, 0.520, 0.350), v3(0.560, 0.240, 0.150)) };
+                s.base = V3::ZERO;
+                s.f0 = new.lerp(old, step(0.45, 1.0, worn));
+                s.rough = 0.050 + 0.11 * worn * worn;
+                if fine {
+                    s.n = bump(s.n, p, 0.0010, 0.00006, |q| noise3(q * 120.0));
+                }
+            }
+        }
+        // railway's kinds: to here
+        _ => s.base = V3::all(0.5),
+    }
+}
+
+/// Blown glass, silvered within: mirrors of several colours, some satin and some with a pattern.
+fn bauble(s: &mut Surface, at: &Spot, facing: f32) {
+    let tag = at.stuff.tag;
+    let red = v3(0.720, 0.020, 0.026);
+    let gold = v3(1.000, 0.640, 0.230);
+    s.base = V3::ZERO;
+    s.coat = 1.0;
+    s.coat_rough = 0.02;
+    // The film is thicker, and so deeper, seen aslant.
+    let deep = |c: V3| -> V3 { c * lerp(0.55, 1.0, facing) };
+    match tag {
+        0 => {
+            s.f0 = deep(v3(0.760, 0.028, 0.032));
+            s.rough = 0.045;
+        }
+        1 => {
+            s.f0 = gold;
+            s.rough = 0.060;
+        }
+        2 => {
+            s.f0 = v3(0.86, 0.84, 0.80);
+            s.rough = 0.035;
+        }
+        3 => {
+            s.f0 = deep(v3(0.030, 0.42, 0.17));
+            s.rough = 0.05;
+        }
+        4 => {
+            s.f0 = v3(1.0, 0.52, 0.27);
+            s.rough = 0.15;
+        }
+        10 => {
+            // The large red one, with a band of gold glitter and frost at its shoulder.
+            let up = v3(-0.55, 0.62, 0.52).unit();
+            let h = s.n.dot(up);
+            s.f0 = deep(red);
+            s.rough = 0.022;
+            let f = Frame::about(up);
+            let a = s.n.dot(f.t).atan2(s.n.dot(f.s));
+            let wave = 0.30 + 0.055 * (a * 7.0).sin();
+            let line = step(0.016, 0.011, (h - wave).abs()).max(step(0.016, 0.011, (h - 0.30 + 0.055 * (a * 7.0).sin()).abs()));
+            let rings = step(0.014, 0.010, (h - 0.42).abs()).max(step(0.014, 0.010, (h - 0.18).abs()));
+            glitter(s, at.p, line.max(rings), gold);
+        }
+        11 => {
+            s.f0 = gold * 0.96;
+            s.rough = 0.17;
+            s.coat = 0.6;
+            s.coat_rough = 0.05;
+        }
+        _ => {
+            // Deep red, matt, with stars of gold.
+            let c = cells(at.p * 5.2);
+            s.f0 = red * 0.8;
+            s.base = v3(0.100, 0.004, 0.005);
+            s.rough = 0.28;
+            s.coat = 0.25;
+            s.coat_rough = 0.18;
+            glitter(s, at.p, step(0.13, 0.10, c.0), gold);
+        }
+    }
+}
+
+/// Flecks of foil, each at its own tilt.
+fn glitter(s: &mut Surface, p: V3, k: f32, colour: V3) {
+    if k <= 0.0 {
+        return;
+    }
+    let (_, _, id) = cells(p * 150.0);
+    let a = v3(unit_of(hash2(id, 1)) - 0.5, unit_of(hash2(id, 2)) - 0.5, unit_of(hash2(id, 3)) - 0.5);
+    if k > 0.5 {
+        s.f0 = colour * (0.7 + 0.4 * unit_of(hash2(id, 4)));
+        s.base = V3::ZERO;
+        s.rough = 0.12;
+        s.coat = 0.0;
+        s.n = (s.n + a * 0.85).unit();
+    }
+}
+
+
+/// How a watchmaker finishes a plate of brass: 3 has small rounds, each ground by a turning peg and half over the one
+/// before (perlage), 4 has broad stripes, and 5 is ground in circles about its own middle.
+fn plate(s: &mut Surface, p: V3, tag: u16) {
+    // Which way the marks run here. What they mirror is smeared across them.
+    let flat = Frame::about(s.n);
+    let (x, y) = if s.n.y.abs() > 0.7 { (p.x, p.z) } else if s.n.x.abs() > 0.7 { (p.y, p.z) } else { (p.x, p.y) };
+    let up = if s.n.y.abs() > 0.7 {
+        |a: f32, b: f32| v3(a, 0.0, b)
+    } else if s.n.x.abs() > 0.7 {
+        |a: f32, b: f32| v3(0.0, a, b)
+    } else {
+        |a: f32, b: f32| v3(a, b, 0.0)
+    };
+    let mut across = flat.s;
+    let mut spread = 0.12f32;
+    if tag == 3 {
+        let gap = 0.052;
+        // The last of the rounds that lie over this spot.
+        let (i, j) = ((x / gap).floor(), (y / (gap * 0.86)).floor());
+        let mut best = -1.0e9f32;
+        for a in -1..=2 {
+            for b in -1..=2 {
+                let (r, c) = (j + b as f32, i + a as f32);
+                let cx = (c + 0.5 * ((r as i32) & 1) as f32) * gap;
+                let cy = r * gap * 0.86;
+                let d = v3(x - cx, y - cy, 0.0);
+                if d.length2() < (gap * 0.70) * (gap * 0.70) && r * 1000.0 + c > best {
+                    best = r * 1000.0 + c;
+                    across = up(d.x, d.y);
+                }
+            }
+        }
+        spread = 0.20;
+    } else if tag == 4 {
+        let k = x / 0.16;
+        let k = k - k.floor() - 0.5;
+        across = up(1.0, 0.0);
+        s.n = (s.n + across * (0.16 * k)).unit();
+    } else {
+        across = up(x, y);
+    }
+    if across.length2() > 1e-9 {
+        let across = (across - s.n * across.dot(s.n)).unit();
+        let line = noise3(v3(p.dot(across) * 700.0, 1.0, 2.0));
+        s.n = (s.n + across * (spread * bell(p, 3) + 0.05 * line)).unit();
+    }
+    s.rough = 0.10;
+}
+
+/// Reads off what a ray from `o` along `d` met. `fine` is for what the lens itself sees.
+#[inline(never)]
+pub fn look(stage: &Stage, place: &Place, m: &Meet, o: V3, d: V3, fine: bool) -> Surface {
+    let model = &stage.models[place.model as usize];
+    let (lo, ld) = (place.pose.back(o), place.pose.back_way(d));
+    let r = model.read(&m.hit, lo, ld);
+    let mut s = Surface {
+        p: r.p,
+        ng: r.ng,
+        n: r.n,
+        base: V3::ZERO,
+        through: V3::ZERO,
+        f0: V3::ZERO,
+        rough: 0.5,
+        brush: V3::ZERO,
+        coat: 0.0,
+        coat_rough: 0.1,
+        glow: V3::ZERO,
+        light: NOTHING,
+        glint: 0.0,
+        clear: V3::ZERO,
+        none: false,
+    };
+    if s.ng.dot(ld) > 0.0 {
+        s.ng = -s.ng;
+    }
+    if s.n.dot(s.ng) < 0.0 {
+        s.n = -s.n;
+    }
+    let count = model.lamps.len();
+    let first = place.lamp as usize;
+    let spot = Spot {
+        p: r.p,
+        u: r.u,
+        v: r.v,
+        stuff: r.stuff,
+        wo: -ld,
+        place,
+        now: if count == 0 { &[] } else { &stage.lamps.all[first..first + count] },
+        full: &model.lamps,
+        fine,
+    };
+    dress(&mut s, &spot, stage);
+    // A tilted normal must still face the eye, or mirrors would look into the surface.
+    let k = s.n.dot(ld);
+    if k > -0.02 {
+        s.n = (s.n - ld * (k + 0.03)).unit();
+    }
+    s.rough = clamp(s.rough, 0.001, 1.0);
+    s.coat_rough = clamp(s.coat_rough, 0.001, 1.0);
+    s.p = o + d * m.t;
+    s.ng = place.pose.way(s.ng);
+    s.n = place.pose.way(s.n);
+    s.brush = place.pose.way(s.brush);
+    s
+}

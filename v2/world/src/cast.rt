@@ -1,0 +1,422 @@
+//! Who and what moves about the village: the bear with its lantern, the paper lanterns that go up from every house, and
+//! the skaters on the lake.
+//!
+//! Every one of them has its place in every picture of the film, so that a thing keeps its number. While it has nothing
+//! to do it waits, too small to see, under the land.
+
+use crate::land;
+use crate::valley::Valley;
+use maths::{hash2, lerp, noise3, sat, step, unit_of, v3, Pose, PI, TAU, V3};
+use props::folk::{self, Mood};
+use props::{home, train, trim};
+use stage::{Globe, Place};
+use story::{place, when, TUNNEL, TURNS};
+
+/// How many paper lanterns there are. The first is the bear's.
+pub const LANTERNS: usize = 330;
+/// The bear's parts, and how many skaters there are.
+pub const PARTS: usize = 11;
+pub const SKATERS: usize = 11;
+
+/// Where a thing waits.
+fn hidden() -> Pose {
+    Pose::at(v3(0.0, -7.0, 0.0)).sized(1.0e-4)
+}
+
+pub const CALM: Mood = Mood::CALM;
+
+/// How far along the line the engine's front buffers are: at the tunnel's mouth with the sixth bar.
+pub fn front(t: f32) -> f32 {
+    (story::turns(t) - TURNS * TUNNEL) * train::ROLL
+}
+
+/// Eyes that shut for a moment now and then.
+fn blinks(t: f32) -> f32 {
+    let k = (t / 2.7).floor();
+    let at = (k + 0.2 + 0.6 * unit_of(hash2(k as i32 as u32, 77))) * 2.7;
+    step(0.11, 0.0, (t - at).abs())
+}
+
+/// Where the bear lets its lantern go, and the bar in which it does.
+pub const WISH: V3 = v3(0.06, 0.0, 0.93);
+pub const LET_GO: f32 = 29.62;
+/// Where it stands to see the tree lit.
+const WATCH: V3 = v3(0.56, 0.0, 0.70);
+
+fn on_land(p: V3) -> V3 {
+    v3(p.x, land::height(p.x, p.z) - 0.0015, p.z)
+}
+
+/// The bear at `t`: where it stands, in the village's measures, and what it does. `None` while it is not about.
+pub fn bear(t: f32) -> Option<(Pose, Mood)> {
+    let x = place(t);
+    let breath = 0.03 * (t * 1.9).sin();
+    if x < 9.5 {
+        None
+    } else if x < 12.9 {
+        // On the last wagon, among the presents, looking back along the line and then up into the snow.
+        let seat = train::seat(front(t), &land::rail);
+        let up = step(story::LOOK_UP, story::LOOK_UP + 0.45, x);
+        let rock = 0.35 * noise3(v3(t * 1.9, 4.0, 0.0));
+        let look = 0.30 * noise3(v3(t * 0.5, 9.0, 0.0)) * (1.0 - up);
+        // Its eyes are wide, and wider still at what comes down from the sky.
+        let blink = blinks(t) - (0.30 + 0.25 * up) * (1.0 - blinks(t));
+        Some((seat, Mood { sit: 1.0, arm: 0.22, nod: 0.10 - 0.62 * up + breath, look, sway: rock, blink, ..CALM }))
+    } else if x < 16.0 {
+        // Up the lane in a hurry, two steps to every eighth. It goes as far as its short legs reach.
+        let steps = (x - 13.0) * 12.0;
+        let (p, d) = land::lane_at(lerp(0.206, 0.446, steps / 36.0));
+        let side = v3(-d.z, 0.0, d.x) * 0.012;
+        let at = Pose::turned(on_land(p + side), land::towards(V3::ZERO, d));
+        // It looks about at the windows as they light up.
+        let look = 0.80 * noise3(v3(x * 1.1, 2.0, 0.0)) * step(0.0, 0.5, x - 13.0);
+        let (s, c) = (steps * PI).sin_cos();
+        Some((at, Mood { stride: -c, lift: s, sway: 0.70 * s, arm: 0.42, look, nod: -0.06, blink: blinks(t), ..CALM }))
+    } else if x < 28.95 {
+        let a = land::towards(WATCH, v3(0.0, 0.0, 0.05));
+        let up = -0.62 * step(20.9, 22.0, x);
+        Some((Pose::turned(on_land(WATCH), a), Mood { arm: 0.30, nod: up, sway: 0.12 * (t * 1.1).sin(), blink: blinks(t), ..CALM }))
+    } else {
+        // It shuts its eyes for a wish, looks at its lantern, and lets it go.
+        let a = land::towards(WISH, v3(0.20, 0.0, 1.40));
+        let gone = step(LET_GO, LET_GO + 0.9, x);
+        let nod = lerp(-0.55, -0.72, gone) + breath * 0.5;
+        let wish = step(28.90, 29.02, x) * step(29.42, 29.34, x);
+        let blink = wish.max(blinks(t) * step(29.6, 29.8, x));
+        let blink = blink - 0.45 * step(29.34, 29.46, x) * (1.0 - blink);
+        Some((Pose::turned(on_land(WISH), a), Mood { open: 1.0, hold: 1.0, arm: 0.5 + 0.2 * gone, nod, sway: 0.10 * (t * 1.3).sin(), blink, ..CALM }))
+    }
+}
+
+/// One lantern's way.
+#[derive(Clone, Copy)]
+pub struct Flight {
+    from: V3,
+    /// The second in which it goes up, how fast, how high at last, and how it drifts.
+    at: f32,
+    fast: f32,
+    top: f32,
+    drift: V3,
+    seed: f32,
+}
+
+/// All ways, that of the bear's first.
+pub fn flights() -> Vec<Flight> {
+    let mut out = Vec::with_capacity(LANTERNS);
+    let start = when(LET_GO);
+    // The first goes up from the bear's paws, before its face and not through it.
+    let from = bear(start).map_or(WISH, |(at, mood)| folk::held(at, &mood));
+    out.push(Flight { from: v3(from.x, 0.0, from.z), at: start, fast: 0.26, top: 6.5, drift: v3(-0.012, 0.0, 0.020), seed: 3.3 });
+    let mut k = 0u32;
+    while out.len() < LANTERNS {
+        k += 1;
+        let u = |j: u32| unit_of(hash2(k, 900 + j));
+        let (a, r) = (u(0) * TAU, 0.85 + 2.3 * u(1).sqrt());
+        let p = v3(a.sin() * r, 0.0, -a.cos() * r);
+        // Not through the tower, nor from the ice.
+        if (p.x.abs() < 0.35 && p.z < -1.4) || (p - v3(4.35, 0.0, -0.1)).length() < 1.9 {
+            continue;
+        }
+        let near = (p - WISH).length();
+        out.push(Flight {
+            from: p,
+            at: start + 0.9 + 1.15 * near + 2.6 * u(2) * u(2) + 5.0 * step(0.8, 1.0, u(3)),
+            fast: 0.24 + 0.22 * u(4),
+            top: 3.2 + 6.6 * u(5),
+            drift: v3(0.030 * (u(6) - 0.5) - 0.010, 0.0, 0.030 * (u(7) - 0.5) + 0.014),
+            seed: u(8) * 100.0,
+        });
+    }
+    out
+}
+
+impl Flight {
+    /// Where the ring of the lantern is at `t`, or `None` before it goes up.
+    pub fn at(&self, t: f32) -> Option<V3> {
+        let s = t - self.at;
+        if s < 0.0 {
+            return None;
+        }
+        // It starts slowly, and slows down again as the air thins.
+        let way = self.fast * (s - 1.1 * (1.0 - (-s / 1.1).exp()));
+        let up = self.top * (1.0 - (-way / self.top).exp());
+        let sway = v3(noise3(v3(t * 0.21, self.seed, 0.0)), 0.0, noise3(v3(t * 0.21, self.seed, 5.0))) * (0.22 * sat(s * 0.12));
+        let mut p = self.from + V3::UP * (land::height(self.from.x, self.from.z) + 0.105 + up) + self.drift * s + sway;
+        // None leaves the world.
+        let from = p - land::HEART;
+        let far = from.length();
+        if far > land::DOME - 0.35 {
+            p = land::HEART + from * ((land::DOME - 0.35) / far);
+        }
+        Some(p)
+    }
+}
+
+/// The way from the globe's middle to the face that looks into it.
+pub fn face() -> V3 {
+    home::TOY.unit()
+}
+
+/// Where a lantern meets the glass.
+pub fn touch() -> V3 {
+    land::HEART + face() * land::DOME
+}
+
+/// The bear's lantern at the end of its way: it comes up from below, meets the glass, and is held off by it.
+fn end(t: f32) -> V3 {
+    let b = face();
+    let rest = touch() - b * (0.0185);
+    let s = t - when(story::TOUCH);
+    if s < 0.0 {
+        rest + V3::UP * (0.052 * s - 0.012) + b * (0.0260 * s) * sat(-s * 0.8 + 0.25)
+    } else {
+        rest - V3::UP * 0.012 * (-s * 2.0).exp() - b * (0.0042 * (1.0 - (-s * 3.0).exp()) * (1.0 + 0.5 * (s * 5.0).cos()))
+    }
+}
+
+/// The world's glass at `x` bars: the night, which is frost on it, until the lantern has touched it, and melts from
+/// there on.
+pub fn glass(t: f32, x: f32, heart: V3) -> Globe {
+    let out = x >= crate::shots::OUT;
+    let there = !out && x >= crate::shots::GLASS;
+    let s = (t - when(story::TOUCH)).max(0.0);
+    let ring = if out {
+        9.0
+    } else if s > 0.0 {
+        0.0006 + 0.0052 * s + 0.0042 * s * s * s
+    } else {
+        0.0
+    };
+    // What the paper sends out, and the share that frost throws back.
+    let warm = v3(1.0, 0.475, 0.130) * (2.3 * 0.015 * 0.015 * 0.8);
+    Globe {
+        at: V3::ZERO,
+        r: crate::valley::GLOBE_R,
+        heart,
+        dome: land::DOME,
+        touch: face(),
+        ring,
+        near: end(t) + V3::UP * 0.0205 + heart - land::HEART,
+        warm: if there { warm } else { V3::ZERO },
+        gleam: if out || there { 1.0 } else { 0.0 },
+        index: 1.333,
+        gain: 2.6,
+        glassy: if out { 1 } else { 0 },
+    }
+}
+
+/// Where fires burn on the ice, and how many tongues each has.
+pub const FIRES: [V3; 2] = [v3(4.298, land::ICE, 0.117), v3(3.18, land::ICE, -0.62)];
+const TONGUES: usize = 9;
+/// How many dolls stand on the shelf in the room.
+const DOLLS: usize = 4;
+
+/// The tongues of the fires, each of one of the first three flames.
+fn fires(t: f32) -> Vec<(u32, Pose)> {
+    let mut out = Vec::with_capacity(FIRES.len() * TONGUES);
+    for (i, at) in FIRES.iter().enumerate() {
+        for k in 0..TONGUES {
+            let s = (i * TONGUES + k) as f32 * 7.7;
+            let a = k as f32 * 2.4;
+            let r = 0.0165 * (k as f32 / TONGUES as f32).sqrt();
+            let leap = 1.0 + 0.30 * noise3(v3(t * 2.5, s, 0.0)) + 0.18 * noise3(v3(t * 6.7, s, 3.0));
+            let turn = s + 1.1 * noise3(v3(t * 1.1, s, 5.0)) * PI + t * if k % 2 == 0 { 0.8 } else { -0.7 };
+            let lean = v3(0.20 * noise3(v3(t * 1.9, s, 9.0)) + 0.10, 1.0, 0.16 * noise3(v3(t * 1.7, s, 13.0)));
+            let foot = *at + trim::COALS_AT + v3(r * a.cos(), 0.0, r * a.sin());
+            let tall = 0.082 * (1.0 - 9.0 * r) * leap;
+            out.push(((k % 3) as u32, Pose::facing(foot, v3(turn.sin(), 0.0, turn.cos()), lean.unit()).sized(tall)));
+        }
+    }
+    out
+}
+
+/// Skaters go round on both sides of the viaduct.
+pub fn skater(k: usize, t: f32) -> Pose {
+    let u = |j: u32| unit_of(hash2(k as u32 + 1, 300 + j));
+    let east = k % 11 < 6;
+    let mid = if east { v3(5.02, 0.0, -0.12) } else { v3(3.36, 0.0, -0.18) };
+    let wide = if east { 0.24 + 0.055 * (k % 6) as f32 } else { 0.22 + 0.08 * (k % 5) as f32 };
+    let hand = if k % 5 == 3 { -1.0 } else { 1.0 };
+    let speed = 0.24 + 0.10 * u(1);
+    // None may run through another, or through a pier, while the lens is on the ice.
+    let ahead = match k { 4 => 0.4, 5 => 0.8, 7 => 2.3, _ => 0.0 };
+    let at = |t: f32| {
+        let a = hand * (t * speed / wide + 0.35 * (t * 0.8 + u(3) * 9.0).sin() * 0.4) + (k as f32 * 2.4 + u(2)) + ahead;
+        let r = wide * (1.0 + 0.10 * (t * 0.7 + u(4) * 9.0).sin());
+        mid + v3(a.cos() * r * 1.25, 0.0, a.sin() * r)
+    };
+    let (p, q, o) = (at(t), at(t + 0.05), at(t - 0.05));
+    let way = (q - o).unit();
+    // They lean into the turn, and from one foot to the other.
+    let turn = (q - p) - (p - o);
+    let lean = (turn * (1.0 / (0.05 * 0.05 * 9.0))).min(V3::all(0.35)).max(V3::all(-0.35));
+    let push = v3(-way.z, 0.0, way.x) * (0.09 * (t * 3.1 + u(5) * 9.0).sin());
+    let up = (V3::UP + lean + push).unit();
+    Pose::facing(v3(p.x, land::ICE, p.z), way, up)
+}
+
+/// The numbers of the models of all that moves: the bear's parts, the lanterns near and far, the skaters, the train, the
+/// flames in the house, and the lantern on the tunnel's wall.
+#[derive(Clone, Copy, Default)]
+pub struct Models {
+    pub bear: u32,
+    pub toy: u32,
+    pub lantern: u32,
+    pub skater: u32,
+    pub train: u32,
+    pub flame: u32,
+}
+
+/// The lanterns in the tunnel, and how far apart they hang: one goes by with every eighth.
+pub const WALL: usize = 30;
+const APART: f32 = 0.2199;
+
+/// Whose place a number is, counted from the first of all that moves.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Who {
+    Bell,
+    Bear,
+    Lantern(usize),
+    Skater,
+    Train,
+    Flame,
+    Toy,
+    Fire,
+    Wall,
+}
+
+/// How many places the train and the flames take up.
+#[derive(Clone, Copy, Default)]
+pub struct Count {
+    pub train: usize,
+    pub flames: usize,
+}
+
+impl Count {
+    pub fn new() -> Count {
+        Count { train: train::places(0.0, 0.0, &land::rail).len(), flames: home::flames(Pose::HERE, 0.0).len() }
+    }
+
+    pub fn who(&self, k: usize) -> Who {
+        let mut k = k;
+        for (n, who) in [(2, Who::Bell), (PARTS, Who::Bear), (LANTERNS, Who::Lantern(0)), (SKATERS, Who::Skater), (self.train, Who::Train), (self.flames, Who::Flame), (PARTS + DOLLS, Who::Toy), (FIRES.len() * TONGUES, Who::Fire)] {
+            if k < n {
+                return if who == Who::Lantern(0) { Who::Lantern(k) } else { who };
+            }
+            k -= n;
+        }
+        Who::Wall
+    }
+}
+
+/// Adds everyone but the bell.
+pub fn places(set: &Valley, t: f32, first: Models, put: &mut impl FnMut(u32, Pose, bool)) {
+    let x = place(t);
+    let away = -set.origin;
+    let eye = set.view_at(t).eye;
+    match bear(t) {
+        Some((at, mood)) => {
+            for (k, p) in folk::bear(at.moved(away), &mood) {
+                put(first.bear + k, p, false);
+            }
+        }
+        None => {
+            for k in 0..PARTS as u32 {
+                put(first.bear + k, hidden(), false);
+            }
+        }
+    }
+    for (i, f) in set.flights.iter().enumerate() {
+        let p = if i > 0 {
+            f.at(t)
+        } else if x >= crate::shots::GLASS && x < crate::shots::OUT {
+            Some(end(t))
+        } else if x < LET_GO && x >= 28.95 {
+            // It lies on both paws.
+            bear(t).map(|(at, mood)| folk::held(at, &mood))
+        } else {
+            f.at(t).map(|p| {
+                let from = bear(f.at).map_or(p, |(at, mood)| folk::held(at, &mood));
+                let start = f.from + V3::UP * (land::height(f.from.x, f.from.z) + 0.105);
+                p + (from - start) * step(1.2, 0.0, t - f.at)
+            })
+        };
+        let Some(p) = p else {
+            put(first.lantern + 1, hidden(), false);
+            continue;
+        };
+        let mut p = p + away;
+        // They make way for the lens.
+        let off = p - eye;
+        let far = off.length();
+        if i > 0 && far < 0.30 {
+            p = eye + off * (0.30 / far.max(1e-3)).sqrt();
+        }
+        let tilt = v3(noise3(v3(t * 0.5, f.seed, 9.0)), 0.0, noise3(v3(t * 0.5, f.seed, 12.0))) * 0.16;
+        // The bear's own leans away from its face until it is free.
+        let near = if i == 0 { step(1.2, 0.0, t - f.at) } else { 0.0 };
+        let tilt = tilt * (1.0 - near) + (v3(0.20, 0.0, 1.40) - WISH).unit() * (0.25 * near);
+        let turn = f.seed + t * 0.10;
+        let pose = Pose::facing(p, v3(turn.sin(), 0.0, turn.cos()), (V3::UP + tilt).unit());
+        put(first.lantern + if i == 0 || far < 0.9 { 0 } else { 1 }, pose, false);
+    }
+    for k in 0..SKATERS {
+        let on = x >= 15.9;
+        put(first.skater + (k % 6) as u32, if on { skater(k, t).moved(away) } else { hidden() }, false);
+    }
+    for (k, p) in train::places(front(t), story::turns(t), &|s| set.rail(s)) {
+        put(first.train + k, p, false);
+    }
+    let house = Pose::at(land::HOME + away);
+    for (k, p) in home::flames(house, t) {
+        put(first.flame + k, p, true);
+    }
+    // The toy on the sill is the same bear.
+    let (at, mood) = home::toy();
+    for (k, p) in folk::bear(house.of(&at), &mood) {
+        put(first.toy + k, p, false);
+    }
+    // The dolls on the shelf are the skaters.
+    for (k, p) in home::dolls(house) {
+        put(first.skater + k, p, false);
+    }
+    for (k, p) in fires(t) {
+        put(first.flame + k, p.moved(away), true);
+    }
+    // Lanterns on both walls of the tunnel: those behind the engine, and those behind the lens that shine on it.
+    for k in 0..WALL {
+        let s = -0.05 - APART * (k / 2) as f32;
+        let (p, d) = set.rail(s);
+        let left = V3::UP.cross(d).unit();
+        let p = if k % 2 == 0 { p + left * 0.300 + V3::UP * 0.150 } else { p - left * 0.720 + V3::UP * 0.330 };
+        put(first.bear + 9, Pose::facing(p, d, V3::UP).sized(1.4), false);
+    }
+}
+
+/// How brightly a paper lantern burns.
+pub fn burns(set: &Valley, i: usize, t: f32) -> f32 {
+    let f = &set.flights[i];
+    let x = place(t);
+    let flicker = 1.0 + 0.09 * noise3(v3(t * 5.0, f.seed, 1.0));
+    if i == 0 {
+        return if x < 28.95 { 0.0 } else { flicker * (0.75 + 0.25 * step(29.35, 29.6, x)) };
+    }
+    flicker * sat((t - f.at) * 1.4)
+}
+
+/// Pieces of the stars' places that don't change: ways and strengths.
+pub fn stars() -> Vec<(V3, f32, V3)> {
+    let mut out = Vec::new();
+    for i in 0..2600u32 {
+        let u = |k: u32| unit_of(hash2(i, 1700 + k));
+        let y = 0.02 + 0.98 * u(0);
+        let a = u(1) * TAU;
+        let r = (1.0 - y * y).sqrt();
+        // Few are bright. A band of faint ones lies across the sky.
+        let much = 0.05 / (0.02 + u(2)).powf(0.85);
+        let hue = u(3);
+        let colour = if hue < 0.25 { v3(1.0, 0.82, 0.62) } else if hue < 0.7 { v3(0.95, 0.97, 1.0) } else { v3(0.70, 0.83, 1.0) };
+        out.push((v3(r * a.cos(), y, r * a.sin()), much.min(1.6), colour));
+    }
+    out
+}

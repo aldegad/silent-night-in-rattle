@@ -1,0 +1,195 @@
+//! What is to be seen through a carriage's windows: a saloon in walnut and red velvet, with a lamp on every table and
+//! people on their way home. As in `room`, each pane is a lamp to the snow outside, but to the eye it is a hole.
+
+use maths::{hash2, noise3, sat, step, unit_of, v3, V3};
+
+/// From one window to the next, across the carriage, and from the middle of a window down to the floor and up to the
+/// ceiling.
+const BAY: f32 = 0.0700;
+const ACROSS: f32 = 0.1880;
+const FLOOR: f32 = -0.0980;
+const CEILING: f32 = 0.0560;
+
+/// The nearer meeting of a ray with a box, and the side that it meets.
+fn block(o: V3, d: V3, at: V3, half: V3) -> Option<(f32, V3)> {
+    let inv = |a: f32| if a.abs() < 1e-7 { 1e7 } else { 1.0 / a };
+    let k = v3(inv(d.x), inv(d.y), inv(d.z));
+    let (a, b) = ((at - half - o) * k, (at + half - o) * k);
+    let (lo, hi) = (a.min(b), a.max(b));
+    let near = lo.most();
+    if near > hi.least() || near < 1e-5 {
+        return None;
+    }
+    let n = if near == lo.x {
+        v3(-d.x.signum(), 0.0, 0.0)
+    } else if near == lo.y {
+        v3(0.0, -d.y.signum(), 0.0)
+    } else {
+        v3(0.0, 0.0, -d.z.signum())
+    };
+    Some((near, n))
+}
+
+/// The nearer meeting with an egg that stands upright.
+fn egg(o: V3, d: V3, at: V3, r: V3) -> Option<(f32, V3)> {
+    let s = |v: V3| v3(v.x / r.x, v.y / r.y, v.z / r.z);
+    let (p, q) = (s(o - at), s(d));
+    let (a, b, c) = (q.dot(q), p.dot(q), p.dot(p) - 1.0);
+    let k = b * b - a * c;
+    if k <= 0.0 {
+        return None;
+    }
+    let t = (-b - k.sqrt()) / a;
+    if t < 1e-5 {
+        return None;
+    }
+    Some((t, s(s(o + d * t - at)).unit()))
+}
+
+/// Light from the window at a place `(x, y)` on it, from its middle, looked at along `d`, whose z goes in. `half` is
+/// half the window, and `which` tells the windows apart.
+pub fn inside(x: f32, y: f32, d: V3, half: (f32, f32), which: u32, t: f32) -> V3 {
+    if d.z < 0.02 {
+        return v3(1.3, 0.75, 0.32);
+    }
+    // Curtains, drawn back, hang just within the pane, and a short one along its top.
+    let gather = half.0 * (0.80 - 0.10 * step(-1.0, 0.2, y / half.1) + 0.12 * step(0.1, 1.0, y / half.1).powi(2) * -1.0);
+    let fold = 0.5 + 0.5 * (x * 1900.0 + 3.0 * noise3(v3(x * 90.0, y * 40.0, which as f32))).sin();
+    let edge = x.abs() + d.x * 0.0 - gather;
+    if edge > 0.0 || y > half.1 * (0.80 + 0.05 * (x * 520.0).sin().abs()) {
+        let hem = if edge > 0.0 { step(0.0016, 0.0006, edge) } else { step(half.1 * 0.90, half.1 * 0.84, y) };
+        let c = v3(0.62, 0.050, 0.040).lerp(v3(1.05, 0.62, 0.22), hem * 0.8);
+        return c * (0.16 + 0.74 * fold * fold) * (0.62 + 0.55 * sat(-y / half.1));
+    }
+    let o = v3(x, y, 0.0);
+    let flicker = 1.0 + 0.04 * noise3(v3(t * 2.0, which as f32, 0.7));
+    let (mut far, mut n, mut c, mut glow) = (9.0f32, V3::UP, V3::ZERO, V3::ZERO);
+    // The wall across, the floor and the ceiling.
+    let tz = ACROSS / d.z;
+    let q = o + d * tz;
+    let ty = if d.y > 1e-6 { (CEILING - y) / d.y } else if d.y < -1e-6 { (FLOOR - y) / d.y } else { 9.0 };
+    let wood = |a: f32, b: f32| -> V3 { v3(0.36, 0.165, 0.070) * (0.72 + 0.40 * noise3(v3(a * 42.0, b * 420.0, 2.0)) + 0.16 * noise3(v3(a * 130.0, b * 1300.0, 4.0))) };
+    if tz < ty {
+        far = tz;
+        n = v3(0.0, 0.0, -1.0);
+        let k = q.x / BAY;
+        let k = (k - (k + 0.5).floor()) * BAY;
+        c = wood(q.y, q.x);
+        if k.abs() < 0.0235 && q.y.abs() < 0.0320 {
+            // The windows on the other side, with the night in them and the lamps mirrored.
+            c = V3::ZERO;
+            glow = v3(0.020, 0.040, 0.075) + v3(1.0, 0.55, 0.20) * (0.55 * step(0.0085, 0.0020, ((k - 0.004) * (k - 0.004) + (q.y + 0.012) * (q.y + 0.012)).sqrt()));
+            if k.abs() > 0.0180 {
+                c = v3(0.52, 0.040, 0.035) * (0.6 + 0.4 * (q.x * 2100.0).sin());
+                glow = V3::ZERO;
+            }
+        } else if k.abs() < 0.0262 && q.y.abs() < 0.0350 {
+            c = v3(0.70, 0.46, 0.17);
+        } else if (q.y + 0.0480).abs() < 0.0011 || (q.y - 0.0425).abs() < 0.0011 {
+            c = v3(0.85, 0.58, 0.22);
+        }
+        // Between the windows, a pair of small shaded lamps on brackets.
+        let b = (q.x / BAY - (q.x / BAY).floor() - 0.5) * BAY;
+        let r = ((b * b) + (q.y - 0.012) * (q.y - 0.012) * 0.7).sqrt();
+        glow += v3(1.0, 0.62, 0.26) * (2.2 * step(0.0056, 0.0030, r) + 0.35 * step(0.024, 0.0, r));
+    } else {
+        far = ty;
+        let q = o + d * ty;
+        if d.y > 0.0 {
+            n = -V3::UP;
+            c = v3(0.72, 0.60, 0.43);
+            let k = (q.x / BAY + 0.5).floor() * BAY;
+            let r = ((q.x - k) * (q.x - k) + (q.z - ACROSS * 0.5) * (q.z - ACROSS * 0.5)).sqrt();
+            glow = v3(1.0, 0.70, 0.36) * (3.4 * step(0.0105, 0.0085, r));
+            if (r - 0.0135).abs() < 0.0012 || (q.z - 0.050).abs() < 0.0010 || (q.z - ACROSS + 0.050).abs() < 0.0010 {
+                c = v3(0.80, 0.54, 0.20);
+            }
+        } else {
+            n = V3::UP;
+            c = if (q.z - ACROSS * 0.5).abs() < 0.020 { v3(0.42, 0.050, 0.045) } else { wood(q.x, q.z) };
+        }
+    }
+    let velvet = v3(0.56, 0.040, 0.042);
+    let base = (x / BAY + d.x / d.z * ACROSS * 0.5 / BAY).round() as i32;
+    // What the ray has met: nothing of note, velvet, or the shade of a lamp.
+    let mut met = 0u32;
+    let mut take = |hit: Option<(f32, V3)>, colour: V3, what: u32| {
+        if let Some((t, m)) = hit {
+            if t < far {
+                far = t;
+                n = m;
+                c = colour;
+                glow = V3::ZERO;
+                met = what;
+            }
+        }
+    };
+    for i in base - 3..=base + 3 {
+        let mid = i as f32 * BAY;
+        for (z0, z1, row) in [(0.0060f32, 0.0720f32, 0u32), (0.1160, 0.1820, 1)] {
+            let (zm, zh) = ((z0 + z1) * 0.5, (z1 - z0) * 0.5);
+            // The seats' high backs stand between the bays, and their cushions face each other.
+            take(block(o, d, v3(mid + BAY * 0.5, -0.0500, zm), v3(0.0042, 0.0480, zh)), velvet, 1);
+            take(block(o, d, v3(mid + BAY * 0.5, -0.0005, zm), v3(0.0052, 0.0018, zh + 0.0012)), v3(0.42, 0.20, 0.085), 0);
+            take(block(o, d, v3(mid + BAY * 0.5, -0.0720, zm), v3(0.0210, 0.0060, zh)), velvet * 0.9, 1);
+            // A table under the window, with a lamp on it.
+            let edge = if row == 0 { 0.0150 } else { ACROSS - 0.0150 };
+            take(block(o, d, v3(mid, -0.0400, edge), v3(0.0115, 0.0011, 0.0130)), v3(0.66, 0.62, 0.55), 0);
+            let foot = v3(mid + 0.0030, -0.0300, edge - 0.0030);
+            take(block(o, d, foot, v3(0.0007, 0.0090, 0.0007)), v3(0.85, 0.60, 0.24), 0);
+            take(egg(o, d, foot + v3(0.0, 0.0125, 0.0), v3(0.0062, 0.0050, 0.0062)), V3::ZERO, 2);
+            // Who sits there: a head over broad shoulders, and here and there a hat with a bobble.
+            for seat in 0..2u32 {
+                let h = hash2((i as u32).wrapping_mul(4).wrapping_add(seat + row * 2), which / 16 + 5);
+                if h % 5 < 2 {
+                    continue;
+                }
+                let side = if seat == 0 { -1.0f32 } else { 1.0 };
+                let tall = 0.0040 * unit_of(hash2(h, 1));
+                let at = v3(mid + side * 0.0225, -0.0210 + tall, zm + 0.016 * (unit_of(hash2(h, 2)) - 0.5) + 0.0006 * noise3(v3(t * 0.5, h as f32 % 97.0, 0.0)));
+                let coat = match hash2(h, 3) % 5 {
+                    0 => v3(0.10, 0.16, 0.30),
+                    1 => v3(0.36, 0.045, 0.040),
+                    2 => v3(0.08, 0.20, 0.11),
+                    3 => v3(0.40, 0.29, 0.17),
+                    _ => v3(0.17, 0.13, 0.12),
+                };
+                take(egg(o, d, at, v3(0.0066, 0.0084, 0.0070)), v3(0.78, 0.50, 0.34), 0);
+                take(egg(o, d, at - v3(side * -0.0010, 0.0225, 0.0), v3(0.0098, 0.0165, 0.0140)), coat, 0);
+                let hat = match hash2(h, 4) % 4 {
+                    0 => v3(0.62, 0.040, 0.040),
+                    1 => v3(0.22, 0.12, 0.060),
+                    _ => v3(0.10, 0.065, 0.040),
+                };
+                take(egg(o, d, at + v3(side * 0.0008, 0.0046, 0.0), v3(0.0072, 0.0060, 0.0076)), hat, 0);
+                if hash2(h, 4) % 4 == 0 {
+                    take(egg(o, d, at + v3(side * 0.0010, 0.0118, 0.0), V3::all(0.0026)), v3(0.85, 0.82, 0.76), 0);
+                }
+            }
+        }
+    }
+    // Lit by the tables' lamps, those in the ceiling, and the glow that goes about in between.
+    let p = o + d * far;
+    if met == 2 {
+        // A shade of silk: bright about the flame, deeper at its rim and its crown.
+        let k = sat(-d.dot(n));
+        return v3(1.0, 0.52 + 0.14 * k, 0.17 + 0.16 * k) * ((0.36 + 1.00 * k * k) * (1.0 - 0.45 * sat(n.y)) * flicker);
+    }
+    if met == 1 {
+        // Buttoned.
+        let (a, b) = (p.z * 330.0 + p.x * 330.0, p.y * 300.0);
+        c = c * (0.62 + 0.38 * (0.5 + 0.5 * (a + b).sin()) * (0.5 + 0.5 * (a - b).sin()) + 0.16 * step(-0.030, 0.0, p.y));
+    }
+    let mid = (p.x / BAY + 0.5).floor() * BAY;
+    let mut sum = v3(0.150, 0.080, 0.036);
+    for (l, k) in [
+        (v3(mid + 0.0030, -0.0170, 0.0120), 0.00130f32),
+        (v3(mid + 0.0030, -0.0170, ACROSS - 0.0180), 0.00130),
+        (v3(mid, CEILING - 0.004, ACROSS * 0.5), 0.0042),
+    ] {
+        let a = l - p;
+        let r2 = a.length2() + 0.00012;
+        sum += v3(1.0, 0.60, 0.26) * ((0.12 + 0.88 * sat(a.dot(n) / r2.sqrt())) * (k / r2).min(3.0) * flicker);
+    }
+    glow + c * sum
+}

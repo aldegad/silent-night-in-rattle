@@ -1,0 +1,344 @@
+//! Where the lens stands and what hangs in the air, shot by shot, for all but the first act.
+//!
+//! A shot is a path through keys, and its keys are told in bars of the music, so that the lens moves with it. Places are
+//! in the village's measures: x to the east, y up, z to the south, and nought in the middle of the square.
+
+use crate::land;
+use crate::valley::{Valley, MOON};
+use crate::{Keys, View};
+use air::{fleck, Air, Fleck};
+use craft::Lamp;
+use maths::{hash2, lerp, noise3, sat, step, unit_of, v3, PI, V3};
+use props::train::{self, cars, wheels};
+use story::place;
+
+/// Eye, what it looks at, the picture's height in degrees, how far ahead it is sharp (nought: on what it looks at), the
+/// lens's radius, the exposure, and how far it leans.
+type Key = (f32, [f32; 11]);
+
+/// The first bar of every shot from the second act on. Two are a hair late, so that no cut falls while a shutter is open.
+pub const WHEELS: f32 = 4.0;
+pub const TUNNEL: f32 = 5.6;
+pub const VIADUCT: f32 = 8.0;
+pub const WAGON: f32 = 10.0;
+pub const STATION: f32 = 12.0;
+pub const LANE: f32 = 13.0;
+pub const ICE: f32 = 16.0;
+pub const ROOFS: f32 = 18.0;
+pub const TREE: f32 = 21.0;
+pub const BELL: f32 = 25.0;
+pub const STROKE: f32 = 27.0;
+pub const LAKE: f32 = 27.5;
+pub const PAWS: f32 = 29.0;
+pub const RISE: f32 = 31.003;
+pub const GLASS: f32 = 32.35;
+pub const OUT: f32 = 34.003;
+
+const STARTS: [f32; 16] = [WHEELS, TUNNEL, VIADUCT, WAGON, STATION, LANE, ICE, ROOFS, TREE, BELL, STROKE, LAKE, PAWS, RISE, GLASS, OUT];
+
+/// The number of the shot at `x` bars, counted from three, as the first act has three.
+pub fn shot(x: f32) -> u32 {
+    let mut n = 0;
+    for s in STARTS {
+        if x >= s {
+            n += 1;
+        }
+    }
+    n + 2
+}
+
+fn keys(n: u32) -> &'static [Key] {
+    match n {
+        // Beside the driving wheel in the dark, which stands as large as the last wheel of the music box did, and then back
+        // along the rods at work.
+        3 => &[
+            (4.0, [0.0, -0.553, 0.0, 0.0, -0.0735, 0.0, 23.0, 0.0, 0.0040, 3.4, 0.0]),
+            (4.5, [0.01, -0.545, 0.002, 0.004, -0.0735, 0.0, 23.4, 0.0, 0.0040, 3.4, 0.0]),
+            (5.1, [0.22, -0.440, 0.012, 0.03, -0.0735, 0.004, 29.0, 0.0, 0.0036, 3.4, 0.0]),
+            (5.6, [0.46, -0.270, 0.010, 0.05, -0.0735, 0.010, 38.0, 0.0, 0.0032, 3.4, 0.0]),
+        ],
+        // At the mouth of the tunnel. What it looks at is told in `view`.
+        4 => &[
+            (5.6, [3.00, 0.285, -2.54, 2.47, 0.40, -3.52, 40.0, 0.0, 0.0030, 4.6, 0.0]),
+            (6.6, [3.01, 0.280, -2.52, 2.47, 0.40, -3.52, 45.0, 0.0, 0.0030, 4.4, 0.0]),
+            (8.0, [3.05, 0.300, -2.46, 2.47, 0.40, -3.52, 46.0, 0.0, 0.0026, 4.4, 0.0]),
+        ],
+        // Across the ice, with the moon behind the arches.
+        5 => &[
+            (8.0, [5.72, -0.395, 1.05, 4.10, 0.12, -1.10, 42.0, 2.6, 0.0020, 5.0, 0.0]),
+            (10.0, [5.60, -0.385, 1.00, 3.86, 0.16, -0.10, 44.0, 2.2, 0.0020, 5.0, 0.0]),
+        ],
+        // The bear on the last wagon: from behind the train, which goes on ahead of it into the dark.
+        6 => &[
+            (10.0, [-0.330, 0.105, 0.060, 0.02, 0.0, 0.064, 34.0, 0.0, 0.0034, 3.6, 0.0]),
+            (10.8, [-0.350, 0.115, 0.068, 0.03, 0.0, 0.070, 35.0, 0.0, 0.0032, 3.6, 0.0]),
+            (12.0, [-0.440, 0.150, 0.105, 0.08, -0.02, 0.082, 41.0, 0.44, 0.0028, 3.8, 0.0]),
+        ],
+        // The station, from the platform.
+        7 => &[
+            (12.0, [1.7239, 0.120, 3.7750, 2.3082, 0.152, 3.5747, 46.0, 0.62, 0.0020, 3.0, 0.0]),
+            (13.0, [1.7678, 0.122, 3.7325, 2.3182, 0.165, 3.6335, 46.0, 0.50, 0.0020, 3.0, 0.0]),
+        ],
+        // Up the lane.
+        8 => &[
+            (13.0, [2.04, 0.115, 3.42, 1.22, 0.165, 1.95, 46.0, 1.1, 0.0022, 3.6, 0.0]),
+            (14.5, [1.78, 0.110, 2.95, 0.98, 0.170, 1.48, 46.0, 1.0, 0.0022, 3.3, 0.0]),
+            (16.0, [1.46, 0.110, 2.42, 0.66, 0.200, 0.94, 46.0, 1.1, 0.0022, 3.1, 0.0]),
+        ],
+        // On the ice, with the village behind the arches.
+        9 => &[
+            (16.0, [5.42, -0.415, 0.52, 3.40, -0.24, -0.02, 40.0, 0.8, 0.0022, 5.0, 0.0]),
+            (18.0, [5.18, -0.410, 0.14, 3.20, -0.22, -0.16, 40.0, 1.0, 0.0022, 4.6, 0.0]),
+        ],
+        // Up over the roofs.
+        10 => &[
+            (18.0, [-2.30, 0.30, 2.75, -0.90, 0.32, 1.20, 48.0, 1.6, 0.0022, 4.8, 0.0]),
+            (19.5, [-1.95, 0.72, 2.75, -0.45, 0.34, 0.80, 46.0, 2.2, 0.0022, 3.9, 0.0]),
+            (21.0, [-1.30, 1.18, 2.85, -0.05, 0.42, 0.20, 44.0, 2.9, 0.0022, 3.1, 0.0]),
+        ],
+        // Round the tree with the light, over the star, and on to the tower.
+        11 => &[
+            (21.0, [0.74, 0.085, 0.90, 0.0, 0.34, 0.05, 50.0, 0.9, 0.0020, 3.1, 0.0]),
+            (21.4, [0.52, 0.260, 0.99, 0.0, 0.56, 0.03, 50.0, 1.0, 0.0020, 3.0, 0.0]),
+            (21.8, [0.15, 0.68, 1.13, 0.0, 0.94, 0.0, 50.0, 1.2, 0.0020, 2.9, 0.0]),
+            (22.5, [-0.46, 1.62, 1.22, 0.0, 1.72, -0.10, 46.0, 1.2, 0.0025, 2.7, 0.0]),
+            (23.4, [-0.62, 2.04, 0.92, 0.02, 1.78, -0.90, 44.0, 1.5, 0.0025, 2.7, 0.0]),
+            (24.2, [-0.70, 2.00, 0.10, 0.0, 1.62, -1.73, 42.0, 0.0, 0.0022, 2.8, 0.0]),
+            (25.0, [-0.62, 1.86, -0.50, 0.0, 1.56, -1.73, 40.0, 0.0, 0.0022, 2.8, 0.0]),
+        ],
+        // The bell.
+        12 => &[
+            (25.0, [0.10, 1.44, -1.30, 0.0, 1.50, -1.73, 44.0, 0.0, 0.0020, 3.4, 0.0]),
+            (27.0, [0.05, 1.41, -1.38, 0.0, 1.52, -1.73, 50.0, 0.0, 0.0020, 3.4, 0.0]),
+        ],
+        // The stroke, from over the roofs: light winds up round the tree.
+        13 => &[
+            (27.0, [-1.42, 0.60, 2.72, 0.02, 0.86, 0.0, 50.0, 2.9, 0.0018, 3.2, 0.0]),
+            (27.5, [-1.26, 0.74, 2.56, 0.02, 1.14, 0.0, 50.0, 2.9, 0.0018, 3.2, 0.0]),
+        ],
+        // From the lake, whose ice shows it all once more: light writes across the sky.
+        14 => &[
+            (27.5, [4.98, -0.400, 1.42, 5.44, -0.388, 0.40, 60.0, 0.90, 0.0012, 3.4, 0.0]),
+            (28.3, [5.12, -0.392, 1.38, 5.44, -0.384, 0.40, 60.0, 0.85, 0.0012, 3.4, 0.0]),
+            (29.0, [5.28, -0.376, 1.34, 5.44, -0.374, 0.40, 60.0, 0.80, 0.0012, 3.4, 0.0]),
+        ],
+        // The bear lets the lantern go. It is seen from the side, as the lantern hides its face from the front.
+        15 => &[
+            (29.0, [0.340, 0.064, 1.030, 0.064, 0.066, 0.930, 25.0, 0.0, 0.0036, 3.0, 0.0]),
+            (29.7, [0.345, 0.060, 1.042, 0.064, 0.080, 0.930, 29.0, 0.0, 0.0034, 3.0, 0.0]),
+            (30.4, [0.355, 0.054, 1.062, 0.050, 0.370, 0.900, 48.0, 0.55, 0.0030, 3.0, 0.0]),
+            (31.0, [0.365, 0.050, 1.078, 0.000, 0.980, 0.660, 60.0, 1.2, 0.0024, 3.0, 0.0]),
+        ],
+        // Up among the lanterns, until all the world lies below.
+        16 => &[
+            (31.0, [1.10, 1.00, 2.60, 0.10, 0.75, 0.10, 50.0, 2.6, 0.0022, 3.0, 0.0]),
+            (32.0, [1.30, 3.30, 4.20, 0.15, 0.60, 0.0, 50.0, 4.8, 0.0022, 3.0, 0.0]),
+            (32.35, [0.95, 5.00, 5.10, 0.10, 0.62, -0.1, 52.0, 6.6, 0.0022, 3.0, 0.0]),
+        ],
+        _ => &[(0.0, [2.6, 0.30, -2.2, 2.4, 0.30, -3.2, 40.0, 0.0, 0.0020, 4.0, 0.0])],
+    }
+}
+
+/// How far out the lens has come in the last shot, as a share of the way in even steps of size: nought is just outside
+/// the globe and one is under the sky of the next world. `(bar, share)`.
+const AWAY: [(f32, [f32; 1]); 9] =
+    [(34.0, [0.0]), (34.7, [0.024]), (35.25, [0.0714]), (35.7, [0.130]), (36.05, [0.235]), (36.45, [0.560]), (36.8, [0.885]), (37.1, [0.980]), (38.0, [1.0])];
+
+/// Where the last picture is taken from.
+pub const HIGH: V3 = v3(0.0, 7.2, 9.6);
+
+/// The point that is in the same place in the world and in the globe: the lens goes straight away from it, so that the
+/// last picture shows from afar what the first one shows from close by.
+pub fn still_point(set: &Valley) -> V3 {
+    let k = crate::valley::SCALE;
+    // In the measures of the village: g + (f - heart) k = f.
+    let g = set.origin;
+    (g - crate::land::HEART * k) * (1.0 / (1.0 - k))
+}
+
+/// Whether a fir with its foot at `p` would stand before the lens where that looks over the village.
+pub fn before_lens(p: V3) -> bool {
+    [(10u32, ROOFS, TREE, 1.7f32), (13, STROKE, LAKE, 1.1)].into_iter().any(|(n, a, b, far)| {
+        (0..=24).any(|i| {
+            let k = Keys::new(keys(n)).at(lerp(a, b, i as f32 / 24.0));
+            let (dx, dz) = (k[3] - k[0], k[5] - k[2]);
+            let long = (dx * dx + dz * dz).sqrt();
+            let (px, pz) = (p.x - k[0], p.z - k[2]);
+            let (on, off) = ((px * dx + pz * dz) / long, (px * dz - pz * dx).abs() / long);
+            on > -0.3 && on < far && off < 0.30 + on.max(0.0) * 0.50
+        })
+    })
+}
+
+/// Snow in the globe on the sill, stirred up when the lens came out of it, and still coming down.
+fn stirred(out: &mut Vec<Fleck>, t: f32, open: f32, light: impl Fn(V3) -> V3) {
+    let r = crate::valley::GLOBE_R;
+    for i in 0..900u32 {
+        let u = |k: u32| unit_of(hash2(i, 2600 + k));
+        let own = 0.055 + 0.075 * u(3);
+        let at = |t: f32| {
+            let y = 0.93 - ((u(0) + own * (t - 104.0)) % 1.0) * 1.25;
+            let wide = (0.90 - y * y).max(0.0).sqrt() * (0.06 + 0.94 * u(1)).sqrt();
+            let a = u(2) * 2.0 * PI + (0.30 + 0.45 * u(4)) * (t - 104.0) + 0.8 * noise3(v3(t * 0.7, u(5) * 50.0, 2.0));
+            v3(a.sin() * wide, y, -a.cos() * wide) * r
+        };
+        let (p, q) = (at(t), at(t + open));
+        if (q - p).length() > r * 0.2 {
+            continue;
+        }
+        out.push(Fleck { at: p, to: q, r: r * (0.0017 + 0.0030 * u(6) * u(6)), light: light(p), hides: 1.0, since: 0.0 });
+    }
+}
+
+/// The lens at `t` seconds.
+pub fn view(set: &Valley, t: f32) -> View {
+    let x = place(t);
+    let n = shot(x);
+    if n == 17 {
+        // Beside the lantern as it comes up to the end of the sky, and past it at what stands there.
+        let (p, b) = (crate::cast::touch(), crate::cast::face());
+        let side = V3::UP.cross(b).unit();
+        let u = step(GLASS, story::TOUCH, x);
+        let on = step(story::TOUCH + 0.12, 33.9, x);
+        let eye = p - b * lerp(0.30, 0.235, u) + side * lerp(0.085, 0.060, u) - V3::UP * lerp(0.075, 0.030, u);
+        let to = p - V3::UP * lerp(0.050, -0.004, u) - side * (0.020 * on);
+        let near = (to - eye).length();
+        // The lens finds the giant beyond the glass once it has cleared.
+        let focus = 1.0 / lerp(1.0 / near, 1.0 / 14.0, on);
+        return View { eye: set.at(eye), to: set.at(to), roll: 0.0, angle: 46.0, focus, lens: 0.0042, exposure: 3.0, shot: n };
+    }
+    if n == 18 {
+        let f = still_point(set);
+        let u = Keys::new(&AWAY).at(x)[0];
+        let away = HIGH - f;
+        // The numbers are finest about the globe, so the way is told from there.
+        let eye = (f - set.origin) + away * (crate::valley::SCALE.ln() * (1.0 - u)).exp();
+        let mut to = f - set.origin;
+        let far = (eye - to).length();
+        // At the very end it looks up to the stars.
+        let up = step(113.4, 116.9, t);
+        if up > 0.0 {
+            let ahead = (to - eye).unit();
+            let side = ahead.cross(V3::UP).unit();
+            to = eye + ahead.spin(side, 0.370 * up) * far;
+        }
+        // Just outside the globe it is sharp on the village within, and then on the globe.
+        let focus = far * lerp(0.80, 1.0, step(0.0, 0.10, u));
+        let lens = far * lerp(0.0006, 0.0050, step(0.02, 0.15, u) * step(0.60, 0.35, u)) + 1.0e-6;
+        // The room is darker than the village in the globe and the snow outside.
+        let exposure = lerp(3.0, 4.3, step(0.03, 0.11, u) * step(0.27, 0.18, u));
+        return View { eye, to, roll: 0.0, angle: lerp(46.0, 52.0, up), focus, lens, exposure, shot: n };
+    }
+    // Where a key does not say how far off it is sharp, it is on what it looks at.
+    let own: Vec<Key> = keys(n)
+        .iter()
+        .map(|(x, k)| {
+            let mut k = *k;
+            if k[7] <= 0.0 {
+                k[7] = (v3(k[0], k[1], k[2]) - v3(k[3], k[4], k[5])).length();
+            }
+            (*x, k)
+        })
+        .collect();
+    let k = Keys::new(&own).at(x);
+    let (mut eye, mut to) = (v3(k[0], k[1], k[2]), v3(k[3], k[4], k[5]));
+    if n == 3 || n == 6 {
+        // It rides along: the keys are told from a place on the train, as far ahead, to the left, and up.
+        let (at, up) = if n == 3 { (train::AXLES[1], wheels::DRIVER) } else { (-train::WAGON + cars::SEAT.z, cars::SEAT.y) };
+        let (p, d) = land::rail(crate::cast::front(t) + at);
+        let left = V3::UP.cross(d).unit();
+        let from = |q: V3| p + d * q.x + left * q.y + V3::UP * (up + q.z);
+        (eye, to) = (from(eye), from(to));
+    }
+    if n == 4 {
+        // The lens waits for the engine at the tunnel's mouth, goes round with it as it passes, and lets it go.
+        let front = crate::cast::front(t);
+        let at = |s: f32, y: f32| land::rail(s).0 + V3::UP * y;
+        let mouth = at(-0.35, 0.19);
+        let on = step(6.05, 6.55, x);
+        to = mouth.lerp(at(front - lerp(0.16, 1.15, step(6.7, 8.0, x)), lerp(0.17, 0.10, step(6.6, 7.4, x))), on);
+    }
+    // A hand that holds the lens is never quite still.
+    let hand = |k: f32| noise3(v3(t * 0.31, k * 7.7, n as f32)) * 0.0028 * (eye - to).length();
+    let to = to + v3(hand(1.0), hand(2.0), hand(3.0));
+    let focus = if n == 4 { (to - eye).length() } else { k[7] };
+    View { eye: set.at(eye), to: set.at(to), roll: k[10], angle: k[6], focus, lens: k[8], exposure: k[9], shot: n }
+}
+
+/// Snow that falls about the lens. It fills a box that goes along with the lens, and a flake that leaves it on one side
+/// comes back on the other, too far off or too faint to be seen doing so.
+pub fn snow(out: &mut Vec<Fleck>, t: f32, open: f32, eye: V3, ahead: V3, wide: f32, count: u32, wind: V3, light: impl Fn(V3) -> V3) {
+    let mid = eye + ahead * (wide * 0.42);
+    for i in 0..count {
+        let u = |k: u32| unit_of(hash2(i, 40 + k));
+        let fall = 0.055 + 0.050 * u(3);
+        let way = wind + v3(0.0, -fall, 0.0);
+        let home = v3(u(0), u(1), u(2)) * wide;
+        let at = |t: f32| {
+            let q = home + way * t;
+            // It sways as it falls.
+            let s = v3(noise3(v3(t * 0.55, u(4) * 90.0, 1.0)), 0.0, noise3(v3(t * 0.55, u(4) * 90.0, 7.0))) * 0.030;
+            q + s
+        };
+        let a = at(t);
+        let from = a - mid;
+        let cell = v3((from.x / wide + 0.5).floor(), (from.y / wide + 0.5).floor(), (from.z / wide + 0.5).floor()) * wide;
+        let p = a - cell;
+        let q = at(t + open) - cell;
+        let off = (p - mid) * (2.0 / wide);
+        let rim = sat((1.0 - off.x.abs().max(off.y.abs()).max(off.z.abs())) * 4.0);
+        if rim <= 0.0 {
+            continue;
+        }
+        let r = (0.00060 + 0.00080 * u(5) * u(5)) * rim.sqrt();
+        out.push(Fleck { at: p, to: q, r, light: light(p), hides: 1.0, since: 0.0 });
+    }
+}
+
+/// The air at `t`.
+pub fn air(set: &Valley, t: f32, view: &View, lamps: &[Lamp]) -> Air {
+    let mut air = Air {
+        moon: MOON,
+        moonlight: v3(0.74, 0.86, 1.0) * 0.12,
+        sky: v3(0.020, 0.036, 0.062),
+        haze: 0.014,
+        floor: set.at(V3::ZERO).y,
+        thin: 0.9,
+        mist: 0.0030,
+        ..Air::none()
+    };
+    let near: Vec<Lamp> = lamps.iter().filter(|l| (l.at - view.eye).length2() < 40.0).copied().collect();
+    for (i, line) in set.lines.iter().enumerate() {
+        line.shower(t, 1.0 / 60.0, i as u32, &mut air.flecks);
+        line.drop(t, 1.0 / 60.0, view.eye, &mut air.flecks);
+    }
+    let base = air.sky * 0.8 + air.moonlight * 0.35;
+    let x = place(t);
+    if x < TUNNEL {
+        // In the hill there is neither moon nor sky, only smoke that the lamps shine in.
+        air.moonlight = V3::ZERO;
+        air.sky = V3::ZERO;
+        air.mist = 0.0010;
+        crate::breath::breathe(set, t, view.eye, (view.to - view.eye).unit(), &near, &mut air);
+        return air;
+    }
+    // Stars, dimmer about the moon, behind the northern lights and low over the land.
+    let veil = 1.0 - 0.45 * step(STROKE, STROKE + 2.0, x);
+    for (d, much, colour) in &set.stars {
+        let moon = d.dot(MOON).max(0.0).powi(12);
+        let low = step(0.0, 0.35, d.y);
+        let twinkle = 1.0 + 0.35 * noise3(v3(d.x * 900.0, d.z * 900.0, t * 2.2));
+        let k = much * low * twinkle * veil * (1.0 - 0.9 * moon);
+        air.flecks.push(Fleck { at: view.eye + *d * 8.0e3, to: view.eye + *d * 8.0e3, r: 3.6, light: *colour * (0.55 * k), hides: 0.0, since: 0.0 });
+    }
+    // Close under the end of the sky there is nothing left that it could fall from.
+    let flakes = if (GLASS..OUT).contains(&x) { 0 } else { 9000 };
+    snow(&mut air.flecks, t, 1.0 / 60.0, view.eye, (view.to - view.eye).unit(), 3.4, flakes, v3(0.035, 0.0, 0.012), |p| base + fleck::shine(p, &near) * 0.8);
+    if x >= OUT {
+        // None of it falls in the room, but some of it does in the globe.
+        air.flecks.retain(|f| !(f.at.x.abs() < 0.32 && f.at.y < 0.21 && f.at.z > -0.54 && f.at.z < 0.022));
+        stirred(&mut air.flecks, t, 1.0 / 60.0, |p| v3(0.25, 0.225, 0.19) + fleck::shine(p, &near) * 0.6);
+    }
+    crate::breath::breathe(set, t, view.eye, (view.to - view.eye).unit(), &near, &mut air);
+    air
+}

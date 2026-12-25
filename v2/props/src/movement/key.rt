@@ -1,0 +1,150 @@
+//! What winds it: the key, the ratchet and its click, the drum and the spring that is coiled in it. Each is about the
+//! barrel's axis but for the click, which is about its own pivot.
+
+use crate::movement::*;
+use crate::movement::frame::{ribbon, round, screw_head, Arm};
+use crate::movement::shape::{circle, cut, cut2, involute, lathe, outline, window, Bench, Skins, P2 as Spot};
+use craft::blob::{both, melt, wrap};
+use craft::mesh::{smooth_path, Mesh};
+use maths::{v3, TAU, V3};
+
+/// The key, from the height of the ratchet's middle: a pipe that sits on the arbor's square, and a bow of two wings.
+pub fn key() -> Mesh {
+    let mut m = Mesh::new();
+    let stuff = metal(GILT, POLISHED);
+    let shape = |p: V3| -> f32 {
+        let q = v3(p.x.abs(), p.y, p.z);
+        // The bow's outline, seen from the front.
+        let wing = ((q.x - 0.49) * (q.x - 0.49) + (q.y - 1.60) * (q.y - 1.60)).sqrt() - 0.475;
+        let h = maths::sat((q.y - 0.95) / 0.40);
+        let stem = q.x - (0.150 + 0.05 * (1.0 - h));
+        let stem = stem.max(q.y - 1.62).max(0.90 - q.y);
+        let flat = melt(wing, stem, 0.26);
+        let eye = ((q.x - 0.515) * (q.x - 0.515) + (q.y - 1.63) * (q.y - 1.63)).sqrt() - 0.235;
+        let flat = both(flat, -eye, 0.03);
+        // As thick as a coin at its edge, and thicker towards the stem.
+        let half = 0.072 + 0.075 * (-(q.x * q.x) / 0.045).exp();
+        let r = 0.062;
+        let (a, b) = (flat + r, q.z.abs() - half + r);
+        let bow = (a.max(0.0) * a.max(0.0) + b.max(0.0) * b.max(0.0)).sqrt() + a.max(b).min(0.0) - r;
+        // The pipe, with its rings.
+        let l = (p.x * p.x + p.z * p.z).sqrt();
+        let tube = |r: f32, lo: f32, hi: f32, e: f32| -> f32 {
+            let (a, b) = (l - r + e, (p.y - (lo + hi) * 0.5).abs() - (hi - lo) * 0.5 + e);
+            (a.max(0.0) * a.max(0.0) + b.max(0.0) * b.max(0.0)).sqrt() + a.max(b).min(0.0) - e
+        };
+        let bead = |y: f32, r: f32, s: f32| -> f32 { ((l - r) * (l - r) + (p.y - y) * (p.y - y)).sqrt() - s };
+        let pipe = tube(0.185, 0.16, 1.02, 0.012);
+        let pipe = pipe.min(tube(0.225, 0.16, 0.27, 0.018));
+        let pipe = melt(pipe, bead(0.330, 0.185, 0.022), 0.012);
+        let pipe = melt(pipe, bead(0.900, 0.185, 0.050), 0.018);
+        let pipe = melt(pipe, bead(0.800, 0.185, 0.022), 0.012);
+        let pipe = melt(pipe, bead(1.000, 0.180, 0.022), 0.012);
+        melt(bow, pipe, 0.05)
+    };
+    wrap(&mut m, v3(-1.04, 0.10, -0.30), v3(1.04, 2.14, 0.30), 0.0165, shape, |_| stuff);
+    // The square on the arbor.
+    let h = 0.105;
+    let s = Bench::lying(0.0);
+    let k = Skins { face: metal(STEEL, POLISHED), side: metal(STEEL, POLISHED), edge: metal(STEEL, POLISHED) };
+    cut(&mut m, &s, &[(h, h), (-h, h), (-h, -h), (h, -h)], &[], -0.9, 0.30, 0.012, k);
+    m
+}
+
+/// The ratchet: teeth like a saw's, which the click lets by one way only. The steep side of tooth nought is at the
+/// front, and faces the way that the spring would turn it.
+pub fn ratchet() -> Mesh {
+    let mut m = Mesh::new();
+    let (tip, root) = (RATCHET_R, RATCHET_R - 0.078);
+    let mut o: Vec<Spot> = Vec::new();
+    let one = TAU / NOTCHES as f32;
+    for k in 0..NOTCHES {
+        let a = k as f32 * one;
+        let at = |r: f32, a: f32| (r * a.cos(), r * a.sin());
+        // Up along the back of the tooth from the notch before, and down its face.
+        for i in 0..=5 {
+            let t = i as f32 / 5.0;
+            o.push(at(root + (tip - root) * t.powf(0.92), a - one * (1.0 - t) * 0.86));
+        }
+    }
+    let mut holes = Vec::new();
+    for k in 0..6 {
+        let a = k as f32 / 6.0 * TAU + 0.26;
+        holes.push(window(0.36, 0.66, a, a + TAU / 6.0, 0.13, 0.06));
+    }
+    let s = Bench::lying(0.0);
+    let k = Skins { face: metal(STEEL, CIRCLES), side: metal(STEEL, SATIN), edge: metal(STEEL, POLISHED) };
+    cut2(&mut m, &s, &o, &holes, -0.050, 0.050, (0.008, 0.016), k);
+    // Its cap, with three screws.
+    let g = metal(GILT, POLISHED);
+    lathe(&mut m, v3(0.0, 0.050, 0.0), V3::UP, &[(0.325, -0.002), (0.325, 0.022), (0.310, 0.034), (0.20, 0.034), (0.19, 0.045), (0.16, 0.050), (0.0, 0.050)], 96, g);
+    for k in 0..3 {
+        let a = k as f32 / 3.0 * TAU + 0.6;
+        screw_head(&mut m, v3(0.255 * a.sin(), 0.083, 0.255 * a.cos()), V3::UP, 0.042, a * 1.7);
+    }
+    m
+}
+
+/// The click, from its pivot: its beak lies to +x and the back.
+pub fn click() -> Mesh {
+    let mut m = Mesh::new();
+    let body = Arm::new(&[(0.0, 0.0, 0.150), (-0.10, 0.135, 0.105), (-0.255, 0.275, 0.070), (-0.414, 0.410, 0.034)]);
+    let tail = Arm::new(&[(0.0, 0.0, 0.10), (0.16, -0.10, 0.060), (0.30, -0.13, 0.045)]);
+    let f = |z: f32, x: f32| -> f32 { melt(melt(body.off((z, x)), tail.off((z, x)), 0.10), round((z, x), (0.0, 0.0), 0.165), 0.06) };
+    let (outer, holes) = outline((-0.6, -0.4), (0.5, 0.6), 0.009, f);
+    let k = Skins { face: metal(STEEL, POLISHED), side: metal(STEEL, POLISHED), edge: metal(STEEL, POLISHED) };
+    cut(&mut m, &Bench::lying(0.0), &outer, &holes, -0.050, 0.050, 0.014, k);
+    lathe(&mut m, v3(0.0, -0.08, 0.0), V3::UP, &[(0.12, 0.0), (0.12, 0.05)], 48, metal(STEEL, POLISHED));
+    screw_head(&mut m, v3(0.0, 0.049, 0.0), V3::UP, 0.122, 0.5);
+    m
+}
+
+/// The click's spring, from the screw that holds its foot: a blade that bends about to the back of the beak.
+pub fn blade() -> Mesh {
+    let mut m = Mesh::new();
+    let at = [(0.0, -0.02), (0.10, -0.28), (0.36, -0.39), (0.62, -0.28), (0.775, -0.115)];
+    let path: Vec<V3> = at.iter().map(|p| v3(p.0, 0.0, p.1)).collect();
+    ribbon(&mut m, &smooth_path(&path, 12), 0.042, 0.013, metal(BLUE, POLISHED));
+    m
+}
+
+/// The drum: teeth about its foot, a wall, and a lid cut open so that the spring can be seen.
+pub fn drum() -> Mesh {
+    let mut m = Mesh::new();
+    let s = Bench::lying(0.0);
+    let k = Skins { face: metal(GILT, CIRCLES), side: metal(GILT, SATIN), edge: metal(GILT, POLISHED) };
+    cut(&mut m, &s, &involute(88, 0.0390), &[], 0.20, 0.36, 0.0035, k);
+    lathe(&mut m, V3::ZERO, V3::UP, &[(1.53, 0.36), (1.53, 0.42), (1.50, 0.45), (1.50, 1.06), (1.53, 1.09), (1.53, 1.13)], 240, metal(GILT, LATHE_Y));
+    lathe(&mut m, V3::ZERO, V3::UP, &[(1.44, 1.14), (1.44, 0.44), (0.0, 0.44)], 160, metal(DARK, SATIN));
+    let mut holes = Vec::new();
+    for i in 0..5 {
+        let a = i as f32 / 5.0 * TAU + 0.35;
+        holes.push(window(0.40, 1.36, a, a + TAU / 5.0, 0.15, 0.09));
+    }
+    cut(&mut m, &s, &circle(0.0, 0.0, 1.545, 220), &holes, 1.13, 1.20, 0.014, k);
+    lathe(&mut m, V3::ZERO, V3::UP, &[(0.30, 1.19), (0.30, 1.24), (0.285, 1.255), (0.15, 1.255)], 80, metal(STEEL, POLISHED));
+    lathe(&mut m, V3::ZERO, V3::UP, &[(0.26, 0.42), (0.26, 1.13)], 64, metal(STEEL, SATIN));
+    lathe(&mut m, V3::ZERO, V3::UP, &[(0.14, 1.2), (0.14, DECK - 0.1)], 48, metal(STEEL, POLISHED));
+    for i in 0..5 {
+        let a = (i as f32 + 0.5) / 5.0 * TAU + 0.35 + 0.628;
+        screw_head(&mut m, v3(1.452 * a.sin(), 1.199, 1.452 * a.cos()), V3::UP, 0.046, a * 2.1);
+    }
+    m
+}
+
+/// The spring, coiled so that winding it draws its turns in.
+pub fn coil() -> Mesh {
+    let mut m = Mesh::new();
+    let turns = 11.0f32;
+    let n = (turns * 96.0) as usize;
+    let mut path = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        // Closer together at the wall and at the core than between, as a spring half wound is.
+        let r = 0.285 + 1.135 * (t + 0.075 * (t * TAU).sin() * 0.6);
+        let a = -t * turns * TAU;
+        path.push(v3(r * a.sin(), 0.80, r * a.cos()));
+    }
+    ribbon(&mut m, &path, 0.29, 0.0115, metal(BLUE, SATIN));
+    m
+}

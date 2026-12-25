@@ -1,0 +1,50 @@
+-- Light in sixteen bits. All of this is about the bits of floats, as whole numbers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use Float, binary32
+from native.Bool use leb, ltb
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+abbrev pub bits_of : Float → ℕ
+bits_of = to_bits binary32
+
+-- Without its sign it is below 0x7c00, which is where the infinity is and after it what isn't a number.
+abbrev pub IsFiniteHalf : (half : ℕ) → Type 0
+IsFiniteHalf half = (half < 65536) × (half % 32768 < 31744)
+
+-- The same for a float of 32 bits: below 0x7f800000 without its sign.
+abbrev pub IsFinite : (bits : ℕ) → Type 0
+IsFinite bits = bits % 2147483648 < 2139095040
+
+abbrev pub packed_size : (size : ℕ) → ℕ
+packed_size size =
+    cond (leb 1199562752 size) 31743
+      (cond (leb 947912704 size) ((size + 4096) / 8192 - 114688)
+        (cond (ltb (size / 8388608) 102) 0
+          (((size % 8388608 + 8388608) / 2 ^ (125 - size / 8388608) + 1) / 2)))
+
+abbrev pub packed : (bits : ℕ) → ℕ
+packed bits =
+    cond (ltb 2139095040 (bits % 2147483648)) 0
+      (bits / 2147483648 * 32768 + packed_size (bits % 2147483648))
+
+-- From 2^-14 to 65504 what comes back is at most half a step away: 4096 of the float's own steps, of 8192.
+abbrev pub IsNear : (bits half : ℕ) → Type 0
+IsNear bits half =
+    947912704 ≤ bits % 2147483648 → bits % 2147483648 ≤ 1199562752
+    → (bits / 2147483648 ≡ half / 32768)
+      × (bits % 2147483648 ≤ half % 32768 * 8192 + 939524096 + 4096)
+      × (half % 32768 * 8192 + 939524096 ≤ bits % 2147483648 + 4096)
+
+-- The bits of the float that a pattern stands for. From 2^-14 on the digits are the float's own first ten. Below that
+-- they move up by `up` places, until the first is where a float leaves it out.
+pub record StandsFor (half bits : ℕ) : Type 0 where
+  pub sign : bits / 2147483648 ≡ half / 32768
+  pub large : 1024 ≤ half % 32768 → bits % 2147483648 ≡ half % 32768 * 8192 + 939524096
+  pub nought : half % 32768 ≡ 0 → bits % 2147483648 ≡ 0
+  pub small : 0 < half % 32768 → half % 32768 < 1024
+      → (up : ℕ)
+        × (14 ≤ up × up ≤ 23 × 8388608 ≤ half % 32768 * 2 ^ up × half % 32768 * 2 ^ up < 16777216
+          × (bits % 2147483648 ≡ half % 32768 * 2 ^ up + (125 - up) * 8388608))

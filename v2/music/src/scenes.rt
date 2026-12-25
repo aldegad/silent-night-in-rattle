@@ -1,0 +1,666 @@
+//! What is heard besides the music, very softly and in time with it: the key and the works of the box, the train, a gas
+//! lamp, skates, the bell's yoke, snow that comes down, paper lanterns, the glass of the sky, a fire in a room, and the
+//! night in front of its window.
+
+use crate::filter::{through, Biquad, Drift, Hiss};
+use crate::fourier::answered;
+use crate::hall::{self, HALL, ROOM};
+use crate::mix::{add, muffle, scaled, shaped, Stems};
+use crate::notes::at;
+use crate::ring::{self, mode, Sound};
+use crate::{db, pitch, rise, silence, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// Noise that is as strong in every octave (Kellet's sum of poles).
+struct Pink {
+    hiss: Hiss,
+    z: [f64; 3],
+}
+
+impl Pink {
+    fn new(seed: u64) -> Pink {
+        Pink { hiss: Hiss::new(seed), z: [0.0; 3] }
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> f64 {
+        let w = self.hiss.next();
+        self.z[0] = 0.997_65 * self.z[0] + w * 0.099_046_0;
+        self.z[1] = 0.963_00 * self.z[1] + w * 0.296_516_4;
+        self.z[2] = 0.570_00 * self.z[2] + w * 1.052_691_3;
+        (self.z[0] + self.z[1] + self.z[2] + w * 0.184_8) * 0.22
+    }
+}
+
+/// A chance of one in so many, made into a time to wait.
+fn wait(dice: &mut Dice, rate: f64) -> f64 {
+    -(1.0 - dice.unit() as f64 * 0.999).ln() / rate
+}
+
+// ---- The box ----
+
+/// How fast the box turns, against how fast it does when the spring is wound.
+fn pace(t: f64) -> f64 {
+    let d = 0.05;
+    let bars = (story::place((t + d) as f32) - story::place((t - d) as f32)) as f64 / (2.0 * d);
+    (bars * 3.06).max(0.0).min(1.3)
+}
+
+/// The key, three times by a tooth of its ratchet, and the catch that lets the spring go.
+fn key() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(1885);
+    for (k, t) in story::CLICKS.iter().enumerate() {
+        let t = *t as f64;
+        // The hand turns it over the small teeth of the wheel, quicker and quicker, and the last of them is the big one.
+        for (n, before) in [0.262, 0.208, 0.158, 0.112, 0.070, 0.034].into_iter().enumerate() {
+            let when = t - before + 0.004 * dice.off(1.0) as f64;
+            let mut s = Sound::new(when, 0.08);
+            let a = (0.10 + 0.028 * n as f64) * dice.between(0.75, 1.2) as f64;
+            let up = 1.0 + 0.012 * (n as f64 - 3.0);
+            s.strike(when, &[mode(2_620.0 * up, 0.40 * a, 0.022), mode(4_150.0 * up, 0.50 * a, 0.018), mode(6_700.0 * up, 0.36 * a, 0.012), mode(9_100.0, 0.20 * a, 0.008), mode(330.0, 0.16 * a, 0.018)], 0.000_08, &mut dice);
+            s.burst(when, 3_000.0, 12_000.0, 0.45 * a, 0.000_1, 0.003, dice.bits() as u64);
+            s.lay(&mut out, 1.0, 0.10);
+        }
+        for (when, a) in [(t - 0.021, 0.16), (t, 1.0), (t + 0.017, 0.22)] {
+            let mut s = Sound::new(when, 0.22);
+            let up = 1.0 + 0.055 * k as f64;
+            // The wheel and the pawl are steel, and the plate they sit on rings; the wood below it only knocks.
+            let steel = [(1_870.0, 0.070, 0.070), (2_310.0, 0.130, 0.095), (3_170.0, 0.095, 0.080), (3_920.0, 0.150, 0.072), (4_730.0, 0.090, 0.060), (5_660.0, 0.075, 0.048), (6_840.0, 0.085, 0.040), (8_450.0, 0.060, 0.030), (10_300.0, 0.040, 0.022)];
+            let mut row: Vec<_> = steel.iter().map(|(f, a, ring)| mode(f * up * (1.0 + 0.004 * dice.off(1.0) as f64), a * dice.between(0.7, 1.3) as f64, *ring)).collect();
+            row.extend([mode(1_130.0 * up, 0.17, 0.260), mode(764.0 * up, 0.19, 0.300), mode(418.0 * up, 0.24, 0.200), mode(231.0, 0.24, 0.08), mode(117.0, 0.20, 0.09)]);
+            s.strike(when, &row, 0.000_08, &mut dice);
+            s.burst(when, 2_600.0, 12_000.0, 0.30, 0.000_10, 0.004, dice.bits() as u64);
+            s.lay(&mut out, a * dice.between(0.9, 1.1) as f64, 0.10);
+        }
+    }
+    // The comb is screwed to the same plate, so a few of its teeth hum after each click.
+    for (k, t) in story::CLICKS.iter().chain([&story::LET_GO]).enumerate() {
+        let t = *t as f64;
+        let mut s = Sound::new(t, 1.6);
+        let chord = [[60.0, 64.0, 67.0, 72.0, 76.0, 79.0], [60.0, 65.0, 69.0, 72.0, 77.0, 81.0], [59.0, 65.0, 67.0, 74.0, 79.0, 83.0], [55.0, 62.0, 67.0, 74.0, 79.0, 86.0]][k];
+        let teeth: Vec<_> = chord.iter().map(|n| mode(pitch(*n), 0.060 * dice.between(0.6, 1.2) as f64, 1.5 - 0.012 * (n - 60.0))).collect();
+        s.strike(t, &teeth, 0.000_5, &mut dice);
+        s.close();
+        s.lay(&mut out, if k == 3 { 0.7 } else { 1.0 }, -0.15);
+    }
+    let go = story::LET_GO as f64;
+    for (t, a) in [(go, 0.85), (go + 0.026, 0.26)] {
+        let mut s = Sound::new(t, 0.12);
+        s.strike(t, &[mode(2_840.0, 0.17, 0.026), mode(4_460.0, 0.19, 0.020), mode(7_050.0, 0.13, 0.013), mode(9_600.0, 0.07, 0.009), mode(1_390.0, 0.05, 0.014), mode(290.0, 0.07, 0.022)], 0.000_08, &mut dice);
+        s.burst(t, 3_000.0, 12_000.0, 0.26, 0.000_1, 0.004, dice.bits() as u64);
+        s.lay(&mut out, a, 0.0);
+    }
+    out
+}
+
+/// The works: a row of wheels that tick, one after the other, and a little fan at the end of them that holds the spring
+/// back. It is thin and high, and has no note, for whatever has one could be taken for a voice.
+fn works() -> Track {
+    let mut out = silence();
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(1796);
+    let mut hiss = [Hiss::new(5), Hiss::new(6)];
+    let mut uneven = Drift::new(9, 23.0);
+    let mut thin = [[Biquad::high(2_400.0, 0.7), Biquad::low(6_500.0, 0.6)]; 2];
+    let first = story::LET_GO as f64;
+    let ends = at(37.95);
+    let runs = |t: f64| if t < at(0.0) { 0.25 + 0.75 * rise(first, first + 0.9, t) } else { pace(t).max(0.2) };
+    let mut fan = 0.0f64;
+    let mut g = 0.0;
+    for i in (first * speed) as usize..((ends + 0.2) * speed) as usize {
+        let t = i as f64 / speed;
+        if i % 480 == 0 {
+            g = runs(t) * rise(first, first + 0.10, t) * (1.0 - rise(ends - 0.1, ends + 0.1, t));
+        }
+        fan += 24.0 * g / speed;
+        let y = g * (1.0 + 0.25 * (fan * TAU).sin()) * (1.0 + 0.15 * uneven.next(1)) * 0.030;
+        for ch in 0..2 {
+            out[i][ch] += (through(&mut thin[ch], hiss[ch].next()) * y) as f32;
+        }
+    }
+    // The teeth of the wheels.
+    let mut t = first + 0.13;
+    let mut k = 0;
+    while t < ends {
+        let mut s = Sound::new(t, 0.05);
+        let a = if k % 4 == 0 { 0.115 } else { 0.060 } * dice.between(0.6, 1.25) as f64;
+        s.strike(t, &[mode(2_930.0, a * 0.8, 0.011), mode(4_640.0, a, 0.009), mode(7_260.0, a * 0.8, 0.006), mode(340.0, a * 0.25, 0.012)], 0.000_1, &mut dice);
+        s.lay(&mut out, 1.0, 0.1);
+        t += 0.118 / runs(t) * dice.between(0.95, 1.05) as f64;
+        k += 1;
+    }
+    out
+}
+
+// ---- What stands in the hall with the orchestra ----
+
+/// Sounds that belong to the world inside the globe: as they come straight, and what the hall gets of them.
+pub struct Stage {
+    pub near: Track,
+    pub bus: Track,
+}
+
+impl Stage {
+    fn put(&mut self, s: &Sound, gain: f64, pan: f64, wet: f64) {
+        s.lay(&mut self.near, gain, pan);
+        s.lay(&mut self.bus, gain * wet, 0.0);
+    }
+}
+
+/// When the wheels have made `n` parts of a turn, each a share of `part`.
+fn turned(n: f64) -> f64 {
+    let (mut a, mut b) = (at(3.0), at(story::BRAKE as f64 + story::STOP as f64 + 0.2));
+    for _ in 0..40 {
+        let m = 0.5 * (a + b);
+        if (story::turns(m as f32) as f64) < n { a = m } else { b = m }
+    }
+    0.5 * (a + b)
+}
+
+/// How the engine is heard from shot to shot: how loud, how much of its high tones, from which side, and how much of it
+/// comes back from the hills.
+fn seen(x: f64) -> (f64, f64, f64, f64) {
+    if x < 6.0 {
+        // Down at the wheels, and at the end of it into the dark.
+        (1.0 - 0.25 * rise(5.2, 6.0, x), 4_800.0, -0.15 + 0.10 * (x - 4.0), 0.5)
+    } else if x < 8.0 {
+        // Out of the tunnel, towards us, past us, and away.
+        let near = (-((x - 7.6) / 0.42).powi(2)).exp();
+        (0.42 + 0.75 * near, 2_600.0 + 3_200.0 * near, 0.75 * rise(7.35, 7.85, x), 0.8 - 0.3 * near)
+    } else if x < 10.0 {
+        // Across the valley.
+        (0.26, 1_300.0, -0.35 + 0.3 * (x - 8.0), 1.6)
+    } else {
+        // On the wagon, with the engine ahead.
+        (0.40, 1_500.0, 0.0, 0.6)
+    }
+}
+
+fn train(stage: &mut Stage) {
+    let mut dice = Dice::new(1825);
+    // A puff at every quarter turn, from bar four until the steam is shut off.
+    let first = (story::turns(at(4.0) as f32) as f64 * 4.0).round() as i64;
+    let last = (story::turns(at(story::BRAKE as f64) as f32) as f64 * 4.0).round() as i64;
+    for n in first..last {
+        let t = turned(n as f64 * 0.25);
+        let (loud, high, side, far) = seen(story::place(t as f32) as f64);
+        let strong = [1.0, 0.62, 0.80, 0.58][(n - first) as usize % 4] * dice.between(0.88, 1.12) as f64;
+        let mut s = Sound::new((t - 0.004).max(0.0), 0.30);
+        let seed = dice.bits() as u64;
+        // The chimney is a pipe, and colours what goes up it.
+        s.burst(t - 0.002, 240.0, high * 0.55, 0.60, 0.012, 0.13, seed);
+        s.burst(t - 0.001, 1_100.0, high, 0.40, 0.006, 0.085, seed + 1);
+        s.strike(t, &[mode(118.0, 0.10, 0.10), mode(187.0, 0.06, 0.08)], 0.006, &mut dice);
+        s.close();
+        stage.put(&s, 0.105 * loud * strong, side, far);
+        // The hills across the valley answer.
+        if far > 1.5 {
+            for (late, a) in [(0.41, 0.42), (0.83, 0.20)] {
+                let mut e = Sound::new(t + late, 0.36);
+                e.burst(t + late, 260.0, 900.0, 0.5, 0.030, 0.17, seed + 2);
+                e.close();
+                stage.put(&e, 0.105 * loud * strong * a, -side, far);
+            }
+        }
+    }
+    // The wheels go over the joints of the rails, two and two, every half bar; they go on until the train stands.
+    let first = (story::turns(at(4.0) as f32) as f64 / 1.5).round() as i64;
+    let end = story::turns(at(story::BRAKE as f64 + story::STOP as f64) as f32) as f64;
+    let mut n = first as f64 * 1.5;
+    while n < end - 0.02 {
+        for (more, a) in [(0.0, 1.0), (0.21, 0.72)] {
+            if n + more >= end - 0.01 {
+                continue;
+            }
+            let t = turned(n + more);
+            let x = story::place(t as f32) as f64;
+            let (loud, side) = if x < 6.0 { (0.85, 0.12) } else if x < 8.0 { (seen(x).0 * 0.55, seen(x).2) } else if x < 10.0 { (0.05, -0.2) } else { (1.0 - 0.45 * rise(12.0, 13.2, x), 0.0) };
+            let mut s = Sound::new(t, 0.25);
+            let own = dice.between(0.94, 1.06) as f64;
+            s.strike(t, &[mode(143.0 * own, 0.50, 0.075), mode(262.0 * own, 0.30, 0.055), mode(517.0 * own, 0.17, 0.036), mode(1_180.0 * own, 0.10, 0.024), mode(2_240.0 * own, 0.05, 0.015)], 0.000_9, &mut dice);
+            s.burst(t, 300.0, 2_400.0, 0.16, 0.001, 0.016, dice.bits() as u64);
+            s.close();
+            stage.put(&s, 0.13 * loud * a * dice.between(0.85, 1.15) as f64, side, 0.7);
+        }
+        n += 1.5;
+    }
+}
+
+/// A whistle of three pipes, blown at `t` for `long` seconds. The steam lifts the tone into its pitch and lets it sink.
+fn whistle(t: f64, long: f64, keys: [f64; 3], roof: f64, seed: u64) -> Sound {
+    let speed = SPEED as f64;
+    let mut s = Sound::new(t, long + 0.5);
+    let mut dice = Dice::new(seed);
+    let mut hiss = Hiss::new(seed + 1);
+    let mut shake = Drift::new(seed + 2, 7.0);
+    let mut phase = [dice.unit() as f64, dice.unit() as f64, dice.unit() as f64];
+    let mut pipes = keys.map(|k| Biquad::band(pitch(k), 14.0));
+    let mut air = Biquad::band(2_400.0, 0.8);
+    let mut top = [Biquad::low(roof, 0.6), Biquad::low(roof * 1.3, 0.6)];
+    let late = [0.0, 0.018, 0.032];
+    for (i, o) in s.at.iter_mut().enumerate() {
+        let u = i as f64 / speed;
+        let bend = -0.9 * (-u / 0.055).exp() - 1.5 * rise(long - 0.04, long + 0.30, u) + 0.05 * shake.next(1);
+        let n = hiss.next();
+        let mut x = 0.0;
+        for k in 0..3 {
+            let e = rise(late[k], late[k] + 0.07, u) * (1.0 - rise(long - 0.05, long + 0.22, u)).powf(1.3);
+            phase[k] += pitch(keys[k] + bend * (1.0 - 0.12 * k as f64)) / speed;
+            let a = phase[k] * TAU;
+            x += e * [0.40, 0.36, 0.30][k] * (a.sin() + 0.30 * (2.0 * a + 0.4).sin() + 0.13 * (3.0 * a + 1.1).sin() + 0.05 * (4.0 * a).sin());
+            x += e * pipes[k].next(n) * 0.9;
+        }
+        let e = rise(0.0, 0.03, u) * (1.0 - rise(long - 0.02, long + 0.18, u));
+        x += air.next(n) * 0.045 * e;
+        *o = through(&mut top, x);
+    }
+    s.close();
+    s
+}
+
+/// Everything that is in the hall besides the players.
+pub fn stage() -> Stage {
+    let mut stage = Stage { near: silence(), bus: silence() };
+    let mut dice = Dice::new(1857);
+    train(&mut stage);
+    // It comes out of the tunnel, and whistles in the harmony that stands there.
+    let t = at(story::TUNNEL as f64);
+    stage.put(&whistle(t + 0.01, 0.78, [72.0, 77.0, 81.0], 5_200.0, 61), 0.070, 0.05, 1.5);
+    stage.put(&whistle(t + 1.02, 0.34, [72.0, 77.0, 81.0], 4_600.0, 62), 0.050, 0.10, 1.5);
+    // The brakes take hold, and as it stands the steam goes out under the wheels.
+    let (a, b) = (at(12.55), at(13.2));
+    let mut s = Sound::new(a, b - a + 1.2);
+    let mut hiss = Hiss::new(63);
+    let mut shoes = [Biquad::band(2_350.0, 5.0), Biquad::band(3_620.0, 6.0)];
+    let mut steam = [Biquad::high(1_500.0, 0.6), Biquad::low(6_500.0, 0.6)];
+    for (i, o) in s.at.iter_mut().enumerate() {
+        let t = a + i as f64 / SPEED as f64;
+        let n = hiss.next();
+        let e = rise(a, a + 0.5, t) * (1.0 - rise(b - 0.10, b + 0.05, t));
+        let out = rise(b, b + 0.03, t) * (-(t - b).max(0.0) / 0.22).exp();
+        *o = (shoes[0].next(n) + 0.6 * shoes[1].next(n)) * 0.22 * e + through(&mut steam, n) * 0.10 * out;
+    }
+    s.close();
+    stage.put(&s, 0.06, 0.1, 0.7);
+    // The first lamp: a tap is turned, the gas catches with a soft thump, and its glass rings.
+    let t = at(story::FIRST_LAMP as f64);
+    let mut s = Sound::new(t - 0.20, 1.6);
+    s.strike(t - 0.17, &[mode(2_900.0, 0.05, 0.02), mode(1_480.0, 0.05, 0.025), mode(530.0, 0.05, 0.03)], 0.000_3, &mut dice);
+    s.burst(t - 0.13, 2_800.0, 8_500.0, 0.018, 0.05, 0.16, 64);
+    s.strike(t, &[mode(92.0, 0.36, 0.13), mode(151.0, 0.20, 0.09)], 0.005, &mut dice);
+    s.burst(t, 120.0, 900.0, 0.42, 0.007, 0.085, 65);
+    s.strike(t + 0.012, &[mode(pitch(93.0), 0.050, 0.7), mode(pitch(93.0) * 2.31, 0.024, 0.35), mode(pitch(93.0) * 4.2, 0.010, 0.16)], 0.001, &mut dice);
+    s.close();
+    stage.put(&s, 0.17, -0.25, 1.2);
+    // Skates: a blade is set down with a tick, cuts the ice in tiny cracks, and lets go. One foot, then the other.
+    let mut side = -1.0;
+    for k in 0..8 {
+        let x = 16.0 + k as f64 * 0.25;
+        let (a, b) = (at(x + 0.02), at(x + 0.22));
+        let mut s = Sound::new(a, b - a + 0.1);
+        s.strike(a, &[mode(4_100.0, 0.10, 0.012), mode(6_900.0, 0.08, 0.008), mode(1_900.0, 0.05, 0.016)], 0.000_2, &mut dice);
+        let mut t = a + 0.015;
+        while t < b {
+            let u = (t - a) / (b - a);
+            let e = (u * 3.1416).sin().powf(0.7) * (1.0 - 0.5 * u);
+            let f = 3_300.0 + 2_600.0 * u;
+            s.burst(t, f, f * 2.0, 0.11 * e * dice.between(0.2, 1.0) as f64, 0.000_2, 0.004, dice.bits() as u64);
+            t += wait(&mut dice, 420.0);
+        }
+        s.close();
+        let near = 0.7 + 0.3 * (k as f64 * 0.9).sin();
+        stage.put(&s, 0.16 * near, side * (0.2 + 0.08 * k as f64), 0.6);
+        side = -side;
+    }
+    // The bell is heavy, and the oak that it hangs from says so at each swing.
+    for (x, long, a) in [(25.35, 0.50, 0.40), (25.88, 0.46, 0.60), (26.36, 0.42, 0.85), (26.74, 0.34, 1.0)] {
+        let from = at(x);
+        let mut s = Sound::new(from, long + 0.2);
+        let mut t = from;
+        while t < from + long {
+            let u = (t - from) / long;
+            // The wood sticks and slips, slowly, quicker, and slowly again.
+            let rate = 26.0 + 74.0 * (u * 3.1416).sin() + 10.0 * dice.off(1.0) as f64;
+            let e = (u * 3.1416).sin().powf(0.6) * dice.between(0.6, 1.0) as f64;
+            s.strike(t, &[mode(262.0 + 26.0 * u, 0.20 * e, 0.030), mode(431.0 + 40.0 * u, 0.24 * e, 0.026), mode(688.0, 0.16 * e, 0.020), mode(1_130.0, 0.08 * e, 0.014), mode(1_840.0, 0.04 * e, 0.009)], 0.000_4, &mut dice);
+            t += 1.0 / rate;
+        }
+        s.close();
+        stage.put(&s, 0.10 * a, 0.12, 1.4);
+    }
+    // The blow of the first stroke shakes the snow from every roof, and it comes down for a while.
+    let t = at(story::STROKES[0] as f64);
+    let mut s = Sound::new(t, 5.0);
+    let mut hiss = Hiss::new(66);
+    let mut soft = [Biquad::high(2_400.0, 0.6), Biquad::low(9_000.0, 0.6)];
+    let mut fall = Drift::new(67, 6.0);
+    for (i, o) in s.at.iter_mut().enumerate() {
+        let u = i as f64 / SPEED as f64;
+        let e = rise(0.10, 0.75, u) * (-(u - 0.75).max(0.0) / 1.1).exp() * (1.0 - rise(4.0, 5.0, u));
+        *o = through(&mut soft, hiss.next()) * e * (1.0 + 0.30 * fall.next(1)) * 0.10;
+    }
+    let mut g = t + 0.35;
+    while g < t + 4.0 {
+        let a = 0.05 * (-(g - t) / 1.6).exp() * dice.between(0.2, 1.0) as f64;
+        s.burst(g, 300.0, 1_700.0, a, 0.004, 0.030, dice.bits() as u64);
+        g += wait(&mut dice, 38.0);
+    }
+    s.close();
+    stage.put(&s, 0.40, 0.0, 0.8);
+    // The lanterns: thin paper that fills and shivers, and under each a small flame.
+    let (a, b) = (at(story::RISE as f64), at(story::TOUCH as f64));
+    let mut s = Sound::new(a - 0.4, b - a + 0.4);
+    let mut n = [Pink::new(68), Pink::new(69)];
+    let mut flame = [Biquad::high(70.0, 0.7), Biquad::low(340.0, 0.6)];
+    let mut flap = Drift::new(70, 9.0);
+    for (i, o) in s.at.iter_mut().enumerate() {
+        let t = a - 0.4 + i as f64 / SPEED as f64;
+        *o = through(&mut flame, n[0].next()) * 0.24 * rise(a - 0.4, a + 0.6, t) * db(3.0 * flap.next(1));
+    }
+    let mut t = a - 0.35;
+    while t < b {
+        let near = (1.0 - rise(a, a + 3.0, t)) * 0.8 + 0.2 + 0.6 * rise(b - 1.6, b, t);
+        let f = 1_300.0 * (dice.between(0.0, 1.35) as f64).exp();
+        s.burst(t, f, f * 1.8, 0.15 * near * dice.between(0.1, 1.0) as f64, 0.001_2, 0.010, dice.bits() as u64);
+        t += wait(&mut dice, 46.0);
+    }
+    s.close();
+    stage.put(&s, 0.18, 0.0, 0.5);
+    stage
+}
+
+// ---- The room and the night ----
+
+/// The flames, a little to the right: a low, uneven sound without any beat, and the quiet of the room.
+fn fire() -> Track {
+    let mut out = silence();
+    let mut near = Pink::new(101);
+    let mut sides = [Pink::new(102), Pink::new(103)];
+    let mut tone = [Pink::new(104), Pink::new(105)];
+    let mut low = [[Biquad::high(46.0, 0.7), Biquad::high(38.0, 0.6), Biquad::low(170.0, 0.5), Biquad::low(520.0, 0.55)]; 2];
+    let mut tongues = [[Biquad::high(700.0, 0.5), Biquad::low(5_200.0, 0.5)]; 2];
+    let mut quiet = [[Biquad::high(90.0, 0.6), Biquad::low(1_500.0, 0.5)]; 2];
+    let mut lap = [Drift::new(7, 3.1), Drift::new(8, 7.3), Drift::new(9, 0.5)];
+    // They flap, faster than anybody breathes.
+    let mut flap = Drift::new(10, 12.0);
+    let (mut a, mut b) = (0.7, 0.7);
+    let (mut f0, mut f1) = (0.0, 0.0);
+    let mut way = [0.0f64; 14];
+    for i in 0..out.len() {
+        if i % 32 == 0 {
+            a = b;
+            b = db(2.4 * lap[0].next(32) + 3.0 * lap[1].next(32) + 1.4 * lap[2].next(32)) * 0.56;
+            f0 = f1;
+            f1 = db(-6.0 + 9.0 * flap.next(32)) * b;
+        }
+        let e = a + (b - a) * (i % 32) as f64 / 32.0;
+        let now = near.next();
+        let then = std::mem::replace(&mut way[i % 14], now);
+        for ch in 0..2 {
+            let x = 0.85 * if ch == 0 { then } else { now } + 0.50 * sides[ch].next();
+            let roar = through(&mut low[ch], x) * e;
+            let flame = through(&mut tongues[ch], x) * (f0 + (f1 - f0) * (i % 32) as f64 / 32.0);
+            let still = through(&mut quiet[ch], tone[ch].next());
+            out[i][ch] = ((roar + 0.10 * flame) * if ch == 0 { 0.78 } else { 1.0 } + 0.09 * still) as f32;
+        }
+    }
+    let mut dice = Dice::new(106);
+    let mut gust = Drift::new(107, 1.1);
+    // How many a second, how loud from and to, how much of a knot.
+    for (rate, soft, loud, knot) in [(17.0, -46.0, -30.0, 0.1), (2.2, -34.0, -21.0, 0.5), (0.55, -22.0, -13.0, 1.0)] {
+        let mut t = 0.15;
+        loop {
+            t += wait(&mut dice, rate * db(14.0 * gust.next(SPEED / 12)));
+            if t >= story::LENGTH as f64 - 0.2 {
+                break;
+            }
+            let u = dice.unit() as f64;
+            crack(&mut out, t, db(soft + (loud - soft) * u * u), knot, &mut dice);
+        }
+    }
+    out
+}
+
+/// Wood that snaps. Its fibres tear one after the other within a few milliseconds, each with a tiny burst of noise that
+/// has a colour of its own; `knot` says how many there are, and how much of the log one hears.
+fn crack(out: &mut Track, t: f64, height: f64, knot: f64, dice: &mut Dice) {
+    let mut s = Sound::new(t, 0.14);
+    let mut at = t;
+    let mut a = 1.0;
+    for _ in 0..1 + dice.bits() % (1 + (2.5 * knot) as u32) {
+        let f = 1_050.0 * (dice.between(0.0, 2.15) as f64).exp();
+        let long = 0.000_6 * (dice.between(0.0, 2.3) as f64).exp() * (1.0 + 1.2 * knot);
+        s.burst(at, f * 0.62, f * 1.6, a, 0.000_06, long, dice.bits() as u64);
+        at += dice.between(0.000_5, 0.003) as f64;
+        a = dice.between(0.22, 0.95) as f64;
+    }
+    // What the log and the bricks give back is dull and short.
+    s.burst(t, 420.0, 1_700.0, 0.34 * knot, 0.000_25, 0.011, dice.bits() as u64);
+    s.around(out, height, 0.52 + dice.off(0.26) as f64);
+}
+
+/// A sound that stands somewhere in the small room.
+fn indoors(x: &Track, place: [f64; 3]) -> Track {
+    room(x, place, true)
+}
+
+/// The same, or only what the walls make of it. The sound itself must not be there twice, a moment apart: that would
+/// carve every second tone out of it.
+fn room(x: &Track, place: [f64; 3], itself: bool) -> Track {
+    let one: Vec<f64> = x.iter().map(|s| (s[0] + s[1]) as f64 * 0.5).collect();
+    let mut clap = hall::near(&ROOM, place[0], place[1], place[2]);
+    if !itself {
+        // It comes 40 samples after the start, and the nearest wall a good while later.
+        for (i, o) in clap.iter_mut().enumerate().take(76) {
+            let e = rise(52.0, 76.0, i as f64);
+            *o = [o[0] * e, o[1] * e];
+        }
+    }
+    let far = hall::far(&ROOM);
+    if clap.len() < far.len() {
+        clap.resize(far.len(), [0.0; 2]);
+    }
+    for (o, f) in clap.iter_mut().zip(&far) {
+        *o = [o[0] + f[0], o[1] + f[1]];
+    }
+    let mut out: Track = answered(&one, &clap).iter().take(x.len()).map(|s| [s[0] as f32, s[1] as f32]).collect();
+    out.resize(x.len(), [0.0; 2]);
+    out
+}
+
+/// Air that moves over snow, wide and low, without any gust that could be taken for a breath.
+fn wind() -> Track {
+    let mut out = silence();
+    let mut own = [Pink::new(201), Pink::new(202)];
+    let mut both = Pink::new(203);
+    let mut shape = [[Biquad::high(170.0, 0.6), Biquad::high(190.0, 0.7), Biquad::low(520.0, 0.6), Biquad::low(1_100.0, 0.6)]; 2];
+    let mut edge = [Biquad::band(610.0, 3.0), Biquad::band(655.0, 3.0)];
+    let mut fine = [[Biquad::high(4_800.0, 0.6), Biquad::low(10_500.0, 0.6)]; 2];
+    let mut hiss = [Hiss::new(204), Hiss::new(205)];
+    let mut gust = [Drift::new(206, 0.45), Drift::new(207, 0.45), Drift::new(208, 0.6)];
+    let mut g = [1.0; 3];
+    let from = (at(35.0) * SPEED as f64) as usize;
+    for i in from..out.len() {
+        if i % 32 == 0 {
+            for k in 0..3 {
+                g[k] = 1.0 + 0.22 * gust[k].next(32);
+            }
+        }
+        let m = both.next();
+        for ch in 0..2 {
+            let x = 0.55 * m + 0.8 * own[ch].next();
+            out[i][ch] = (through(&mut shape[ch], x) * g[ch] + edge[ch].next(x) * 0.10 * g[2] + through(&mut fine[ch], hiss[ch].next()) * 0.010) as f32;
+        }
+    }
+    out
+}
+
+/// How long the ring takes to open, in seconds.
+const OPENS: f64 = 1.2;
+
+/// A ring of glass that opens from one point. Each of `keys`, a key with its strength and how much later than the first
+/// it sets in, is a pair of pure tones a hair apart; they swell while the ring grows, go from the middle out to both
+/// sides, and then die away in `long` seconds. The higher modes of the glass are weaker, and gone sooner.
+pub fn bloom(out: &mut Track, from: f64, opens: f64, long: f64, keys: &[(f64, f64, f64)], seed: u64) {
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(seed);
+    let first = (from * speed) as usize;
+    for (key, level, late) in keys {
+        for (n, a, stays) in [(1.0, 1.0, 1.0), (2.32, 0.11, 0.50), (4.25, 0.030, 0.28)] {
+            for side in [-1.0, 1.0] {
+                let f = pitch(*key) * n + side * dice.between(0.16, 0.30) as f64 * n;
+                let ring = long * stays;
+                let mut turn = dice.unit() as f64;
+                let ends = (((from + opens + ring * 1.2) * speed) as usize).min(out.len());
+                let heights = |i: usize| {
+                    let u = i as f64 / speed - from - late * opens;
+                    let x = rise(0.0, opens, u);
+                    let e = level * a * x * (-6.9 * (u - opens * 0.75).max(0.0) / ring).exp();
+                    let to = (1.0 + side * 0.82 * x) * 0.785_398;
+                    [e * to.cos(), e * to.sin()]
+                };
+                let mut now = heights(first);
+                let mut i = first;
+                while i + 64 <= ends {
+                    let next = heights(i + 64);
+                    for k in 0..64 {
+                        turn += f / speed;
+                        let y = (turn * TAU).sin();
+                        let x = k as f64 / 64.0;
+                        out[i + k][0] += (y * (now[0] + (next[0] - now[0]) * x)) as f32;
+                        out[i + k][1] += (y * (now[1] + (next[1] - now[1]) * x)) as f32;
+                    }
+                    turn -= turn.floor();
+                    now = next;
+                    i += 64;
+                }
+            }
+        }
+    }
+}
+
+/// Where the lantern has touched it, the frost on the glass melts away in feathers: a crackle of the finest ice, that runs
+/// outward from one point and is soon gone.
+fn frost(out: &mut Track, touch: f64) {
+    let mut dice = Dice::new(1903);
+    let mut t = touch + 0.05;
+    while t < touch + 1.75 {
+        let u = (t - touch) / 1.75;
+        let e = (rise(0.0, 0.18, u) * (1.0 - rise(0.35, 1.0, u))).max(0.02);
+        let f = 3_600.0 * (dice.between(0.0, 1.05) as f64).exp();
+        let a = 0.005 * db(dice.between(-16.0, 0.0) as f64) * e;
+        let mut s = Sound::new(t, 0.10);
+        s.strike(t, &[mode(f, a, dice.between(0.012, 0.055) as f64), mode(f * 1.47, a * 0.6, 0.012), mode(f * 2.09, a * 0.4, 0.008)], 0.000_12, &mut dice);
+        s.around(out, 1.0, (dice.off(1.0) as f64) * (0.15 + 0.85 * u));
+        t += wait(&mut dice, 16.0 + 110.0 * e);
+    }
+}
+
+/// A sound that hangs in the hall: with as much around it as `share` says, against its own strength.
+pub fn halled(x: &Track, share: f64) -> Track {
+    let one: Vec<f64> = x.iter().map(|s| (s[0] + s[1]) as f64 * 0.5).collect();
+    let wet = answered(&one, &hall::far(&HALL));
+    let sum: f64 = x.iter().map(|s| (s[0] * s[0] + s[1] * s[1]) as f64).sum();
+    let all: f64 = wet.iter().map(|s| s[0] * s[0] + s[1] * s[1]).sum();
+    let g = share * (sum / all.max(1e-12)).sqrt();
+    x.iter().zip(&wet).map(|(a, b)| [a[0] + (b[0] * g) as f32, a[1] + (b[1] * g) as f32]).collect()
+}
+
+/// No hall is ever quite silent. What is left when nobody plays is low and wide, and one only notices if it is not there.
+fn air(touch: f64) -> Track {
+    let mut out = silence();
+    let mut own = [Pink::new(301), Pink::new(302)];
+    let mut both = Pink::new(303);
+    let mut soft = [[Biquad::high(32.0, 0.7), Biquad::low(260.0, 0.5), Biquad::low(1_400.0, 0.5)]; 2];
+    let from = 0;
+    let ends = ((touch + 3.4) * SPEED as f64) as usize;
+    let mut e = 0.0;
+    for i in from..ends.min(out.len()) {
+        if i % 32 == 0 {
+            let t = i as f64 / SPEED as f64;
+            e = 0.004_6 * (1.3 - 0.3 * rise(at(1.0), at(4.0), t)) * (1.0 - rise(touch + 1.4, touch + 3.4, t));
+        }
+        let m = both.next();
+        for ch in 0..2 {
+            out[i][ch] = (through(&mut soft[ch], 0.6 * m + 0.8 * own[ch].next()) * e) as f32;
+        }
+    }
+    out
+}
+
+/// What does not go through the hall. `near` is the box as it is heard across a table.
+pub fn rooms(near: &Track) -> Stems {
+    let touch = at(story::TOUCH as f64);
+    let glass = at(story::GLASS as f64);
+    let pane = at(story::PANE as f64);
+    let mut dice = Dice::new(1900);
+    // The lantern meets the sky: paper and a hoop of wire, so one hardly hears them touch. But from there a ring of clear
+    // glass opens, and the tone opens with it, out of what the hall still holds. It is one note, the fifth of the chord
+    // that has just gone and the key of the box that is about to play.
+    let mut sky = silence();
+    let mut s = Sound::new(touch, 0.30);
+    s.strike(touch, &[mode(pitch(84.0) * 2.32, 0.05, 0.16), mode(pitch(84.0) * 4.25, 0.05, 0.10), mode(5_230.0, 0.03, 0.05)], 0.001_0, &mut dice);
+    s.around(&mut sky, 0.30, 0.0);
+    bloom(&mut sky, touch + 0.05, OPENS, 5.0, &[(72.0, 0.040, 0.05), (79.0, 0.014, 0.2), (84.0, 0.028, 0.0)], 1901);
+    frost(&mut sky, touch);
+    let mut sky = halled(&sky, 0.40);
+    // The room: a fire to the right, and the box on the table before it.
+    let inside = |t: f64| 1.0 - rise(pane - 0.35, pane + 0.55, t);
+    let open = |t: f64| 1.0 - rise(at(1.5), at(3.6), t);
+    let mut last = silence();
+    add(&mut last, near, |t| rise(glass - 1.0, glass - 0.9, t));
+    // The hall lets go of it only little by little.
+    let mut first = silence();
+    add(&mut first, &last, |t| 1.0 - rise(glass + 0.5, glass + 4.6, t));
+    let echo = halled(&first, 0.95);
+    let mut clicks = key();
+    let small = works();
+    // Until the first note there is only the clockwork to hear, coming up to speed.
+    add(&mut clicks, &small, |t| db(-17.0 - 9.0 * rise(at(0.0) - 0.20, at(0.0) + 0.6, t)) * (1.0 - rise(at(3.0), at(4.4), t)));
+    let mut table = indoors(&last, [-0.15, 1.35, 0.95]);
+    for ((o, e), f) in table.iter_mut().zip(&echo).zip(&first) {
+        *o = [o[0] + (e[0] - f[0]) * 0.6, o[1] + (e[1] - f[1]) * 0.6];
+    }
+    add(&mut table, &indoors(&small, [-0.15, 1.35, 0.95]), |t| db(-23.0) * rise(glass - 0.6, glass, t));
+    // Through the window all that is left is dull, and what is outside comes in its place.
+    let out = |t: f64| rise(pane - 0.10, pane + 0.70, t);
+    let table = scaled(&muffle(&table, |t| 18_000.0 * (-2.65 * out(t)).exp()), |t| 0.47 * (1.0 - 0.36 * out(t)) * (0.54 + 0.46 * rise(glass + 0.6, glass + 5.0, t)));
+    let hearth = fire();
+    let mut hearth = scaled(&muffle(&hearth, |t| 16_000.0 * (-3.6 * out(t)).exp()), |t| 0.034 * (open(t) * 2.9 + rise(glass - 0.5, glass + 1.2, t) * (0.30 + 0.70 * inside(t)) * 2.0));
+    add(&mut hearth, &clicks, |_| 0.20);
+    add(&mut hearth, &room(&clicks, [0.10, 0.95, 1.0], false), |_| 1.80);
+    // A little of it goes out of the door, to where they are waiting.
+    let echo = halled(&clicks, 0.6);
+    for ((o, e), c) in hearth.iter_mut().zip(&echo).zip(&clicks) {
+        *o = [o[0] + (e[0] - c[0]) * 0.80, o[1] + (e[1] - c[1]) * 0.80];
+    }
+    let mut night = scaled(&wind(), |t| (0.095 - 0.040 * rise(at(36.6), at(38.0), t)) * rise(pane - 0.4, pane + 2.6, t));
+    // Somewhere the hour is struck, and the train is on its way home.
+    let mut far = silence();
+    for (x, level) in [(36.5, 0.7), (37.22, 0.8), (37.80, 0.7)] {
+        let s = ring::tower(at(x), 72.0, 0.02 * level, 6.0, &mut dice);
+        s.lay(&mut far, 1.0, -0.55);
+    }
+    let t = at(37.0) + 1.62;
+    for (more, long, a) in [(0.0, 0.95, 1.0), (1.30, 0.42, 0.75)] {
+        whistle(t + more, long, [67.0, 72.0, 76.0], 1_500.0, 71).lay(&mut far, 0.006 * a, 0.55);
+        whistle(t + more + 0.52, long, [67.0, 72.0, 76.0], 900.0, 71).lay(&mut far, 0.0025 * a, -0.2);
+    }
+    // The box holds its last long note as we go through the pane. The frame gives a little, and the glass hums the fifth.
+    let mut s = Sound::new(pane - 0.02, 0.5);
+    s.strike(pane - 0.02, &[mode(92.0, 0.6, 0.16), mode(147.0, 0.4, 0.13), mode(233.0, 0.25, 0.10)], 0.012, &mut dice);
+    s.close();
+    s.around(&mut sky, 0.012, 0.0);
+    bloom(&mut sky, pane - 0.10, 0.50, 1.8, &[(91.0, 0.003_2, 0.0), (79.0, 0.002_4, 0.0)], 1902);
+    let far = shaped(&far, &[Biquad::low(1_500.0, 0.6), Biquad::low(2_400.0, 0.6)]);
+    add(&mut night, &far, |_| 1.0);
+    vec![("glass".to_string(), sky), ("last box".to_string(), table), ("room".to_string(), hearth), ("night".to_string(), night), ("air".to_string(), air(touch))]
+}
+
+/// What the small room gives back of the box while we are among its teeth.
+pub fn cosy(x: &Track) -> Track {
+    room(x, [0.0, 1.1, 0.95], false)
+}

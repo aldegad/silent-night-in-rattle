@@ -1,0 +1,381 @@
+//! The kernels that are new in the second film: things that stand about, light and sound on a disk, the cylinder.
+
+use crate::before::{Ball, Tree, LEAF, NOTHING};
+use crate::{ray, same, sealed, thicket, three};
+use kernels::{drum, half, small, sound, tree, upper, window};
+use maths::{v3, Dice, Pose, V3};
+use std::simd::f32x8;
+use std::time::Instant;
+
+/// Which pictures may lend: just as one would pick them one by one.
+pub fn windows() -> u64 {
+    let (mut wrong, mut all) = (0u64, 0);
+    for first in 0..12usize {
+        for end in 0..24usize {
+            for here in 0..26usize {
+                for reach in 0..9usize {
+                    let (from, to) = window::span(here, first, end, reach);
+                    let inside = here >= first && here < end;
+                    for i in 0..40 {
+                        let may = inside && i >= first && i < end && i + reach >= here && i <= here + reach;
+                        if may != (i >= from && i < to) {
+                            wrong += 1;
+                        }
+                        all += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("window: {wrong} of {all} pictures wrong");
+    wrong
+}
+
+pub fn halves() -> u64 {
+    let mut wrong = 0u64;
+    for h in 0..=u16::MAX {
+        let x = half::unpack(h);
+        let finite = h % 0x8000 < 0x7c00;
+        if !x.is_finite() || finite && half::again(h) != h {
+            wrong += 1;
+        }
+        // What it stands for, by the book: digits times a power of two.
+        let (e, m) = ((h >> 10) % 32, (h % 1024) as f64);
+        let size = if e == 0 { m * 0.5f64.powi(24) } else { (1024.0 + m) * 2.0f64.powi(e as i32 - 25) };
+        if finite && (x as f64 != if h >= 0x8000 { -size } else { size } || x.is_sign_negative() != (h >= 0x8000)) {
+            wrong += 1;
+        }
+    }
+    // No neighbour is nearer than the one that was picked.
+    let mut dice = Dice::new(9);
+    for _ in 0..20_000_000u32 {
+        let x = f32::from_bits((dice.unit() * 65_536.0) as u32 * 65_536 + (dice.unit() * 65_536.0) as u32);
+        let h = half::pack(x);
+        if x.is_nan() {
+            wrong += (h != 0) as u64;
+            continue;
+        }
+        let off = |h: u16| (half::unpack(h) as f64 - (x as f64).max(-65_504.0).min(65_504.0)).abs();
+        let own = off(h);
+        if h % 0x8000 > 0 && off(h - 1) < own || h % 0x8000 < 0x7bff && off(h + 1) < own || h % 0x8000 >= 0x7c00 {
+            wrong += 1;
+        }
+    }
+    println!("half: {wrong} wrong of 65536 patterns and 20000000 numbers; inf, -inf, NaN: {:x} {:x} {:x}",
+        half::pack(f32::INFINITY), half::pack(f32::NEG_INFINITY), half::pack(f32::NAN));
+    let light: Vec<f32> = (0..6_220_800).map(|_| dice.unit() * dice.unit() * 4.0).collect();
+    let mut packed = Vec::with_capacity(light.len());
+    let start = Instant::now();
+    for x in &light {
+        packed.push(half::pack(*x));
+    }
+    let there = start.elapsed().as_secs_f64();
+    let mut sum = 0.0;
+    for h in &packed {
+        sum += half::unpack(*h);
+    }
+    println!("half: a picture there in {:.1} ms, back in {:.1} ms ({sum:.0})", there * 1e3, start.elapsed().as_secs_f64() * 1e3 - there * 1e3);
+    wrong
+}
+
+/// What a reader of the file makes of three bytes.
+fn heard(b: [u8; 3]) -> i32 {
+    i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8
+}
+
+pub fn samples() -> u64 {
+    let mut wrong = (sound::sample(f64::NAN) != [0; 3]) as u64;
+    for n in -8_388_608..=8_388_607i32 {
+        wrong += (heard(sound::sample(n as f64)) != n) as u64;
+        wrong += (heard(sound::sample(n as f64 + 0.49)) != n) as u64;
+    }
+    for x in [8_388_607.6, 8_388_608.0, 1e7, 3e9, 1e300, f64::INFINITY] {
+        wrong += (heard(sound::sample(x)) != 8_388_607) as u64;
+        wrong += (heard(sound::sample(-x - 1.0)) != -8_388_608) as u64;
+    }
+    println!("sound: {wrong} samples wrong; NaN is {}", heard(sound::sample(f64::NAN)));
+    wrong
+}
+
+/// Lists written down and read back: each has to come back the same. From bytes that were damaged, cut short or made up
+/// any answer will do, but there has to be one.
+pub fn written() -> u64 {
+    let mut dice = Dice::new(21);
+    let steps = [0usize, 1, 2, 3, 4, 7, 40, 333, usize::MAX - 1, usize::MAX];
+    let (mut wrong, mut numbers, mut bytes, mut none, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let lists = 20_000;
+    for j in 0..lists {
+        let len = (dice.unit() * dice.unit() * 700.0) as usize;
+        let (near, wide) = if j % 2 == 0 {
+            (4, 4 * (1 + (dice.unit() * 50.0) as usize))
+        } else {
+            (steps[(dice.unit() * 10.0) as usize % 10], steps[(dice.unit() * 10.0) as usize % 10])
+        };
+        let rough = (dice.unit() * 17.0) as u32;
+        let (mut at, mut now) = (Vec::with_capacity(len), dice.unit() * 65_535.0);
+        for i in 0..len {
+            let any = (dice.unit() * 65_536.0) as u32;
+            now = (now + (dice.unit() - 0.5) * 2.0f32.powi(rough as i32)).max(0.0).min(65_535.0);
+            at.push(match j % 5 {
+                0 => any as u16,
+                1 => now as u16,
+                2 => if any % 61 == 0 { 0xffff } else { 0 },
+                3 => (i as u32 * rough * 100) as u16,
+                _ => (any >> rough.min(15)) as u16,
+            });
+        }
+        let raw = small::press(&at, near, wide);
+        if small::swell(&raw, len, near, wide).as_ref() != Some(&at) || small::again(&at, near, wide).as_ref() != Some(&at) {
+            wrong += 1;
+        }
+        numbers += len as u64;
+        bytes += raw.len() as u64;
+        // One bit turned round, the end cut off, and nonsense.
+        let mut hurt = raw.clone();
+        let k = (dice.unit() * raw.len() as f32) as usize % raw.len();
+        hurt[k] ^= 1u8 << ((dice.unit() * 8.0) as u32 % 8);
+        let nonsense: Vec<u8> = (0..50).map(|_| (dice.unit() * 256.0) as u8).collect();
+        for (from, len) in [(&hurt[..], len), (&raw[..k], len), (&raw[..], len + 99), (&nonsense[..], len), (&[], len + 1)] {
+            match small::swell(from, len, near, wide) {
+                None => none += 1,
+                Some(b) => {
+                    other += (b != at) as u64;
+                    wrong += (b.len() != len) as u64;
+                }
+            }
+        }
+    }
+    println!("small: {wrong} wrong of {lists} lists with {numbers} numbers, {bytes} bytes; of {} damaged ones {none} were noticed, {other} gave other numbers", lists * 5);
+    wrong
+}
+
+pub fn cylinder() -> u64 {
+    let pin = |at: u32, tooth: u32| drum::Pin { at, tooth };
+    let fine = vec![pin(0, 0), pin(0, 1), pin(4, 0), pin(9, 2), pin(9, 1)];
+    let sealed = |pins: &[drum::Pin], teeth: usize, turn: u32, rest: u32| drum::Drum::seal(pins.to_vec(), teeth, turn, rest).is_some();
+    let rows = [
+        ("as it should be", sealed(&fine, 3, 12, 3), true),
+        ("no pins", sealed(&[], 0, 0, 0), true),
+        ("a tooth that isn't there", sealed(&fine, 2, 12, 3), false),
+        ("a pin after the turn's end", sealed(&fine, 3, 9, 3), false),
+        ("a tooth that hasn't rested", sealed(&fine, 3, 12, 5), false),
+        ("one that hasn't when it comes round", sealed(&fine, 3, 12, 4), false),
+        ("one before its time", sealed(&[pin(3, 0), pin(2, 1)], 3, 12, 0), false),
+        ("one tooth twice at once", sealed(&[pin(3, 0), pin(3, 0)], 3, 12, 1), false),
+    ];
+    let wrong = rows.iter().filter(|r| r.1 != r.2).count();
+    for r in rows.iter().filter(|r| r.1 != r.2) {
+        println!("cylinder: {}: {}", r.0, r.1);
+    }
+    println!("cylinder: {wrong} of {} wrong", rows.len());
+    wrong as u64
+}
+
+/// Triangles as long as they are wide, and balls, within one of the middle.
+fn lumps(tris: usize, balls: usize, size: f32) -> (Vec<[V3; 3]>, Vec<Ball>) {
+    let mut dice = Dice::new(tris as u64);
+    let mut some = |far: f32| v3(dice.off(far), dice.off(far), dice.off(far));
+    let tris = (0..tris).map(|_| { let c = some(0.8); [c, c + some(1.0).unit() * size, c + some(1.0).unit() * size] }).collect();
+    (tris, (0..balls).map(|_| Ball { at: some(0.8), r: size * 0.4 }).collect())
+}
+
+/// How far off a ray from `o` along `d` meets something, and how clearly: below nought it misses. This is worked out in
+/// floats of 64 bits, straight from what a triangle and a ball are.
+fn meets(o: V3, d: V3, tri: Option<&[V3; 3]>, ball: Option<&Ball>, near: f64) -> (f64, f64) {
+    let wide = |v: V3| [v.x as f64, v.y as f64, v.z as f64];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let less = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (o, d) = (wide(o), wide(d));
+    if let Some(t) = tri {
+        let (a, b, c) = (less(wide(t[0]), o), less(wide(t[1]), o), less(wide(t[2]), o));
+        // The ray goes through if it has all three sides to the same hand.
+        let (u, v, w) = (dot(d, cross(b, c)), dot(d, cross(c, a)), dot(d, cross(a, b)));
+        let all = u + v + w;
+        let n = cross(less(b, a), less(c, a));
+        let steep = dot(n, d).abs() / dot(n, n).sqrt();
+        return (dot(n, a) / dot(n, d), if steep < 0.02 { 0.0 } else { (u / all).min(v / all).min(w / all) });
+    }
+    let Some(b) = ball else { return (0.0, -1.0) };
+    let (c, r) = (less(wide(b.at), o), b.r as f64);
+    let along = dot(c, d);
+    let rest = r * r - (dot(c, c) - along * along);
+    let half = rest.max(0.0).sqrt();
+    (if along - half > near { along - half } else { along + half }, rest / (r * r))
+}
+
+/// Is what the walk finds the nearest there is? Every triangle and ball is asked by itself. What a ray only just meets
+/// or misses may go either way, as the floats of the walk are shorter.
+pub fn nearest() -> u64 {
+    let (tris, balls) = lumps(300, 40, 0.3);
+    let tree = sealed(&Tree::new(&tris, &balls), 340);
+    let (mut wrong, mut hits, mut dark) = (0u64, 0, 0);
+    let slack = 2e-3;
+    for i in 0..200_000u32 {
+        let (o, d) = ray(i, 5);
+        let far = if i % 2 == 0 { 9.0f32 } else { 0.4 };
+        let hit = tree.closest(three(o), three(d), 1e-4, far);
+        let shadow = tree.blocked(three(o), three(d), 1e-4, far);
+        // The nearest that is met clearly, and whether any may be met at all.
+        let (mut first, mut may, mut own) = (f64::MAX, false, None);
+        for k in 0..340usize {
+            let (t, clear) = meets(o, d, tris.get(k), balls.get(k.wrapping_sub(300)), 1e-4);
+            if clear > slack && t > 1e-4 + slack && t < far as f64 - slack {
+                first = first.min(t);
+            }
+            may |= clear > -slack && t > 1e-4 - slack && t < far as f64 + slack;
+            if k as u32 == hit.id {
+                own = Some((t, clear));
+            }
+        }
+        let fine = match own {
+            None => hit.id == NOTHING && first == f64::MAX,
+            Some((t, clear)) => clear > -slack && (clear.abs() <= slack || (t - hit.t as f64).abs() < slack) && (hit.t as f64) < first + slack,
+        };
+        wrong += !fine as u64 + (if shadow { !may } else { first < f64::MAX }) as u64;
+        hits += own.is_some() as u32;
+        dark += shadow as u32;
+    }
+    println!("nearest: {wrong} of 400000 walks wrong, {hits} hit, {dark} dark");
+    wrong
+}
+
+struct Model {
+    tree: tree::Tree,
+}
+
+impl upper::Shape for Model {
+    fn tree(&self) -> &tree::Tree {
+        &self.tree
+    }
+}
+
+/// A box about a few things: their numbers, and each one's middle and how far it reaches.
+fn node(nodes: &mut Vec<tree::Node>, things: &mut [(u32, V3, f32)]) -> u32 {
+    if things.len() == 1 {
+        return LEAF + things[0].0;
+    }
+    let at = nodes.len();
+    nodes.push(tree::Node { lo: [f32x8::splat(0.0); 3], hi: [f32x8::splat(0.0); 3], child: [0; 8] });
+    let spread = |f: &dyn Fn(&V3) -> f32| {
+        let (mut a, mut b) = (f32::MAX, f32::MIN);
+        for t in things.iter() {
+            (a, b) = (a.min(f(&t.1)), b.max(f(&t.1)));
+        }
+        b - a
+    };
+    let (x, y, z) = (spread(&|p| p.x), spread(&|p| p.y), spread(&|p| p.z));
+    if x >= y && x >= z {
+        things.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    } else if y >= z {
+        things.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    } else {
+        things.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
+    }
+    let (mut lo, mut hi, mut child) = ([[1e30f32; 8]; 3], [[1e30f32; 8]; 3], [0u32; 8]);
+    let parts = things.len().div_ceil(8);
+    for (k, part) in things.chunks_mut(parts).enumerate() {
+        for axis in 0..3 {
+            let of = |p: &V3| [p.x, p.y, p.z][axis];
+            lo[axis][k] = part.iter().map(|t| of(&t.1) - t.2).fold(f32::MAX, f32::min);
+            hi[axis][k] = part.iter().map(|t| of(&t.1) + t.2).fold(f32::MIN, f32::max);
+        }
+        child[k] = node(nodes, part);
+    }
+    // A lane without a thing leads to the first one, from a box that no ray gets to.
+    for k in things.len().div_ceil(parts)..8 {
+        child[k] = child[0];
+    }
+    nodes[at] = tree::Node { lo: lo.map(f32x8::from_array), hi: hi.map(f32x8::from_array), child };
+    at as u32
+}
+
+fn spot(p: &Pose, model: u32, thin: bool) -> upper::Spot {
+    upper::Spot {
+        x: [p.s.x, p.t.x, p.n.x, p.at.x],
+        y: [p.s.y, p.t.y, p.n.y, p.at.y],
+        z: [p.s.z, p.t.z, p.n.z, p.at.z],
+        size: p.size,
+        inverse: 1.0 / p.size,
+        model,
+        thin,
+    }
+}
+
+/// The walk through a tree over things, against asking each thing.
+pub fn things() -> u64 {
+    let mut dice = Dice::new(12);
+    let shapes = [lumps(200, 30, 0.3), lumps(12, 5, 0.6), (thicket(2_000), Vec::new())];
+    let count = |s: &(Vec<[V3; 3]>, Vec<Ball>)| (s.0.len() + s.1.len()) as u32;
+    let models: Vec<Model> = shapes.iter().map(|s| Model { tree: sealed(&Tree::new(&s.0, &s.1), count(s)) }).collect();
+    let mut places = Vec::new();
+    for i in 0..700u32 {
+        let n = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)).unit();
+        let s = n.cross(v3(0.3, 0.9, -0.2)).unit();
+        let at = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0));
+        let size = 0.02 + 0.1 * dice.unit();
+        places.push((Pose { s, t: n.cross(s), n, at, size }, i % 3, i % 7 == 0));
+    }
+    let build = |count: usize, models: usize| {
+        let mut all: Vec<(u32, V3, f32)> = places[..count].iter().enumerate().map(|(i, p)| (i as u32, p.0.at, p.0.size * 1.9)).collect();
+        let mut nodes = Vec::new();
+        let root = if count == 0 { NOTHING } else { node(&mut nodes, &mut all) };
+        upper::Upper::seal(nodes, root, places[..count].iter().map(|p| spot(&p.0, p.1, p.2)).collect(), models)
+    };
+    let (mut wrong, mut hits, mut dark) = (0u64, 0, 0);
+    let mut rays: Vec<(V3, V3, f32)> = (0..30_000).map(|i| (ray(i, 8), if i % 2 == 0 { 1e9 } else { 0.4 })).map(|(r, f)| (r.0, r.1, f)).collect();
+    // As many again are aimed at some triangle of some thing, which others may stand before.
+    for i in 0..30_000usize {
+        let (p, m, _) = &places[if i % 3 == 0 { i % 7 } else { i % 700 }];
+        let t = &shapes[*m as usize].0;
+        let [a, b, c] = t[i % t.len()];
+        let to = p.point((a + b + c) * (1.0 / 3.0));
+        let o = ray(i as u32, 9).0;
+        rays.push((o, (to - o).unit(), if i % 5 == 0 { 0.7 } else { 1e9 }));
+    }
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e-30, 1e30, 1.0];
+    for a in odd {
+        for b in odd {
+            for c in odd {
+                rays.push((v3(0.1, 0.2, 0.3), v3(a, b, c), 1e9));
+                rays.push((v3(a, b, c), v3(0.6, 0.0, 0.8), c));
+            }
+        }
+    }
+    for count in [0usize, 1, 7, 700] {
+        let top = build(count, 3).expect("each thing and its model are there");
+        for (o, d, far) in &rays {
+            let mut best = upper::Meet { t: *far, hit: tree::Hit { t: *far, u: 0.0, v: 0.0, id: NOTHING }, place: NOTHING };
+            let mut met = false;
+            for (i, (p, m, thin)) in places[..count].iter().enumerate() {
+                let k = 1.0 / p.size;
+                let (o, d) = (three(p.back(*o)), three(p.back_way(*d)));
+                let hit = models[*m as usize].tree.closest(o, d, 1e-4 * k, far * k);
+                if hit.id != NOTHING && (hit.t * p.size < best.t || best.place == NOTHING) {
+                    best = upper::Meet { t: hit.t * p.size, hit, place: i as u32 };
+                }
+                met |= !thin && models[*m as usize].tree.blocked(o, d, 1e-4 * k, far * k);
+            }
+            let it = top.closest(&models, three(*o), three(*d), 1e-4, *far);
+            if it.place != best.place || it.hit.id != best.hit.id || !same(it.t, best.t) || !same(it.hit.u, best.hit.u) {
+                wrong += 1;
+            }
+            if top.blocked(&models, three(*o), three(*d), 1e-4, *far) != met {
+                wrong += 1;
+            }
+            hits += (it.place != NOTHING) as u32;
+            dark += met as u32;
+        }
+        // A list with fewer models than were promised: nothing is met, and nothing is read that isn't there.
+        let (o, d, far) = &rays[0];
+        if top.closest(&models[..2], three(*o), three(*d), 1e-4, *far).place != NOTHING || top.blocked(&models[..2], three(*o), three(*d), 1e-4, *far) {
+            wrong += 1;
+        }
+    }
+    println!("things: {wrong} of {} walks differ from asking each, {hits} hit, {dark} dark", rays.len() * 8);
+    if build(700, 2).is_some() {
+        println!("things: a model that isn't there was let in");
+        wrong += 1;
+    }
+    wrong
+}

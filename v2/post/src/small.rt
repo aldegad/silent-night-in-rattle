@@ -1,0 +1,13 @@
+//! Writes a picture's numbers down in little room, and reads them back. `kernels::small` does the work, and is proved
+//! to read back just what it wrote, whatever the numbers are.
+
+/// `at` holds `n` numbers for every place, row by row, and a row has `w` places.
+pub fn press(at: &[u16], w: usize, n: usize) -> Vec<u8> {
+    kernels::small::press(at, n, w * n)
+}
+
+/// The numbers again, `w * h * n` of them.
+pub fn swell(raw: &[u8], w: usize, h: usize, n: usize) -> Option<Vec<u16>> {
+    let wide = w.checked_mul(n)?;
+    kernels::small::swell(raw, wide.checked_mul(h)?, n, wide)
+}

@@ -1,0 +1,136 @@
+//! Every sample of a sound sets off the whole answer of a room or a body. That is a convolution, which Fourier's
+//! transform turns into a product.
+
+use crate::Track;
+
+pub type Pair = [f64; 2];
+
+#[inline(always)]
+fn times(a: Pair, b: Pair) -> Pair {
+    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+/// The turns that the transform needs: those for a step of `h` stand from `h` on.
+pub fn turns(n: usize) -> Vec<Pair> {
+    let mut w = vec![[1.0, 0.0]; n];
+    let mut h = 1;
+    while h < n {
+        for j in 0..h {
+            let (s, c) = (-3.141_592_653_589_793 * j as f64 / h as f64).sin_cos();
+            w[h + j] = [c, s];
+        }
+        h *= 2;
+    }
+    w
+}
+
+/// To tones. They come out in a shuffled order, which does not matter for a product.
+pub fn apart(a: &mut [Pair], w: &[Pair]) {
+    let mut h = a.len() / 2;
+    while h > 0 {
+        let turn = &w[h..2 * h];
+        for block in a.chunks_exact_mut(2 * h) {
+            let (low, high) = block.split_at_mut(h);
+            for ((x, y), t) in low.iter_mut().zip(high.iter_mut()).zip(turn) {
+                let (p, q) = (*x, *y);
+                *x = [p[0] + q[0], p[1] + q[1]];
+                *y = times([p[0] - q[0], p[1] - q[1]], *t);
+            }
+        }
+        h /= 2;
+    }
+}
+
+/// And back from that order.
+pub fn together(a: &mut [Pair], w: &[Pair]) {
+    let mut h = 1;
+    while h < a.len() {
+        let turn = &w[h..2 * h];
+        for block in a.chunks_exact_mut(2 * h) {
+            let (low, high) = block.split_at_mut(h);
+            for ((x, y), t) in low.iter_mut().zip(high.iter_mut()).zip(turn) {
+                let (p, q) = (*x, times(*y, [t[0], -t[1]]));
+                *x = [p[0] + q[0], p[1] + q[1]];
+                *y = [p[0] - q[0], p[1] - q[1]];
+            }
+        }
+        h *= 2;
+    }
+}
+
+/// How long the stretches are in which a sound is worked through, for an answer of this length.
+fn stretch(clap: usize) -> usize {
+    let mut n = 1024;
+    while n < clap * 3 {
+        n *= 2;
+    }
+    n
+}
+
+/// One line of sound through an answer that differs for each ear.
+pub fn answered(x: &[f64], clap: &[Pair]) -> Vec<Pair> {
+    let n = stretch(clap.len());
+    let step = n - clap.len();
+    let w = turns(n);
+    let mut b = clap.to_vec();
+    b.resize(n, [0.0; 2]);
+    apart(&mut b, &w);
+    let mut out = vec![[0.0f64; 2]; x.len() + clap.len()];
+    let k = 1.0 / n as f64;
+    for (i, part) in x.chunks(step).enumerate() {
+        if part.iter().all(|s| *s == 0.0) {
+            continue;
+        }
+        // The sound has one part and the answer two, so that their product holds the left ear in the one and the right
+        // ear in the other.
+        let mut a: Vec<Pair> = part.iter().map(|s| [*s, 0.0]).collect();
+        a.resize(n, [0.0; 2]);
+        apart(&mut a, &w);
+        for (x, y) in a.iter_mut().zip(&b) {
+            *x = times(*x, *y);
+        }
+        together(&mut a, &w);
+        for (o, s) in out[i * step..].iter_mut().zip(&a) {
+            o[0] += s[0] * k;
+            o[1] += s[1] * k;
+        }
+    }
+    out
+}
+
+/// One line of sound through an answer that is the same for both.
+pub fn through(x: &[f64], clap: &[f64]) -> Vec<f64> {
+    let pairs: Vec<Pair> = clap.iter().map(|s| [*s, 0.0]).collect();
+    let mut out: Vec<f64> = answered(x, &pairs).iter().map(|s| s[0]).collect();
+    out.truncate(x.len());
+    out
+}
+
+/// Both sides of a sound through an answer. Each side comes back from both sides.
+pub fn convolve(x: &Track, clap: &[Pair]) -> Track {
+    let n = stretch(clap.len());
+    let step = n - clap.len();
+    let w = turns(n);
+    let mut b = clap.to_vec();
+    b.resize(n, [0.0; 2]);
+    apart(&mut b, &w);
+    let mut out = vec![[0.0f32; 2]; x.len()];
+    let k = 1.0 / n as f64;
+    for (i, part) in x.chunks(step).enumerate() {
+        if part.iter().all(|s| s[0] == 0.0 && s[1] == 0.0) {
+            continue;
+        }
+        let mut a: Vec<Pair> = part.iter().map(|s| [s[0] as f64, s[1] as f64]).collect();
+        a.resize(n, [0.0; 2]);
+        apart(&mut a, &w);
+        for (x, y) in a.iter_mut().zip(&b) {
+            *x = times(*x, *y);
+        }
+        together(&mut a, &w);
+        for (o, s) in out[i * step..].iter_mut().zip(&a) {
+            o[0] += (s[0] * k) as f32;
+            o[1] += (s[1] * k) as f32;
+        }
+    }
+    out
+}

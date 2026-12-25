@@ -1,0 +1,573 @@
+//! What is built of stone along the line: the mouth of the tunnel and its lining, and the viaduct. Every stone that a
+//! lens can come near is a stone of its own, set in mortar.
+
+use super::{bed, rails, sleeper, stones, swept, Line, PACE};
+use crate::cabin::{pillow, Spot};
+use crate::train::tools::*;
+use craft::kinds::MORTAR;
+use craft::mesh::{Mesh, Stuff, PIPE, SHEET};
+use craft::Lamp;
+use maths::{lerp, noise3, step, v3, Dice, Frame, PI, TAU, V3};
+
+pub const LIME: Stuff = stuff(MORTAR, 0);
+
+/// A stone of its own shade, or one that the engines have blackened.
+pub fn stone(dice: &mut Dice, soot: bool) -> Stuff {
+    stuff(ASHLAR, 4 | (soot as u16) << 1 | ((dice.bits() & 0xfff) as u16) << 3)
+}
+
+/// A course of stones from `x0` to `x1`, `tall` high about `y`, each about `wide`. `at(x)` is the wall's face there, and
+/// they stand out of it by `out`. `soot(x)` is how likely one is to be black.
+pub fn course(m: &mut Mesh, dice: &mut Dice, at: &dyn Fn(f32) -> Spot, x0: f32, x1: f32, y: f32, tall: f32, wide: f32, out: f32, soot: &dyn Fn(f32) -> f32) {
+    let long = x1 - x0;
+    if long < 0.0050 {
+        return;
+    }
+    let n = ((long / wide + dice.off(0.35)).round() as usize).max(1);
+    let mut a = x0;
+    for i in 0..n {
+        let b = if i + 1 == n { x1 } else { x0 + long * (i as f32 + 1.0 + dice.off(0.24)) / n as f32 };
+        let mid = (a + b) * 0.5;
+        let half = v3((b - a) * 0.5 - 0.0005, tall * 0.5 - 0.0005, 0.0080);
+        let s = at(mid);
+        let black = dice.unit() < soot(mid);
+        let seed = dice.unit() * 80.0;
+        let lean = dice.off(0.012);
+        let kind = stone(dice, black);
+        warped(m, s.p(0.0, y, out - 0.0080 + dice.off(0.0008)), &s.f, half, 0.0019, kind, |p| {
+            if p.z > 0.0 { p + v3(0.0, 0.0, lean * p.x + 0.0007 * noise3(v3(p.x * 70.0 + seed, p.y * 70.0, 0.0))) } else { p }
+        });
+        a = b;
+    }
+}
+
+/// How wide the tunnel is to either side, and where its arch springs from. The arch is half a circle.
+pub const MOUTH: (f32, f32) = (0.150, 0.235);
+/// How deep the arch's stones are, and what the portal hides of the hill: so far to either side, and up.
+const RING: f32 = 0.048;
+pub const FACE: (f32, f32) = (0.400, 0.560);
+
+/// The mouth of the tunnel in dressed stone, with its front towards z and the middle of the track at the origin, at the
+/// height of the rails. It goes down far enough for the ground to fall away beside the track.
+pub fn portal(m: &mut Mesh, l: &mut Vec<Lamp>) {
+    let mut dice = Dice::new(1818);
+    let (w, spring) = MOUTH;
+    let (low, top, wide) = (-0.340f32, 0.462f32, FACE.0);
+    let rows = 27usize;
+    let tall = (top - low) / rows as f32;
+    let soot = |x: f32, y: f32| 0.92 * step(0.250, 0.050, x.abs()) * step(0.300, 0.440, y);
+    // Mortar behind the stones, with the arch cut out of it.
+    let mut edge = vec![(-wide, low), (-w - 0.010, low)];
+    edge.extend((0..=32).map(|i| PI * (1.0 - i as f32 / 32.0)).map(|a| ((w + 0.010) * a.cos(), spring + (w + 0.010) * a.sin())));
+    edge.extend([(w + 0.010, low), (wide, low), (wide, top + 0.080), (-wide, top + 0.080)]);
+    plate(m, Z * -0.0080, &AHEAD, &edge, 0.0060, 0.0002, LIME);
+    let front = |x: f32| Spot { at: X * x, f: AHEAD };
+    for r in 0..rows {
+        let (y0, y1) = (low + r as f32 * tall, low + (r + 1) as f32 * tall);
+        let y = (y0 + y1) * 0.5;
+        let reach = w + RING - 0.0080;
+        let inner = if y1 < spring { w + 0.0300 } else { (reach * reach - (y1 - spring) * (y1 - spring)).max(0.0).sqrt() };
+        let black = |x: f32| soot(x, y);
+        if inner <= 0.0 {
+            course(m, &mut dice, &front, -wide, wide, y, tall, 0.056, 0.0040, &black);
+        } else {
+            course(m, &mut dice, &front, inner, wide, y, tall, 0.056, 0.0040, &black);
+            course(m, &mut dice, &front, -wide, -inner, y, tall, 0.056, 0.0040, &black);
+        }
+        // Long and short stones up the sides of the way in, that go back into it.
+        if y1 < spring - 0.004 {
+            for hand in [-1.0f32, 1.0] {
+                let long = if (r + (hand > 0.0) as usize) % 2 == 0 { 0.0580 } else { 0.0370 };
+                let kind = stone(&mut dice, false);
+                brick(m, v3(hand * (w + long * 0.5), y, -0.0300 + dice.off(0.0010)), &AHEAD, v3(long * 0.5 - 0.0005, tall * 0.5 - 0.0005, 0.0440), 0.0030, kind);
+            }
+        }
+        // Buttresses.
+        for hand in [-1.0f32, 1.0] {
+            let half = if r % 2 == 0 { 0.0370 } else { 0.0335 };
+            let kind = stone(&mut dice, false);
+            brick(m, v3(hand * 0.3080, y, 0.0140 + dice.off(0.0008)), &AHEAD, v3(half, tall * 0.5 - 0.0005, 0.0220), 0.0030, kind);
+        }
+    }
+    for hand in [-1.0f32, 1.0] {
+        let kind = stone(&mut dice, false);
+        brick(m, v3(hand * (w + 0.0270), spring - 0.0070, -0.0260), &AHEAD, v3(0.0360, 0.0085, 0.0500), 0.0025, kind);
+    }
+    // The arch, stone by stone, with its key.
+    let n = 17usize;
+    for i in 0..n {
+        let a = PI * (i as f32 + 0.5) / n as f32;
+        let key = i == n / 2;
+        let r1 = w + RING + if key { 0.0260 } else if i % 2 == 0 { 0.0070 } else { 0.0 };
+        let rm = (w + r1) * 0.5;
+        let f = Frame { s: v3(a.sin(), -a.cos(), 0.0), t: v3(a.cos(), a.sin(), 0.0), n: Z };
+        let half = v3(rm * PI / n as f32 * 0.5 - 0.0006, (r1 - w) * 0.5, 0.0460);
+        let out = if key { 0.0320 } else { 0.0165 + dice.off(0.0010) };
+        let black = dice.unit() < 0.25 + 0.70 * step(0.55, 0.95, a.sin());
+        let kind = stone(&mut dice, black);
+        warped(m, V3::UP * spring + f.t * rm + Z * (out - half.z), &f, half, 0.0034, kind, |p| v3(p.x * (rm + p.y) / rm, p.y, p.z));
+    }
+    // A moulding over the arch that throws the water off, and the snow that it has caught.
+    let hood = [(0.0060f32, -0.0040f32), (0.0060, 0.0230), (0.0095, 0.0290), (0.0165, 0.0290), (0.0205, 0.0210), (0.0205, -0.0040)];
+    for k in 0..12 {
+        let (a0, a1) = (lerp(-0.03, PI + 0.03, k as f32 / 12.0) + 0.0035, lerp(-0.03, PI + 0.03, (k + 1) as f32 / 12.0) - 0.0035);
+        let kind = stone(&mut dice, false);
+        grid(m, 5, 6, false, kind, |j, i| {
+            let a = lerp(a0, a1, j as f32 / 6.0);
+            let (r, z) = hood[i];
+            v3((w + RING + r) * a.cos(), spring + (w + RING + r) * a.sin(), z)
+        });
+    }
+    quilt(m, 70, 8, 0.0085, 3.0, |u, v| {
+        let a = lerp(0.62, PI - 0.62, u);
+        let d = v3(a.cos(), a.sin(), 0.0);
+        (V3::UP * spring + d * (w + RING + 0.0203) + Z * lerp(-0.0020, 0.0285, v), d)
+    });
+    for hand in [-1.0f32, 1.0] {
+        let kind = stone(&mut dice, false);
+        brick(m, v3(hand * (w + RING + 0.0135), spring - 0.0080, 0.0120), &AHEAD, v3(0.0105, 0.0095, 0.0180), 0.0030, kind);
+    }
+    // A string of stones on small brackets, the cornice, and the parapet with its coping.
+    for k in 0..26 {
+        let kind = stone(&mut dice, k > 8 && k < 17);
+        brick(m, v3(lerp(-0.4000, 0.4000, k as f32 / 25.0), top + 0.0070, 0.0070), &AHEAD, v3(0.0068, 0.0080, 0.0130), 0.0020, kind);
+    }
+    for (y, half, front, count) in [(top + 0.0215, 0.0062f32, 0.0250f32, 8usize), (top + 0.0355, 0.0072, 0.0330, 7)] {
+        for k in 0..count {
+            let long = 0.8200 / count as f32;
+            let kind = stone(&mut dice, false);
+            brick(m, v3(-0.4100 + long * (k as f32 + 0.5), y, front - 0.0300), &AHEAD, v3(long * 0.5 - 0.0004, half, 0.0300), 0.0022, kind);
+        }
+    }
+    let deck = top + 0.0427;
+    for r in 0..2 {
+        course(m, &mut dice, &front, -0.4050, 0.4050, deck + 0.0145 + 0.0290 * r as f32, 0.0290, 0.060, 0.0100, &|_| 0.0);
+    }
+    brick(m, v3(0.0, deck + 0.0290, -0.0100), &AHEAD, v3(0.4050, 0.0290, 0.0100), 0.0010, LIME);
+    for k in 0..8 {
+        let x = -0.3590 + 0.1026 * k as f32;
+        let kind = stone(&mut dice, false);
+        brick(m, v3(x, deck + 0.0655, -0.0040), &AHEAD, v3(0.0508, 0.0078, 0.0240), 0.0026, kind);
+    }
+    // The block in the middle has the year on it, and a gable.
+    let kind = stone(&mut dice, false);
+    brick(m, v3(0.0, deck + 0.0480, 0.0010), &AHEAD, v3(0.0960, 0.0480, 0.0240), 0.0030, kind);
+    let kind = stone(&mut dice, false);
+    brick(m, v3(0.0, deck + 0.1020, 0.0010), &AHEAD, v3(0.1050, 0.0066, 0.0310), 0.0026, kind);
+    let kind = stone(&mut dice, false);
+    plate(m, v3(0.0, deck + 0.1086, 0.0010), &AHEAD, &[(-0.0980, 0.0), (0.0980, 0.0), (0.0, 0.0400)], 0.0260, 0.0022, kind);
+    let plaque = Spot { at: v3(0.0, deck + 0.0480, 0.0250), f: AHEAD };
+    let mut frame = oblong(0.0, 0.0, 0.0840, 0.0250, 0.0060, 4);
+    let first = frame[0];
+    frame.push(first);
+    ridge(m, &plaque, &frame, 0.0020, 0.0024, kind);
+    words(m, &plaque, "MDCCCXVIII", 0.0200, 0.0016, 0.0016, LEAF);
+    for hand in [-1.0f32, 1.0] {
+        let tilt = v3(hand * 0.378, 0.926, 0.0);
+        quilt(m, 30, 14, 0.0150, 9.0 + hand, |u, v| (v3(hand * lerp(0.0010, 0.1010, u), deck + 0.1094 + 0.0400 * (1.0 - lerp(0.0, 1.03, u)), lerp(-0.0270, 0.0290, v)), tilt));
+        // At either end a block with a ball on it.
+        let x = hand * 0.3830;
+        let kind = stone(&mut dice, false);
+        brick(m, v3(x, deck + 0.0420, 0.0040), &AHEAD, v3(0.0330, 0.0420, 0.0290), 0.0030, kind);
+        let kind = stone(&mut dice, false);
+        brick(m, v3(x, deck + 0.0900, 0.0040), &AHEAD, v3(0.0390, 0.0066, 0.0350), 0.0026, kind);
+        lathe(m, v3(x, deck + 0.0960, 0.0040), &facing(Y, Z), &[(0.0, 0.0230, 0.0), (0.0080, 0.0180, 0.004), (0.0120, 0.0100, 0.003), (0.0160, 0.0100, 0.003), (0.0240, 0.0190, 0.006), (0.0380, 0.0190, 0.009), (0.0460, 0.0, 0.004)], 28, kind);
+        pillow(m, &Spot { at: v3(x, deck + 0.1370, 0.0040), f: AHEAD }, V3::ZERO, v3(0.0170, 0.0125, 0.0170), hand * 4.0);
+        quilt(m, 14, 14, 0.0100, 15.0 + hand, |u, v| (v3(x + lerp(-0.0385, 0.0385, u), deck + 0.0966, 0.0040 + lerp(-0.0345, 0.0345, v)), Y));
+        // Snow on the coping, on the cornice and on what the buttresses end in.
+        quilt(m, 60, 12, 0.0170, 21.0 + hand, |u, v| (v3(hand * lerp(0.1000, 0.3500, u), deck + 0.0730, lerp(-0.0275, 0.0195, v)), Y));
+        blanket(m, 90, 8, 0.0120, 27.0 + hand, 0.8, 40.0, Y, |u, v| v3(hand * lerp(0.0980, 0.4120, u), deck - 0.0004, lerp(0.0080, 0.0335, v)));
+        let kind = stone(&mut dice, false);
+        warped(m, v3(hand * 0.3080, top + 0.0060, 0.0100), &AHEAD, v3(0.0400, 0.0100, 0.0300), 0.0025, kind, |p| if p.y > 0.0 && p.z > 0.0 { p - Y * 0.0100 } else { p });
+        // A lamp on a bracket at either side.
+        let hook = v3(hand * 0.2430, 0.3360, 0.0520);
+        let iron = SOOT;
+        tube(m, &[v3(hook.x, 0.3080, 0.0040), v3(hook.x, 0.3440, 0.0120), v3(hook.x, 0.3560, 0.0360), hook + Y * 0.0060], 7, 0.0022, 10, iron);
+        tube(m, &[v3(hook.x, 0.3080, 0.0040), v3(hook.x, 0.3200, 0.0240), v3(hook.x, 0.3500, 0.0280)], 5, 0.0014, 8, iron);
+        rod(m, hook + Y * 0.0060, hook - Y * 0.0100, 0.0009, 6, iron);
+        cage(m, l, hook - Y * 0.0290, 0.0100, v3(1.0, 0.56, 0.21) * 620.0);
+        wing(m, &mut dice, hand);
+    }
+    // Ice: teeth in the arch, short where the chimney has to pass, and a fringe under the cornice.
+    for k in 0..46 {
+        let a = lerp(0.16, PI - 0.16, (k as f32 + dice.unit()) / 46.0);
+        let x = w * a.cos();
+        let u = dice.unit();
+        let long = (0.0060 + 0.0620 * u * u * u) * lerp(0.22, 1.0, step(0.030, 0.095, x.abs()));
+        icicle(m, v3(x, spring + (w - 0.0003) * a.sin(), dice.between(-0.0100, 0.0120)), -Y, long, k as f32 * 1.7);
+    }
+    fringe(m, v3(-0.4080, top + 0.0290, 0.0290), v3(0.4080, top + 0.0290, 0.0290), 74, 0.0520, &mut dice);
+    fringe(m, v3(-0.4000, top + 0.0160, 0.0200), v3(0.4000, top + 0.0160, 0.0200), 34, 0.0240, &mut dice);
+}
+
+/// A square lamp of iron and glass that hangs from its ring, `r` its half width, about the flame.
+pub fn cage(m: &mut Mesh, l: &mut Vec<Lamp>, at: V3, r: f32, glow: V3) {
+    let flame = r * 0.50;
+    m.ball(at, flame, stuff(LAMP, l.len() as u16));
+    l.push(Lamp::ball(at, flame, glow, 0.0, role::LANTERN));
+    for (x, z) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        rod(m, at + v3(x * r * 0.72, -r * 1.25, z * r * 0.72), at + v3(x * r, r * 1.15, z * r), r * 0.10, 6, SOOT);
+    }
+    brick(m, at - Y * (r * 1.32), &FLAT, v3(r * 0.84, r * 0.12, r * 0.84), r * 0.05, SOOT);
+    brick(m, at + Y * (r * 1.20), &FLAT, v3(r * 1.12, r * 0.10, r * 1.12), r * 0.05, SOOT);
+    grid(m, 4, 3, true, SOOT, |j, i| {
+        let (y, k) = [(1.25f32, 1.20f32), (1.75, 0.62), (2.00, 0.30), (2.05, 0.0)][j];
+        let (x, z) = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)][i % 4];
+        at + v3(x * r * k, y * r, z * r * k)
+    });
+    pillow(m, &Spot { at: at + Y * (r * 1.55), f: FLAT }, V3::ZERO, v3(r * 0.98, r * 0.78, r * 0.98), at.x * 90.0);
+}
+
+/// A lantern on a chain, `long` below its hook. It is narrow at the top, so that it lights what is over it too.
+fn hanging(m: &mut Mesh, l: &mut Vec<Lamp>, hook: V3, long: f32, r: f32, glow: V3) {
+    let at = hook - Y * long;
+    let flame = r * 0.68;
+    m.ball(at, flame, stuff(LAMP, l.len() as u16));
+    l.push(Lamp::ball(at, flame, glow, 0.0, role::LANTERN));
+    let up = facing(Y, Z);
+    lathe(m, at, &up, &[(r * 0.98, r * 0.44, 0.0), (r * 1.06, r * 0.46, 0.0), (r * 1.22, r * 0.22, r * 0.05), (r * 1.60, r * 0.12, r * 0.05), (r * 1.62, 0.0, 0.0)], 20, SOOT);
+    lathe(m, at, &up, &[(-r * 1.30, 0.0, 0.0), (-r * 1.30, r * 0.30, r * 0.03), (-r * 1.04, r * 0.62, r * 0.03), (-r * 0.98, r * 0.62, r * 0.02), (-r * 0.98, 0.0, 0.0)], 20, SOOT);
+    for k in 0..6 {
+        let a = k as f32 / 6.0 * TAU;
+        let d = v3(a.cos(), 0.0, a.sin());
+        tube(m, &[at + d * (r * 0.56) - Y * r, at + d * (r * 0.92) - Y * (r * 0.35), at + d * (r * 0.88) + Y * (r * 0.25), at + d * (r * 0.42) + Y * (r * 1.02)], 4, r * 0.055, 6, SOOT);
+    }
+    // Links, each turned a quarter from the last.
+    let top = at + Y * (r * 1.55);
+    let n = ((hook.y - top.y) / (r * 0.52)) as usize;
+    for k in 0..n.max(1) {
+        let c = top.lerp(hook, (k as f32 + 0.5) / n.max(1) as f32);
+        let side = if k % 2 == 0 { X } else { Z };
+        let ring: Vec<V3> = (0..=10).map(|i| i as f32 / 10.0 * TAU).map(|a| c + side * (r * 0.16 * a.cos()) + Y * (r * 0.34 * a.sin())).collect();
+        m.pipe(&ring, 5, PIPE, SOOT, |_, _| r * 0.055);
+    }
+}
+
+/// The wall that holds the hill back beside the portal, falling away from it.
+fn wing(m: &mut Mesh, dice: &mut Dice, hand: f32) {
+    let along = v3(hand * 0.42, 0.0, 0.9075);
+    let f = facing(v3(-hand * 0.9075, 0.0, 0.42), Y);
+    let from = v3(hand * 0.3950, 0.0, 0.0);
+    let (long, high, low, down) = (0.360f32, 0.400f32, 0.010f32, -0.340f32);
+    let slope = (high - low) / long;
+    let at = |x: f32| Spot { at: from + along * (x * hand).abs(), f };
+    let place = |t: f32, y: f32| (t * hand, y);
+    let mut body: Vec<(f32, f32)> = vec![place(0.0, down), place(long, down), place(long, low), place(0.0, high)];
+    if hand < 0.0 {
+        body.reverse();
+    }
+    plate(m, from - f.n * 0.0080, &f, &body, 0.0060, 0.0002, LIME);
+    let rows = 25usize;
+    let tall = (high - down) / rows as f32;
+    for r in 0..rows {
+        let y1 = down + (r + 1) as f32 * tall;
+        let t = ((high - y1) / slope).clamp(0.0, long);
+        let y = y1 - tall * 0.5;
+        if hand > 0.0 {
+            course(m, dice, &at, 0.0, t, y, tall, 0.058, 0.0040, &|_| 0.0);
+        } else {
+            course(m, dice, &at, -t, 0.0, y, tall, 0.058, 0.0040, &|_| 0.0);
+        }
+    }
+    // The coping goes down with it, and ends in a post.
+    let d = (along * long + Y * (low - high)).unit();
+    let full = (long * long + (high - low) * (high - low)).sqrt();
+    let up = d.cross(f.n * hand).unit();
+    let up = if up.y < 0.0 { -up } else { up };
+    let g = Frame { s: d, t: up, n: f.n };
+    let count = 7;
+    for k in 0..count {
+        let c = from + Y * high + d * (full * (k as f32 + 0.5) / count as f32) + up * 0.0060 - f.n * 0.0060;
+        let kind = stone(dice, false);
+        brick(m, c, &g, v3(full * 0.5 / count as f32 - 0.0004, 0.0075, 0.0220), 0.0025, kind);
+    }
+    quilt(m, 80, 12, 0.0150, 33.0 + hand, |u, v| (from + Y * high + d * (full * lerp(0.0, 1.0, u)) + up * 0.0132 + f.n * lerp(-0.0270, 0.0150, v), up));
+    let post = from + along * (long + 0.0200);
+    for r in 0..12 {
+        let kind = stone(dice, false);
+        let half = if r % 2 == 0 { 0.0340 } else { 0.0310 };
+        brick(m, post + Y * (down + 0.0320 * (r as f32 + 0.5)) - f.n * 0.0060, &f, v3(half, 0.0155, half), 0.0030, kind);
+    }
+    let kind = stone(dice, false);
+    brick(m, post + Y * 0.0520 - f.n * 0.0060, &f, v3(0.0400, 0.0075, 0.0400), 0.0025, kind);
+    quilt(m, 20, 20, 0.0190, 41.0 + hand, |u, v| (post + Y * 0.0590 - f.n * 0.0060 + f.s * lerp(-0.0395, 0.0395, u) + f.n * lerp(-0.0395, 0.0395, v), Y));
+}
+
+/// The lining of the tunnel along a path, black with soot. It is to be seen only from within, and it ends behind the
+/// stones of the mouth.
+pub fn bore(m: &mut Mesh, path: &[(V3, V3)]) {
+    let line = Line::new(path);
+    let long = line.long();
+    let (w, spring) = MOUTH;
+    let (w, low) = (w + 0.004, -0.060f32);
+    let (wall, round) = (spring - low, w * PI);
+    let whole = wall * 2.0 + round;
+    // The way round, from the foot of the left wall over the arch to that of the right one.
+    let ring = |t: f32, r: f32| -> (f32, f32) {
+        let q = t * whole;
+        if q < wall {
+            (w + r, low + q)
+        } else if q < wall + round {
+            let a = (q - wall) / w;
+            ((w + r) * a.cos(), spring + (w + r) * a.sin())
+        } else {
+            (-w - r, spring - (q - wall - round))
+        }
+    };
+    let first = m.at.len();
+    let rows = (long / 0.030).ceil() as usize;
+    m.sheet(56, rows, SHEET, stuff(ASHLAR, 2), |u, v| {
+        let (a, y) = ring(u, 0.0);
+        line.off(v * long, a, y)
+    });
+    for k in first..m.at.len() {
+        let (u, v) = m.uv[k];
+        m.uv[k] = (v * long, u * whole);
+    }
+    // Ribs of larger stones at every few paces.
+    let mut s = 0.30f32;
+    while s < long {
+        let lip = [(0.0f32, 0.0f32), (-0.0070, 0.0015), (-0.0085, 0.0050), (-0.0085, 0.0250), (-0.0070, 0.0285), (0.0, 0.0300)];
+        for k in 0..22 {
+            let kind = stuff(ASHLAR, 6 | ((k * 37 + (s * 100.0) as u16 * 11) & 0xfff) << 3);
+            grid(m, 5, 3, false, kind, |j, i| {
+                let t = lerp(k as f32 + 0.012, k as f32 + 0.988, j as f32 / 3.0) / 22.0;
+                let (a, y) = ring(t, lip[i].0);
+                line.off(s + lip[i].1, a, y)
+            });
+        }
+        s += 0.36;
+    }
+}
+
+/// How long a bay of the viaduct is, about, and how high the crowns of its arches stand below the rails.
+const BAY: f32 = 0.490;
+const CROWN: f32 = -0.078;
+/// The faces of its walls, from the middle of the track.
+const WALL: f32 = 0.140;
+
+/// The face of a wall beside a line, `a` from its middle on one hand, where the line is `s` long.
+fn face(line: &Line, hand: f32, a: f32, s: f32) -> Spot {
+    let (p, d) = line.at(s);
+    let left = V3::UP.cross(d).unit();
+    Spot { at: p + left * (hand * a), f: facing(left * hand, Y) }
+}
+
+/// A stone viaduct along a path, with its track, and a lantern in each of its arches. `ground` tells how high the land or
+/// the ice is at a place `(x, z)`: its piers go down to there.
+pub fn viaduct(m: &mut Mesh, l: &mut Vec<Lamp>, path: &[(V3, V3)], ground: &dyn Fn(f32, f32) -> f32) {
+    let line = Line::new(path);
+    let long = line.long();
+    let mut dice = Dice::new(610);
+    let bays = (long / BAY).round().max(1.0) as usize;
+    let bay = long / bays as f32;
+    let r = bay * 0.5 - 0.050;
+    let spring = CROWN - r;
+    let clean = |_: f32| 0.0f32;
+    let depth = 0.0360f32;
+    let tall = {
+        let whole = -0.0400 - spring;
+        whole / (whole / 0.0290).round()
+    };
+    let rows = ((-0.0400 - spring) / tall).round() as usize;
+    for b in 0..bays {
+        let mid = (b as f32 + 0.5) * bay;
+        let (_, d) = line.at(mid);
+        let left = V3::UP.cross(d).unit();
+        let flat = v3(d.x, 0.0, d.z).unit();
+        // The lantern under its crown lights the vault and the ice.
+        hanging(m, l, line.off(mid, 0.0, CROWN + 0.0010), 0.0930, 0.0120, v3(1.0, 0.56, 0.21) * 330.0);
+        // The arch from below.
+        let first = m.at.len();
+        m.sheet(8, 30, SHEET, stuff(ASHLAR, 0), |u, v| {
+            let a = v * PI;
+            line.off(mid + (r + 0.001) * a.cos(), lerp(-WALL + 0.004, WALL - 0.004, u), spring + (r + 0.001) * a.sin())
+        });
+        for k in first..m.at.len() {
+            let (u, v) = m.uv[k];
+            m.uv[k] = (u * 2.0 * WALL, v * PI * r + b as f32 * 3.0);
+        }
+        for hand in [-1.0f32, 1.0] {
+            // Mortar behind the stones.
+            let n = 30usize;
+            grid(m, 1, n + 2, false, LIME, |j, i| {
+                let (s, y) = if j == 0 {
+                    (mid - bay * 0.5, spring - 0.012)
+                } else if j == n + 2 {
+                    (mid + bay * 0.5, spring - 0.012)
+                } else {
+                    let a = PI * (1.0 - (j - 1) as f32 / n as f32);
+                    (mid + (r + 0.008) * a.cos(), spring + (r + 0.008) * a.sin())
+                };
+                line.off(s, hand * (WALL - 0.0040), if i == 0 { y } else { -0.0340 })
+            });
+            let count = 15usize;
+            for i in 0..count {
+                let a = PI * (i as f32 + 0.5) / count as f32;
+                let key = i == count / 2;
+                let deep = depth + if key { 0.0100 } else { 0.0 };
+                let rm = r + deep * 0.5;
+                let f = Frame { s: flat * a.sin() - Y * a.cos(), t: flat * a.cos() + Y * a.sin(), n: left * hand };
+                let half = v3(rm * PI / count as f32 * 0.5 - 0.0005, deep * 0.5, 0.0120);
+                let out = WALL + if key { 0.0110 } else { 0.0070 } + dice.off(0.0006);
+                let kind = stone(&mut dice, false);
+                warped(m, line.off(mid + rm * a.cos(), hand * (out - half.z), spring + rm * a.sin()), &f, half, 0.0024, kind, |p| v3(p.x * (rm + p.y) / rm, p.y, p.z));
+            }
+            for _ in 0..7 {
+                let a = PI * dice.between(0.30, 0.70);
+                let u = dice.unit();
+                icicle(m, line.off(mid + r * a.cos(), hand * dice.between(0.110, WALL + 0.004), spring + r * a.sin()), -Y, 0.010 + 0.050 * u * u, a * 31.0 + b as f32);
+            }
+        }
+    }
+    for k in 0..=bays {
+        let s = k as f32 * bay;
+        let (p, d) = line.at(s);
+        let d = v3(d.x, 0.0, d.z).unit();
+        let left = V3::UP.cross(d).unit();
+        for hand in [-1.0f32, 1.0] {
+            let at = |s: f32| face(&line, hand, WALL, s);
+            for q in 0..rows {
+                let y1 = spring + (q + 1) as f32 * tall;
+                let reach = r + depth - 0.0060;
+                let open = (reach * reach - (y1 - spring) * (y1 - spring)).max(0.0).sqrt();
+                let go = bay * 0.5 - open;
+                course(m, &mut dice, &at, (s - go).max(0.0), (s + go).min(long), y1 - tall * 0.5, tall, 0.056, 0.0030, &clean);
+            }
+            // A flat buttress up the wall over each pier, and a block on the parapet.
+            for q in 0..rows + 1 {
+                let y = spring + (q as f32 + 0.5) * tall - 0.0040;
+                let kind = stone(&mut dice, false);
+                let half = if q % 2 == 0 { 0.0300 } else { 0.0270 };
+                let a = at(s);
+                brick(m, a.p(0.0, y.min(-0.0500), 0.0030), &a.f, v3(half, tall * 0.5 - 0.0005, 0.0080), 0.0022, kind);
+            }
+            let a = face(&line, hand, 0.1450, s);
+            let kind = stone(&mut dice, false);
+            brick(m, a.p(0.0, 0.0030, 0.0), &a.f, v3(0.0320, 0.0330, 0.0160), 0.0025, kind);
+            let kind = stone(&mut dice, false);
+            brick(m, a.p(0.0, 0.0405, 0.0), &a.f, v3(0.0370, 0.0050, 0.0205), 0.0022, kind);
+            pillow(m, &Spot { at: a.p(0.0, 0.0460, 0.0), f: a.f }, V3::ZERO, v3(0.0350, 0.0150, 0.0190), s * 13.0 + hand);
+        }
+        pier(m, &mut dice, p, d, left, spring, k == 0 || k == bays, ground);
+    }
+    // What runs along the top on either side: brackets, a string of stones, the parapet and its coping under snow.
+    for hand in [-1.0f32, 1.0] {
+        let at = |s: f32| face(&line, hand, WALL, s);
+        let n = (long / 0.0360) as usize;
+        for k in 0..n {
+            let a = at((k as f32 + 0.5) * long / n as f32);
+            let kind = stone(&mut dice, false);
+            brick(m, a.p(0.0, -0.0465, 0.0060), &a.f, v3(0.0066, 0.0072, 0.0110), 0.0018, kind);
+        }
+        let n = (long / 0.0700) as usize;
+        for k in 0..n {
+            let half = long / n as f32 * 0.5;
+            let a = at((k as f32 + 0.5) * half * 2.0);
+            let kind = stone(&mut dice, false);
+            brick(m, a.p(0.0, -0.0340, 0.0060), &a.f, v3(half - 0.0004, 0.0055, 0.0165), 0.0020, kind);
+        }
+        let wall = |s: f32| face(&line, hand, 0.1520, s);
+        // The side towards the track.
+        let back = |s: f32| {
+            let a = face(&line, hand, 0.1370, s);
+            Spot { at: a.at, f: Frame { s: -a.f.s, t: a.f.t, n: -a.f.n } }
+        };
+        for q in 0..2 {
+            let y = -0.0285 + 0.0240 * (q as f32 + 0.5);
+            course(m, &mut dice, &wall, 0.0, long, y, 0.0240, 0.058, 0.0010, &clean);
+            course(m, &mut dice, &back, 0.0, long, y, 0.0240, 0.058, 0.0010, &clean);
+        }
+        for k in 0..n {
+            let half = long / n as f32 * 0.5;
+            let a = face(&line, hand, 0.1445, (k as f32 + 0.5) * half * 2.0);
+            let kind = stone(&mut dice, false);
+            brick(m, a.p(0.0, 0.0240, 0.0), &a.f, v3(half - 0.0004, 0.0048, 0.0140), 0.0018, kind);
+        }
+        blanket(m, (long / 0.0110) as usize, 10, 0.0125, 51.0 + hand, 0.6, 26.0, Y, |u, v| line.off(u * long, hand * lerp(0.1312, 0.1578, v), 0.0286));
+        let n = (long / 0.35).ceil() as usize;
+        for k in 0..n {
+            let (a, b) = (long * k as f32 / n as f32, long * (k + 1) as f32 / n as f32);
+            fringe(m, line.off(a, hand * 0.1590, -0.0392), line.off(b, hand * 0.1590, -0.0392), 15, 0.0420, &mut dice);
+        }
+    }
+    // The track, in snow that has drifted against the parapets.
+    rails(m, &line, 0.0, long);
+    for i in 0..(long / PACE) as usize {
+        sleeper(m, &line, (i as f32 + 0.5) * PACE, &mut dice);
+    }
+    bed(m, &line, 0.0, long, 0.0062, 0.1400, |a, s| {
+        swept(a, s) + step(0.090, 0.136, a.abs()) * (0.0140 + 0.0080 * noise3(v3(s * 3.1, a.signum(), 2.0)) + 0.0020 * noise3(v3(s * 19.0, a * 19.0, 2.0)))
+    });
+    stones(m, &line, 0.0, long, &mut dice);
+}
+
+/// One pier, or at the ends of the viaduct a stouter one that goes into the bank. It grows wider downwards.
+fn pier(m: &mut Mesh, dice: &mut Dice, p: V3, d: V3, left: V3, spring: f32, last: bool, ground: &dyn Fn(f32, f32) -> f32) {
+    let mut under = f32::INFINITY;
+    for (a, b) in [(0.0f32, 0.0f32), (0.16, 0.06), (0.16, -0.06), (-0.16, 0.06), (-0.16, -0.06)] {
+        let q = p + left * a + d * b;
+        under = under.min(ground(q.x, q.z));
+    }
+    let here = ground(p.x, p.z) - p.y;
+    let low = under - p.y - 0.040;
+    if low > spring {
+        return;
+    }
+    let clean = |_: f32| 0.0f32;
+    let stout = if last { 0.020 } else { 0.0 };
+    let size = |y: f32| -> (f32, f32) { (0.0500 + stout + 0.050 * (spring - y), WALL - 0.003 + 0.055 * (spring - y)) };
+    let rows = ((spring - low) / 0.0290).ceil() as usize;
+    for r in 0..rows {
+        let y = spring - 0.0120 - (r as f32 + 0.5) * 0.0290;
+        let (h1, h2) = size(y);
+        for hand in [-1.0f32, 1.0] {
+            let f = facing(left * hand, Y);
+            let at = |x: f32| Spot { at: p + left * (hand * h2) + f.s * x, f };
+            course(m, dice, &at, -h1 - 0.0030, h1 + 0.0030, y, 0.0290, 0.050, 0.0030, &clean);
+            let f = facing(d * hand, Y);
+            let at = |x: f32| Spot { at: p + d * (hand * h1) + f.s * x, f };
+            course(m, dice, &at, -h2, h2, y, 0.0290, 0.060, 0.0030, &clean);
+        }
+    }
+    grid(m, 4, 1, true, LIME, |j, i| {
+        let y = if j == 0 { low } else { spring };
+        let (h1, h2) = size(y);
+        let (a, b) = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)][i % 4];
+        p + left * (a * (h2 - 0.0060)) + d * (b * (h1 - 0.0060)) + Y * y
+    });
+    // Bands under the arches.
+    let f = Frame { s: left, t: Y, n: d };
+    for (y, half, out) in [(spring - 0.0040, 0.0070f32, 0.0130f32), (spring - 0.0150, 0.0042, 0.0070)] {
+        for k in 0..4 {
+            let w = (WALL + out) * 0.5;
+            let kind = stone(dice, false);
+            brick(m, p + left * (w * (k as f32 - 1.5)) + Y * y, &f, v3(w * 0.5 - 0.0004, half, 0.0500 + stout + out), 0.0022, kind);
+        }
+    }
+    if spring - here < 0.10 {
+        return;
+    }
+    // Its foot, and where it stands in deep water a prow on either side that breaks the ice.
+    let (h1, h2) = size(here);
+    for (y, out) in [(here + 0.0300, 0.0140f32), (here + 0.0050, 0.0240)] {
+        for k in 0..4 {
+            let w = (h2 + out) * 0.5;
+            let kind = stone(dice, false);
+            brick(m, p + left * (w * (k as f32 - 1.5)) + Y * (y - 0.0160), &f, v3(w * 0.5 - 0.0004, 0.0240, h1 + out), 0.0032, kind);
+        }
+    }
+    quilt(m, 26, 18, 0.0125, p.x * 7.0, |u, v| (p + left * lerp(-h2 - 0.0135, h2 + 0.0135, u) + d * lerp(-h1 - 0.0135, h1 + 0.0135, v) + Y * (here + 0.0376), Y));
+    if spring - here > 0.22 && !last {
+        for hand in [-1.0f32, 1.0] {
+            let g = Frame { s: d, t: left * hand, n: -Y * hand };
+            let at = p + left * (hand * (h2 + 0.0060)) + Y * here;
+            for q in 0..5 {
+                let (y, back) = (-0.0200 + 0.0280 * q as f32, 0.0030 * q as f32);
+                let kind = stone(dice, false);
+                plate(m, at + Y * y, &g, &[(h1 + 0.0100 - back, 0.0), (h1 * 0.55, 0.0400 - back), (0.0, 0.0720 - back), (-h1 * 0.55, 0.0400 - back), (-h1 - 0.0100 + back, 0.0)], 0.0136, 0.0028, kind);
+            }
+            pillow(m, &Spot { at: at + left * (hand * 0.0240) + Y * 0.1080, f: Frame { s: d, t: Y, n: left * hand } }, V3::ZERO, v3(h1 * 0.92, 0.0160, 0.0330), p.z * 9.0 + hand);
+        }
+    }
+}

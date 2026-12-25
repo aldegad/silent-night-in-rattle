@@ -1,0 +1,299 @@
+//! The line of light that runs through the film. A pen that nobody holds draws it: it sets the music box going, becomes
+//! the rail, threads the arches and lights the way, and it writes.
+//!
+//! Once a piece is drawn it stays where it is in the world, until it goes out. So each line is built once, and the time
+//! says how much of it there is.
+
+use crate::Keys;
+use air::Fleck;
+use craft::ink::{self, Dab, Ink, GOLD};
+use craft::kinds::role;
+use craft::{Lamp, Mesh};
+use letters::script;
+use maths::{hash2, lerp, noise3, sat, unit_of, v3, Pose, PI, V3};
+
+pub struct Thread {
+    /// When the pen sets out, in seconds of the film, how long it draws, and how long a piece glows after it has passed.
+    /// Nought is for good.
+    pub from: f32,
+    pub span: f32,
+    pub stay: f32,
+    /// When all of it is taken away, which is at a cut.
+    pub until: f32,
+    /// How many times more light it throws on the world than its band would.
+    pub power: f32,
+    /// How far sparks fly from the pen in a second. Nought is for none.
+    pub sparks: f32,
+    pub strokes: Vec<Vec<Dab>>,
+    /// What it rides on, if it moves along with something.
+    pub ride: Option<Box<dyn Fn(f32) -> Pose + Send + Sync>>,
+}
+
+/// Where a line of writing stands: its middle, the ways along it and up, how large a small letter is, and how far its ends
+/// come forward, in letters.
+pub struct Page {
+    pub middle: V3,
+    pub right: V3,
+    pub up: V3,
+    pub size: f32,
+    pub bend: f32,
+    /// How far the end of the last sweep flies out towards the lens, in letters.
+    pub out: f32,
+}
+
+impl Page {
+    /// Where the pen begins, which is told in letters.
+    pub fn place(&self, line: &script::Line, x: f32, y: f32) -> V3 {
+        let (mid, half) = ((line.left + line.right) * 0.5, (line.right - line.left) * 0.5);
+        let x = x - mid;
+        let deep = self.bend * (x / half) * (x / half);
+        self.middle + self.right * (x * self.size) + self.up * ((y - 0.75) * self.size) + self.right.cross(self.up).unit() * (deep * self.size)
+    }
+}
+
+impl Thread {
+    /// A line that glows for longer than three times as long as it is drawn needs a longer clock.
+    fn new(from: f32, span: f32, stay: f32, until: f32, strokes: Vec<Vec<Dab>>) -> Thread {
+        let clock = span.max(stay / 3.0);
+        let mut strokes = strokes;
+        for d in strokes.iter_mut().flatten() {
+            d.at *= span / clock;
+        }
+        Thread { from, span: clock, stay, until, power: 1.0, sparks: 0.0, strokes, ride: None }
+    }
+
+    /// A line through keys: seconds after `from`, the place there, and the breadth of a pen with a broad edge that lies
+    /// along `edge`. So the line is broad where it runs across the edge, and fine along it. `face` tells the way from a
+    /// place to the eye.
+    pub fn drawn(from: f32, stay: f32, until: f32, keys: &[(f32, V3, f32)], edge: V3, face: impl Fn(V3, f32) -> V3) -> Thread {
+        let own: Vec<(f32, [f32; 4])> = keys.iter().map(|(t, p, w)| (*t, [p.x, p.y, p.z, *w])).collect();
+        let span = own[own.len() - 1].0;
+        let way = Keys::new(&own);
+        let n = ((span * 260.0) as usize).clamp(60, 6000);
+        let at = |i: usize| {
+            let k = way.at(span * i as f32 / n as f32);
+            (v3(k[0], k[1], k[2]), k[3])
+        };
+        let dabs = (0..=n)
+            .map(|i| {
+                let (p, w) = at(i);
+                let t = (at((i + 1).min(n)).0 - at(i.max(1) - 1).0).unit();
+                let n0 = face(p, from + span * i as f32 / n as f32).unit();
+                let side = n0.cross(t);
+                let side = if side.length2() > 1e-8 { side.unit() } else { edge };
+                // It thins out at both ends.
+                let u = i as f32 / n as f32;
+                let taper = sat(u * 14.0) * sat((1.0 - u) * 10.0);
+                let w = w * (0.25 + 0.75 * taper);
+                Dab { p, n: n0, wide: w * (0.16 + 0.84 * edge.dot(side).abs()), thick: w * 0.20, at: u, dust: 0.0 }
+            })
+            .collect();
+        Thread::new(from, span, stay, until, vec![dabs])
+    }
+
+    /// A line of writing.
+    pub fn written(line: &script::Line, page: &Page, from: f32, span: f32, stay: f32, until: f32) -> Thread {
+        let toward = page.right.cross(page.up).unit();
+        let mid = (line.left + line.right) * 0.5;
+        let half = (line.right - line.left) * 0.5;
+        let last = line.strokes.len() - 1;
+        let strokes = line
+            .strokes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let n = s.len();
+                s.iter()
+                    .enumerate()
+                    .map(|(j, t)| {
+                        let x = t.x - mid;
+                        // What is written later lies over what was there before, so that no stroke runs through another.
+                        let mut deep = page.bend * (x / half) * (x / half) + 0.25 * t.at;
+                        if i == last {
+                            let u = sat((j as f32 / n as f32 - 0.62) / 0.38);
+                            deep += page.out * u * u * u;
+                        }
+                        let p = page.middle + page.right * (x * page.size) + page.up * ((t.y - 0.75) * page.size) + toward * (deep * page.size);
+                        let wide = t.w * 0.5 * page.size;
+                        Dab { p, n: toward, wide, thick: 0.35 * wide + 0.010 * page.size, at: t.at, dust: 0.0 }
+                    })
+                    .collect()
+            })
+            .collect();
+        Thread::new(from, span, stay, until, strokes)
+    }
+
+    /// Goes to dust instead of to pieces where it is drawn between these seconds after `from`.
+    pub fn dusty(mut self, parts: &[(f32, f32)]) -> Thread {
+        for s in &mut self.strokes {
+            let mut far = 1.0f32;
+            for k in 1..s.len() {
+                far += (s[k].p - s[k - 1].p).length() / (2.0 * s[k].wide).max(1.0e-9);
+                let t = s[k].at * self.span;
+                if parts.iter().any(|p| t >= p.0 && t < p.1) {
+                    s[k].dust = far;
+                }
+            }
+        }
+        self
+    }
+
+    pub fn throwing(self, power: f32) -> Thread {
+        Thread { power, ..self }
+    }
+
+    pub fn sparking(self, sparks: f32) -> Thread {
+        Thread { sparks, ..self }
+    }
+
+    pub fn riding(self, ride: impl Fn(f32) -> Pose + Send + Sync + 'static) -> Thread {
+        Thread { ride: Some(Box::new(ride)), ..self }
+    }
+
+    pub fn pose(&self, t: f32) -> Pose {
+        self.ride.as_ref().map_or(Pose::HERE, |r| r(t))
+    }
+
+    /// Whether there is anything of it at `t`.
+    pub fn on(&self, t: f32) -> bool {
+        t >= self.from && t < self.until && (self.stay <= 0.0 || t < self.from + self.span + self.stay)
+    }
+
+    pub fn ink(&self, t: f32) -> Ink {
+        Ink { now: t - self.from, span: self.span, stay: self.stay }
+    }
+
+    pub fn mesh(&self) -> Mesh {
+        let mut m = Mesh::new();
+        for s in &self.strokes {
+            ink::band(&mut m, s);
+        }
+        m
+    }
+
+    /// Lamps along what there is of it at `t`, which stand for the light that it throws.
+    pub fn lamps(&self, t: f32, out: &mut Vec<Lamp>) {
+        if !self.on(t) {
+            return;
+        }
+        let ink = self.ink(t);
+        let pose = self.pose(t);
+        let long: f32 = self.strokes.iter().map(|s| s.windows(2).map(|w| (w[1].p - w[0].p).length()).sum::<f32>()).sum();
+        let gap = long / 260.0;
+        for s in &self.strokes {
+            let (mut on, mut face, mut mid) = (0.0f32, 0.0f32, V3::ZERO);
+            for w in s.windows(2) {
+                let d = (w[1].p - w[0].p).length();
+                let age = ink.now - w[1].at * self.span;
+                let much = d * w[1].wide * 2.0 * ink.glow(age);
+                on += d;
+                face += much;
+                mid += w[1].p * much;
+                if on > gap {
+                    add(out, face, mid, w[1].wide, &pose, self.power);
+                    (on, face, mid) = (0.0, 0.0, V3::ZERO);
+                }
+            }
+            add(out, face, mid, s[s.len() - 1].wide, &pose, self.power);
+        }
+    }
+
+    /// Where the pen is at `t`, the way that it goes in units a second, and half the breadth of what it draws there, which
+    /// is nought between two strokes.
+    pub fn pen(&self, t: f32) -> Option<(V3, V3, f32)> {
+        let at = (t - self.from) / self.span;
+        if at < 0.0 {
+            return None;
+        }
+        let mut before: Option<Dab> = None;
+        for s in &self.strokes {
+            if let (Some(a), b) = (before, s[0]) {
+                if at < b.at {
+                    let u = sat((at - a.at) / (b.at - a.at).max(1e-6));
+                    return Some((a.p.lerp(b.p, u), (b.p - a.p) * (1.0 / ((b.at - a.at).max(1e-6) * self.span)), 0.0));
+                }
+            }
+            if at <= s[s.len() - 1].at {
+                let k = s.partition_point(|d| d.at < at).clamp(1, s.len() - 1);
+                let (a, b) = (s[k - 1], s[k]);
+                let wide = (b.at - a.at).max(1e-6);
+                return Some((a.p.lerp(b.p, sat((at - a.at) / wide)), (b.p - a.p) * (1.0 / (wide * self.span)), b.wide));
+            }
+            before = Some(s[s.len() - 1]);
+        }
+        None
+    }
+
+    /// The drop at the point of the pen, where the gold is hottest. The band ends square there, and this rounds it off.
+    /// It comes when more than half of the open time is over, for until then the band is bright enough by itself, and it
+    /// lies a little nearer to `eye` than the band, which would hide it. What the band draws last is seen for the shortest
+    /// time and so looks finer than it is, and the drop is as fine as that.
+    pub fn drop(&self, t: f32, open: f32, eye: V3, out: &mut Vec<Fleck>) {
+        if self.sparks <= 0.0 || t >= self.until {
+            return;
+        }
+        const SINCE: f32 = 0.55;
+        let (from, to) = (t + open * SINCE, t + open);
+        let (Some((a, _, wide)), Some((b, _, _))) = (self.pen(from), self.pen(to)) else {
+            return;
+        };
+        if wide <= 0.0 {
+            return;
+        }
+        let before = |p: V3| p + (eye - p).unit() * (wide * 1.6);
+        let (at, to) = (before(self.pose(from).point(a)), before(self.pose(to).point(b)));
+        out.push(Fleck { at, to, r: wide * 0.84, light: ink::HOT * 5.0, hides: 0.0, since: SINCE });
+    }
+
+    /// Sparks that fly from the pen. Each is told by the moment in which it was born.
+    pub fn shower(&self, t: f32, open: f32, seed: u32, out: &mut Vec<Fleck>) {
+        if self.sparks <= 0.0 || t >= self.until {
+            return;
+        }
+        const RATE: f32 = 2600.0;
+        const LIFE: f32 = 1.25;
+        let first = ((t - self.from - LIFE) * RATE).max(0.0) as i32;
+        let last = ((t - self.from) * RATE) as i32;
+        for k in first..=last {
+            let u = |i: u32| unit_of(hash2(k as u32, seed * 64 + 5200 + i));
+            let born = self.from + (k as f32 + u(0)) / RATE;
+            let life = LIFE * (0.16 + 0.84 * u(1) * u(1));
+            let a = t - born;
+            if !(0.0..life).contains(&a) {
+                continue;
+            }
+            let Some((p, way, _)) = self.pen(born) else {
+                continue;
+            };
+            let pose = self.pose(born);
+            let (p, way) = (pose.point(p), pose.way(way));
+            let z = 2.0 * u(2) - 1.0;
+            let (r, turn) = ((1.0 - z * z).sqrt(), u(3) * 2.0 * PI);
+            let throw = v3(r * turn.cos(), z, r * turn.sin()) * (self.sparks * (0.25 + 0.75 * u(4) * u(4)));
+            // They keep a little of the pen's way, are held back by the air, and drift down.
+            let place = |t: f32| {
+                let a = t - born;
+                let slow = (1.0 - (-a * 3.2).exp()) / 3.2;
+                let sway = v3(noise3(v3(a * 2.0, k as f32 * 1.7, 0.0)), 0.0, noise3(v3(a * 2.0, k as f32 * 1.7, 9.0))) * (0.10 * self.sparks * a);
+                p + (throw + way * 0.10) * slow + v3(0.0, -0.55 * self.sparks * a * a, 0.0) + sway
+            };
+            let old = a / life;
+            // White hot, then gold, then the red of embers.
+            let heat = v3(1.0, 0.34, 0.05).lerp(GOLD, sat(3.0 - 3.0 * old)).lerp(v3(1.0, 0.86, 0.60), sat(1.0 - 2.2 * old));
+            let heat = heat * (lerp(24.0, 6.0, sat(old * 1.6)) * (1.0 - old * old));
+            // Most are dust, and a few are large.
+            let r = self.sparks * (0.0006 + 0.0009 * u(5) + 0.0026 * u(6).powi(9)) * (1.0 - 0.4 * old);
+            out.push(Fleck { at: place(t), to: place(t + open), r, light: heat, hides: 0.0, since: 0.0 });
+        }
+    }
+}
+
+/// One lamp for a length of the line with the area `face`, whose brightest place is at `mid` over that.
+fn add(out: &mut Vec<Lamp>, face: f32, mid: V3, wide: f32, pose: &Pose, power: f32) {
+    if face <= 0.0 {
+        return;
+    }
+    let r = wide.max(1e-5) * 1.6;
+    // A band is seen from its broad side or from its edge, and gives about two thirds of its face on the whole.
+    out.push(Lamp::ball(pose.point(mid * (1.0 / face)), r, GOLD * (0.66 * power * face / (PI * r * r)), 0.0, role::INK));
+}

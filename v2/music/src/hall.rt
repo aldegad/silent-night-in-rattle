@@ -1,0 +1,223 @@
+//! Rooms. From every place on their floor a sound comes to the two microphones straight, then from the walls, the floor
+//! and the ceiling one after another, as if from their mirror images, and at last from everywhere at once, dying away,
+//! the high tones sooner than the low ones.
+
+use crate::filter::{Biquad, Hiss};
+use crate::fourier::Pair;
+use crate::{db, SPEED};
+use maths::Dice;
+
+/// Metres to a second.
+const SOUND: f64 = 343.0;
+
+pub struct Room {
+    /// Its width, its depth and its height, in metres. The microphones stand at the origin, `high` above the floor and
+    /// `behind` in front of the wall at the listener's back.
+    pub wide: f64,
+    pub deep: f64,
+    pub tall: f64,
+    pub high: f64,
+    pub behind: f64,
+    /// How far apart the two are for what comes back from the walls, and how far each is turned out, in radians. For what
+    /// comes straight they are half as far apart, about as the ears are, so that the two sides may still be put together
+    /// into one without much harm.
+    pub apart: f64,
+    pub turned: f64,
+    /// What a wall sends back, and the pitch above which it does not.
+    pub wall: f64,
+    pub dull: f64,
+    /// How much of that comes back scattered.
+    pub rough: f64,
+    /// The seconds in which each octave from 125 hertz up falls by 60 decibels, and how strong it is, in decibels.
+    pub ring: [f64; 8],
+    pub tone: [f64; 8],
+    /// How strong what comes from everywhere is, against what a room of that size and that ring has.
+    pub full: f64,
+    /// The seconds it takes to fill the room.
+    pub fills: f64,
+    pub seed: u64,
+}
+
+/// The hall that everyone plays in. It is a big one, of stone and old wood.
+pub const HALL: Room = Room {
+    wide: 23.0,
+    deep: 42.0,
+    tall: 17.0,
+    high: 3.4,
+    behind: 24.0,
+    apart: 0.34,
+    turned: 0.92,
+    wall: 0.84,
+    dull: 6_500.0,
+    rough: 0.45,
+    ring: [2.25, 2.35, 2.35, 2.25, 2.05, 1.60, 1.05, 0.60],
+    tone: [-4.5, -4.0, -2.3, -0.5, -0.5, -1.5, -3.5, -8.0],
+    // The microphones hang nearer to the players than a seat in the hall is.
+    full: 0.62,
+    fills: 0.045,
+    seed: 1818,
+};
+
+/// What a big ball of glass makes of a sound inside it: it goes round and round, and only the middle of it is left.
+pub const GLOBE: Room = Room {
+    ring: [3.0, 4.2, 5.2, 5.0, 4.0, 2.6, 1.4, 0.7],
+    tone: [-16.0, -7.0, -1.0, 0.0, -3.0, -9.0, -16.0, -24.0],
+    fills: 0.30,
+    seed: 1820,
+    ..HALL
+};
+
+/// The room with the fire, where the box stands on the table.
+pub const ROOM: Room = Room {
+    wide: 5.4,
+    deep: 6.6,
+    tall: 2.8,
+    high: 1.35,
+    behind: 3.6,
+    apart: 0.20,
+    turned: 0.80,
+    wall: 0.70,
+    dull: 3_800.0,
+    rough: 0.5,
+    ring: [0.46, 0.42, 0.38, 0.34, 0.31, 0.27, 0.22, 0.16],
+    tone: [-2.0, 0.0, 0.0, 0.0, -0.5, -1.5, -3.0, -6.0],
+    full: 0.75,
+    fills: 0.007,
+    seed: 1819,
+};
+
+/// Weights to put a sound between two samples.
+fn put(out: &mut [Pair], ear: usize, at: f64, gain: f64, wide: f64) {
+    // `wide` is how many samples it is smeared over, which takes the high tones away.
+    let half = 8.0 + wide * 2.0;
+    let from = (at - half).ceil().max(0.0) as usize;
+    let to = ((at + half) as usize + 1).min(out.len());
+    let mut sum = 0.0;
+    let weight = |i: usize| {
+        let x = (i as f64 - at) / wide.max(1.0);
+        let s = if x.abs() < 1e-9 { 1.0 } else { (3.141_592_653_589_793 * x).sin() / (3.141_592_653_589_793 * x) };
+        let u = (i as f64 - at) / half;
+        s * (0.5 + 0.5 * (3.141_592_653_589_793 * u).cos())
+    };
+    for i in from..to {
+        sum += weight(i);
+    }
+    if sum.abs() < 1e-6 {
+        return;
+    }
+    for i in from..to {
+        out[i][ear] += weight(i) * gain / sum;
+    }
+}
+
+/// How a sound from a place comes to the two microphones straight and by the nearest walls. `x` is to the right, `y` is
+/// away from them, `z` is above the floor. A sound one metre off would come with a strength of one.
+pub fn near(r: &Room, x: f64, y: f64, z: f64) -> Vec<Pair> {
+    let speed = SPEED as f64;
+    let last = 0.115f64.min(0.004 * r.deep);
+    let mut out = vec![[0.0f64; 2]; ((last + 0.03) * speed) as usize];
+    let mut dice = Dice::new(r.seed * 31 + ((x * 100.0) as i64 as u64 & 0xffff) * 7 + ((y * 100.0) as i64 as u64 & 0xffff));
+    // Where the middle of the hall lies from the microphones.
+    let (cy, cz) = (r.deep * 0.5 - r.behind, r.tall * 0.5 - r.high);
+    let from = [x, y - cy, z - r.high - cz];
+    let size = [r.wide, r.deep, r.tall];
+    let straight = (x * x + y * y + (z - r.high) * (z - r.high)).sqrt();
+    let reach = straight + last * SOUND;
+    for i in -3i32..4 {
+        for j in -3i32..4 {
+            for k in -3i32..4 {
+                let bounces = i.abs() + j.abs() + k.abs();
+                if bounces > 4 {
+                    continue;
+                }
+                let turn = |n: i32, p: f64, s: f64| n as f64 * s + if n % 2 == 0 { p } else { -p };
+                let mut at = [turn(i, from[0], size[0]), turn(j, from[1], size[1]) + cy, turn(k, from[2], size[2]) + cz];
+                if bounces > 0 {
+                    // No wall is as flat as a mirror.
+                    for a in at.iter_mut() {
+                        *a += dice.off(0.35) as f64;
+                    }
+                }
+                let far = (at[0] * at[0] + at[1] * at[1] + at[2] * at[2]).sqrt();
+                if far > reach {
+                    continue;
+                }
+                let kept = r.wall.powi(bounces);
+                for ear in 0..2 {
+                    let side = if ear == 0 { -1.0 } else { 1.0 };
+                    let apart = if bounces == 0 { r.apart * 0.5 } else { r.apart };
+                    let (dx, dy) = (at[0] - side * apart * 0.5, at[1]);
+                    let d = (dx * dx + dy * dy + at[2] * at[2]).sqrt().max(0.3);
+                    // The microphone hears best what is in front of it.
+                    let (s, c) = r.turned.sin_cos();
+                    let ahead = (dx * side * s + dy * c) / d;
+                    let hears = 0.56 + 0.44 * ahead;
+                    // The first way that any sound can come is taken as no time at all.
+                    let when = (d - straight).max(-0.6) / SOUND * speed + 40.0;
+                    let g = kept * hears / d;
+                    let smear = 1.0 + bounces as f64 * speed * 0.5 / r.dull * 0.35 + (d / 60.0);
+                    if bounces == 0 {
+                        put(&mut out, ear, when, g, 1.0 + d / 80.0);
+                    } else {
+                        put(&mut out, ear, when, g * (1.0 - r.rough), smear);
+                    }
+                }
+                if bounces > 0 {
+                    let g = kept / far * r.rough;
+                    for _ in 0..7 {
+                        let u = dice.unit() as f64;
+                        let when = ((far - straight) / SOUND + 0.000_5 + 0.011 * u * u) * speed + 40.0;
+                        let to = 0.5 + 0.35 * dice.off(1.0) as f64;
+                        let sign = if dice.unit() < 0.5 { -1.0 } else { 1.0 };
+                        put(&mut out, 0, when + dice.off(8.0) as f64, sign * g * (1.0 - to) * 0.62, 2.2);
+                        put(&mut out, 1, when + dice.off(8.0) as f64, sign * g * to * 0.62, 2.2);
+                    }
+                }
+            }
+        }
+    }
+    let n = out.len();
+    let fade = (0.03 * speed) as usize;
+    for i in 0..fade {
+        let e = i as f64 / fade as f64;
+        out[n - 1 - i][0] *= e;
+        out[n - 1 - i][1] *= e;
+    }
+    out
+}
+
+/// What comes from everywhere, for one clap a metre away. In a room of `v` cubic metres that rings for `t` seconds it is
+/// 31200 t / v times as strong as what comes straight over ten metres. The microphones, which hear less from behind,
+/// take three eighths of that.
+pub fn far(r: &Room) -> Vec<Pair> {
+    let speed = SPEED as f64;
+    let most = r.ring.iter().fold(0.0f64, |a, b| a.max(*b));
+    let n = ((most * 1.25) * speed) as usize;
+    let mut out = vec![[0.0f64; 2]; n];
+    let mut dice = Dice::new(r.seed);
+    // The noise dies away by the factor of a million in `t` seconds, so that its strength is in the first of them.
+    let size = r.wide * r.deep * r.tall;
+    let strong = (312.0 * 0.378 * 13.8 / (size * speed)).sqrt();
+    for k in 0..8 {
+        let f = 125.0 * (1u32 << k) as f64;
+        // The two hear the low tones much alike, and the high ones less.
+        let alike: f64 = [0.62, 0.42, 0.26, 0.18, 0.14, 0.12, 0.12, 0.12][k];
+        let mut hiss = [Hiss::new(dice.bits() as u64), Hiss::new(dice.bits() as u64), Hiss::new(dice.bits() as u64)];
+        let mut band = [Biquad::band(f, 1.35), Biquad::band(f, 1.35)];
+        let fall = (-6.907_755_278_982_137 / (r.ring[k] * speed)).exp();
+        let mut g = db(r.tone[k]) * 1.732 * strong;
+        let own = (1.0 - alike * alike).sqrt();
+        for o in out.iter_mut() {
+            let both = hiss[2].next() * alike;
+            o[0] += band[0].next(hiss[0].next() * own + both) * g;
+            o[1] += band[1].next(hiss[1].next() * own + both) * g;
+            g *= fall;
+        }
+    }
+    let up = r.fills * speed;
+    for (i, o) in out.iter_mut().enumerate() {
+        let e = (1.0 - (-(i as f64) / up).exp()) * r.full;
+        *o = [o[0] * e, o[1] * e];
+    }
+    out
+}

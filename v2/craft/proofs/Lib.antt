@@ -1,0 +1,3 @@
+-- That a model shows its own tree.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

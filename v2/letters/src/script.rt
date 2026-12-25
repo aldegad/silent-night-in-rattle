@@ -1,0 +1,477 @@
+//! A running hand. Each letter is a few strokes of a pointed pen, and a stroke is a few points with the breadth of the
+//! line there. Hobby's curves join them, as they do the letters of METAFONT.
+//!
+//! One unit is as high as a small letter without a stem. The letters are told upright, and lean when they are written.
+
+use std::f32::consts::PI;
+
+/// Across, up, and the breadth of the line. The fourth number is the way of the line there in degrees, or `FREE`.
+type Knot = [f32; 4];
+const FREE: f32 = 1.0e4;
+
+/// The breadth of a hairline, of a turn, and of a stroke that is pressed.
+const H: f32 = 0.044;
+const T: f32 = 0.055;
+const S: f32 = 0.200;
+/// How far a letter leans for each unit of its height.
+pub const LEAN: f32 = 0.48;
+
+/// A touch of the pen: where it is, how broad the line is there, and when it is there, from 0 to 1 for a whole line.
+#[derive(Clone, Copy)]
+pub struct Touch {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub at: f32,
+}
+
+fn k(x: f32, y: f32, w: f32) -> Knot {
+    [x, y, w, FREE]
+}
+
+fn kd(x: f32, y: f32, w: f32, way: f32) -> Knot {
+    [x, y, w, way]
+}
+
+// ---- The parts that letters share ----
+
+/// The foot of a stem: it turns and leaves for the next letter.
+fn foot(x: f32, w: f32, out: f32) -> Vec<Knot> {
+    vec![kd(x, 0.38, w, -90.0), kd(x + 0.175, 0.0, T, 10.0), k(x + out, 0.52, H)]
+}
+
+fn stem(x: f32, top: f32) -> Vec<Knot> {
+    [vec![kd(x, top, S * 0.55, -90.0), k(x, top * 0.55 + 0.17, S)], foot(x, S, 0.50)].concat()
+}
+
+fn arch(x: f32) -> Vec<Knot> {
+    vec![kd(x, 0.10, H, 82.0), k(x + 0.36, 0.95, T), k(x + 0.52, 0.93, H * 2.0), k(x + 0.60, 0.66, S * 0.95)]
+}
+
+fn tall(x: f32) -> Vec<Knot> {
+    vec![k(x - 0.02, 0.62, H), k(x + 0.25, 1.80, H), k(x + 0.17, 2.66, T), k(x + 0.005, 2.25, S * 0.6), kd(x, 1.45, S, -90.0)]
+}
+
+fn oval(x: f32) -> Vec<Knot> {
+    vec![k(x + 0.55, 0.88, T), k(x + 0.31, 1.02, T), k(x, 0.50, S), kd(x + 0.23, 0.0, T, 5.0), k(x + 0.50, 0.46, H), kd(x + 0.62, 1.0, H, 82.0)]
+}
+
+fn tail(x: f32) -> Vec<Knot> {
+    vec![
+        kd(x, 1.0, S * 0.55, -90.0),
+        k(x, 0.4, S),
+        kd(x, -0.55, S, -90.0),
+        k(x - 0.10, -1.35, S * 0.45),
+        kd(x - 0.34, -1.62, T, 180.0),
+        k(x - 0.50, -1.30, H),
+        k(x + 0.02, -0.34, H),
+        k(x + 0.50, 0.52, H),
+    ]
+}
+
+fn post(x: f32) -> Vec<Knot> {
+    vec![kd(x, 1.0, S * 0.55, -90.0), k(x, 0.5, S), kd(x, 0.0, S * 0.8, -90.0)]
+}
+
+/// A letter: how far it is to the next, where the hairline from the last one ends if that is a stroke of its own, its
+/// strokes, and the marks that are set when the word is done.
+struct Letter {
+    on: f32,
+    up: Option<Knot>,
+    strokes: Vec<Vec<Knot>>,
+    late: Vec<Vec<Knot>>,
+}
+
+fn letter(c: char) -> Letter {
+    let make = |on: f32, up: Option<Knot>, strokes: Vec<Vec<Knot>>, late: Vec<Vec<Knot>>| Letter { on, up, strokes, late };
+    let curl = |far: f32| vec![k(-0.86 * far, 1.62, S * 0.55), k(-0.62 * far, 2.36, H), k(-0.04, 2.58, T), k(0.05, 1.62, S * 0.5), k(-0.08, 0.40, S * 0.5), kd(-0.46, -0.02, H, 180.0), k(-0.74, 0.28, S * 0.55)];
+    match c {
+        'i' => make(0.64, Some(kd(0.0, 1.0, H, 66.0)), vec![stem(0.0, 1.0)], vec![vec![k(0.02, 1.52, 0.18), k(0.035, 1.55, 0.18)]]),
+        'l' => make(0.64, None, vec![[tall(0.0), foot(0.0, S, 0.50)].concat()], vec![]),
+        'e' => make(0.74, None, vec![vec![k(0.10, 0.50, H), k(0.37, 0.78, H), k(0.25, 1.02, T), k(0.0, 0.52, S), kd(0.25, 0.0, T, 8.0), k(0.62, 0.52, H)]], vec![]),
+        'n' => make(1.24, Some(kd(0.0, 1.0, H, 66.0)), vec![post(0.0), [arch(0.0), foot(0.60, S, 0.50)].concat()], vec![]),
+        'm' => make(1.84, Some(kd(0.0, 1.0, H, 66.0)), vec![post(0.0), [arch(0.0), vec![kd(0.60, 0.0, S * 0.8, -90.0)]].concat(), [arch(0.60), foot(1.20, S, 0.50)].concat()], vec![]),
+        'h' => make(1.24, None, vec![[tall(0.0), vec![kd(0.0, 0.0, S * 0.8, -90.0)]].concat(), [arch(0.0), foot(0.60, S, 0.50)].concat()], vec![]),
+        't' => make(0.64, Some(kd(0.0, 1.80, H, 74.0)), vec![stem(0.0, 1.80)], vec![vec![k(-0.36, 1.15, H), k(0.05, 1.20, 0.09), k(0.54, 1.29, H)]]),
+        'a' => make(1.24, Some(kd(0.02, 0.60, H, 66.0)), vec![oval(0.0), stem(0.62, 1.0)], vec![]),
+        'u' => make(
+            1.24,
+            Some(kd(0.0, 1.0, H, 66.0)),
+            vec![vec![kd(0.0, 1.0, S * 0.55, -90.0), k(0.0, 0.65, S), kd(0.0, 0.38, S, -90.0), kd(0.21, 0.0, T, 8.0), k(0.50, 0.50, H), kd(0.62, 1.0, H, 82.0)], stem(0.62, 1.0)],
+            vec![],
+        ),
+        'd' => make(1.24, Some(kd(0.02, 0.60, H, 66.0)), vec![oval(0.0), stem(0.62, 2.42)], vec![]),
+        'o' => make(
+            0.96,
+            Some(kd(0.02, 0.60, H, 66.0)),
+            vec![vec![k(0.50, 0.90, T), k(0.28, 1.02, T), k(0.0, 0.50, S), kd(0.26, 0.0, T, 5.0), k(0.54, 0.54, S * 0.6), k(0.34, 0.99, T), k(0.44, 0.80, H), k(0.90, 0.94, H)]],
+            vec![],
+        ),
+        'k' => make(
+            1.10,
+            None,
+            vec![
+                [tall(0.0), vec![kd(0.0, 0.0, S * 0.8, -90.0)]].concat(),
+                vec![kd(0.0, 0.10, H, 82.0), k(0.34, 0.97, T), k(0.50, 0.78, S * 0.6), k(0.12, 0.50, H), k(0.38, 0.34, S * 0.9), kd(0.60, 0.0, T, 10.0), k(1.00, 0.52, H)],
+            ],
+            vec![],
+        ),
+        'x' => make(
+            1.10,
+            Some(kd(0.0, 0.84, H, 60.0)),
+            vec![vec![k(0.0, 0.84, H), k(0.16, 1.0, T), k(0.33, 0.52, S), kd(0.52, 0.0, T, 10.0), k(0.98, 0.52, H)]],
+            vec![vec![k(0.72, 1.02, T * 1.5), k(0.34, 0.50, H * 1.3), k(-0.08, 0.0, T * 1.5)]],
+        ),
+        'g' => make(1.24, Some(kd(0.02, 0.60, H, 66.0)), vec![oval(0.0), tail(0.62)], vec![]),
+        'y' => make(
+            1.24,
+            Some(kd(0.0, 1.0, H, 66.0)),
+            vec![vec![kd(0.0, 1.0, S * 0.55, -90.0), k(0.0, 0.65, S), kd(0.0, 0.38, S, -90.0), kd(0.21, 0.0, T, 8.0), k(0.50, 0.50, H), kd(0.62, 1.0, H, 82.0)], tail(0.62)],
+            vec![],
+        ),
+        'r' => make(0.92, Some(kd(0.02, 1.14, H, 70.0)), vec![vec![kd(0.02, 1.14, T, -62.0), kd(0.16, 0.97, T, -8.0), k(0.30, 0.84, S * 0.8), kd(0.30, 0.38, S, -90.0), kd(0.475, 0.0, T, 10.0), k(0.80, 0.52, H)]], vec![]),
+        's' => make(
+            0.80,
+            Some(kd(0.24, 1.16, H, 68.0)),
+            vec![vec![kd(0.24, 1.16, H, -88.0), k(0.27, 0.82, S * 0.7), k(0.38, 0.36, S), kd(0.17, 0.0, T, 180.0), k(-0.06, 0.15, S * 0.5)], vec![kd(-0.06, 0.15, H, -50.0), kd(0.20, 0.0, H, 10.0), k(0.68, 0.52, H)]],
+            vec![],
+        ),
+        'S' => make(
+            1.22,
+            None,
+            vec![vec![
+                k(-3.10, 1.55, H), k(-1.75, 0.35, S * 0.35), k(0.05, 0.50, H), k(1.02, 1.95, H), k(0.92, 2.86, T), k(0.46, 2.38, S * 0.7),
+                k(0.60, 1.52, S * 1.25), k(0.74, 0.74, S * 1.15), kd(0.30, -0.02, T, 180.0), k(-0.30, 0.42, S * 0.55), k(0.02, 0.88, H),
+            ]],
+            vec![],
+        ),
+        'N' => make(
+            2.16,
+            None,
+            vec![curl(1.0), vec![kd(-0.02, 2.66, S * 0.45, -58.0), k(0.54, 1.30, S * 1.25), kd(1.06, 0.0, S * 0.35, -64.0)], vec![kd(1.06, 0.0, H, 88.0), k(1.14, 1.50, H), k(1.46, 2.80, H), k(2.10, 3.22, T), k(2.75, 2.86, S * 0.5), k(2.45, 2.50, H)]],
+            vec![],
+        ),
+        'M' => make(
+            2.22,
+            None,
+            vec![
+                curl(1.13),
+                vec![kd(-0.02, 2.70, S * 0.45, -70.0), k(0.34, 1.30, S * 1.1), kd(0.64, 0.06, S * 0.35, -74.0)],
+                vec![kd(0.64, 0.06, H, 82.0), k(0.94, 1.55, H), kd(1.30, 2.80, H, 70.0)],
+                [vec![kd(1.30, 2.80, S * 0.5, -90.0), kd(1.36, 1.40, S * 1.2, -90.0)], foot(1.36, S * 1.1, 0.62)].concat(),
+            ],
+            vec![],
+        ),
+        'K' => make(
+            1.80,
+            None,
+            vec![
+                curl(1.0),
+                vec![k(1.52, 2.44, S * 0.5), k(1.28, 2.70, T), k(0.86, 2.18, S * 0.55), k(0.10, 1.34, H), k(0.28, 1.22, H), k(0.74, 0.66, S * 1.2), kd(1.14, 0.0, T, 10.0), k(1.66, 0.52, H)],
+            ],
+            vec![],
+        ),
+        '@' => make(
+            2.02,
+            None,
+            vec![vec![
+                k(1.10, 0.92, T), k(0.86, 1.02, T), k(0.56, 0.56, S * 0.9), k(0.76, 0.16, T), k(1.04, 0.56, H), kd(1.18, 1.04, H, 80.0),
+            ], vec![
+                kd(1.18, 1.04, S * 0.4, -90.0), k(1.12, 0.46, S * 0.8), k(1.32, 0.12, T), k(1.66, 0.56, T), k(1.50, 1.36, S * 0.5), k(0.86, 1.70, T), k(0.06, 1.10, S * 0.9), k(0.04, 0.04, S * 0.9), k(0.70, -0.42, T), k(1.44, -0.20, H),
+            ]],
+            vec![],
+        ),
+        '_' => make(1.42, None, vec![vec![k(0.0, -0.20, H), k(0.55, -0.24, S * 0.6), k(1.14, -0.17, H)]], vec![]),
+        'C' => make(
+            1.66,
+            None,
+            vec![vec![
+                k(-1.95, 2.30, H), k(-0.60, 3.10, T), k(0.95, 3.02, S * 0.45), k(1.52, 2.36, H), k(1.10, 1.98, T), k(0.84, 2.36, H), k(1.02, 2.80, T),
+                k(0.70, 2.72, H), k(0.16, 1.95, S * 0.9), k(0.0, 1.0, S * 1.3), k(0.36, 0.06, S * 0.5), k(0.76, 0.0, T), k(1.50, 0.52, H),
+            ]],
+            vec![],
+        ),
+        _ => make(0.9, None, vec![], vec![]),
+    }
+}
+
+// ---- Hobby's curves ----
+
+fn wrap(a: f32) -> f32 {
+    a - 2.0 * PI * (a / (2.0 * PI)).round()
+}
+
+/// How far the handles reach, for the turns at either end of a piece.
+fn reach(a: f32, b: f32) -> f32 {
+    let (sa, sb, ca, cb) = (a.sin(), b.sin(), a.cos(), b.cos());
+    (2.0 + 2.0f32.sqrt() * (sa - sb / 16.0) * (sb - sa / 16.0) * (ca - cb)) / (3.0 * (1.0 + 0.5 * (5.0f32.sqrt() - 1.0) * ca + 0.5 * (3.0 - 5.0f32.sqrt()) * cb))
+}
+
+/// The pieces of the curve through `z`, each with the four points of a cubic. The ways at the ends are in radians.
+fn pieces(z: &[(f32, f32)], first: Option<f32>, last: Option<f32>) -> Vec<[(f32, f32); 4]> {
+    let n = z.len() - 1;
+    let d: Vec<f32> = (0..n).map(|i| ((z[i + 1].0 - z[i].0).powi(2) + (z[i + 1].1 - z[i].1).powi(2)).sqrt().max(1e-6)).collect();
+    let arg: Vec<f32> = (0..n).map(|i| (z[i + 1].1 - z[i].1).atan2(z[i + 1].0 - z[i].0)).collect();
+    let mut psi = vec![0.0f32; n + 1];
+    for i in 1..n {
+        psi[i] = wrap(arg[i] - arg[i - 1]);
+    }
+    let mut turn = vec![0.0f32; n + 1];
+    if n > 1 || first.is_some() || last.is_some() {
+        // Three numbers to a row: what stands before the diagonal, on it, and after it.
+        let mut row = vec![[0.0f32; 4]; n + 1];
+        row[0] = match first {
+            Some(a) => [0.0, 1.0, 0.0, wrap(a - arg[0])],
+            None => [0.0, 1.0, 1.0, -psi[1.min(n)] * if n > 1 { 1.0 } else { 0.0 }],
+        };
+        for i in 1..n {
+            row[i] = [1.0 / d[i - 1], 2.0 / d[i - 1] + 2.0 / d[i], 1.0 / d[i], -2.0 * psi[i] / d[i - 1] - psi[i + 1] / d[i]];
+        }
+        row[n] = match last {
+            Some(a) => [0.0, 1.0, 0.0, wrap(a - arg[n - 1])],
+            None => [1.0, 1.0, 0.0, 0.0],
+        };
+        for i in 1..=n {
+            let f = row[i][0] / row[i - 1][1];
+            row[i][1] -= f * row[i - 1][2];
+            row[i][3] -= f * row[i - 1][3];
+        }
+        turn[n] = row[n][3] / row[n][1];
+        for i in (0..n).rev() {
+            turn[i] = (row[i][3] - row[i][2] * turn[i + 1]) / row[i][1];
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let (a, b) = (turn[i], -psi[i + 1] - turn[i + 1]);
+            let (dx, dy) = (z[i + 1].0 - z[i].0, z[i + 1].1 - z[i].1);
+            let spin = |t: f32, r: f32| ((dx * t.cos() - dy * t.sin()) * r, (dx * t.sin() + dy * t.cos()) * r);
+            let (u, v) = (spin(a, reach(a, b)), spin(-b, reach(b, a)));
+            [z[i], (z[i].0 + u.0, z[i].1 + u.1), (z[i + 1].0 - v.0, z[i + 1].1 - v.1), z[i + 1]]
+        })
+        .collect()
+}
+
+/// The touches along a stroke, `step` apart. When the pen is there is told later.
+fn along(knots: &[Knot], lean: f32, step: f32, out: &mut Vec<Touch>) {
+    let z: Vec<(f32, f32)> = knots.iter().map(|q| (q[0] + lean * q[1], q[1])).collect();
+    let way = |q: &Knot| {
+        if q[3] < FREE {
+            let a = q[3] * PI / 180.0;
+            Some(a.sin().atan2(a.cos() + lean * a.sin()))
+        } else {
+            None
+        }
+    };
+    let n = knots.len() - 1;
+    let mut i = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && way(&knots[j]).is_none() {
+            j += 1;
+        }
+        for (q, p) in pieces(&z[i..=j], way(&knots[i]), way(&knots[j])).into_iter().enumerate() {
+            let (wa, wb) = (knots[i + q][2], knots[i + q + 1][2]);
+            let long = ((p[3].0 - p[0].0).powi(2) + (p[3].1 - p[0].1).powi(2)).sqrt();
+            let m = ((long / step).ceil() as usize).max(4);
+            let last = i + q + 1 == n;
+            for e in 0..m + if last { 1 } else { 0 } {
+                let t = e as f32 / m as f32;
+                let s = 1.0 - t;
+                let (a, b, c, f) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+                let ease = t * t * (3.0 - 2.0 * t);
+                out.push(Touch {
+                    x: a * p[0].0 + b * p[1].0 + c * p[2].0 + f * p[3].0,
+                    y: a * p[0].1 + b * p[1].1 + c * p[2].1 + f * p[3].1,
+                    w: wa + (wb - wa) * ease,
+                    at: 0.0,
+                });
+            }
+        }
+        i = j;
+    }
+}
+
+// ---- Writing ----
+
+/// The strokes of a word that begins at `x`, in the order in which they are written, and where the next one could begin.
+fn word(text: &str, x: f32) -> (Vec<Vec<Knot>>, Vec<Vec<Knot>>, f32) {
+    let mut x = x;
+    let (mut out, mut late) = (Vec::new(), Vec::new());
+    let mut run: Vec<Knot> = Vec::new();
+    for c in text.chars() {
+        let l = letter(c);
+        let there = |s: &Vec<Knot>| -> Vec<Knot> { s.iter().map(|q| [q[0] + x, q[1], q[2], q[3]]).collect() };
+        for (i, s) in l.strokes.iter().enumerate() {
+            let s = there(s);
+            if i == 0 {
+                if let Some(u) = l.up {
+                    if run.is_empty() {
+                        run.push(k(x + u[0] - 0.42, 0.42, H));
+                    }
+                    run.push([u[0] + x, u[1], u[2], u[3]]);
+                } else if !run.is_empty() {
+                    run.extend(s);
+                    continue;
+                }
+            }
+            if run.len() > 1 {
+                out.push(run);
+            }
+            run = s;
+        }
+        // These stand alone.
+        if matches!(c, 'S' | 'N' | '@' | '_') {
+            out.push(run);
+            run = Vec::new();
+        }
+        late.extend(l.late.iter().map(there));
+        x += l.on;
+    }
+    if run.len() > 1 {
+        out.push(run);
+    }
+    (out, late, x)
+}
+
+/// A line of writing: its strokes, one after another, and how far it reaches to the left, the right, down and up.
+pub struct Line {
+    pub strokes: Vec<Vec<Touch>>,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// Writes two words, and then one long sweep under both of them and back.
+pub fn line(first: &str, second: &str, gap: f32) -> Line {
+    let (mut all, late, x) = word(first, 0.0);
+    all.extend(late);
+    let (body, late, end) = word(second, x + gap);
+    all.extend(body);
+    all.extend(late);
+    // It goes on from where the last letter ended.
+    let from = end - 0.14;
+    let wide = end;
+    let sweep = [
+        kd(from, 0.52, H, 60.0),
+        k(end + 0.34, 0.92, H),
+        k(end + 0.72, 0.42, T),
+        k(end + 0.10, -1.10, S * 0.45),
+        k(end - wide * 0.36, -2.02, S * 1.10),
+        k(end - wide * 0.86, -1.74, S * 0.60),
+        k(end - wide - 0.45, -2.16, H),
+        k(end - wide * 0.84, -2.68, T),
+        k(end - wide * 0.38, -2.84, S * 0.85),
+        k(end + 1.30, -1.90, S * 0.45),
+        k(end + 3.90, -0.55, H * 0.4),
+    ];
+    all.push(sweep.to_vec());
+    finished(&all, LEAN)
+}
+
+/// Writes a name: some words, one after another, and no sweep.
+pub fn name(words: &[&str], gap: f32) -> Line {
+    let mut all = Vec::new();
+    let mut x = 0.0;
+    for w in words {
+        let (body, late, end) = word(w, x);
+        all.extend(body);
+        all.extend(late);
+        x = end + gap;
+    }
+    finished(&all, LEAN)
+}
+
+/// A bear's face with a bow tie, in a few strokes, after a drawing by hand: the mark under the film.
+pub fn face() -> Line {
+    // The drawing's own measures, a hundred to a unit, down from the top.
+    let at = |w: f32, points: &[(f32, f32)]| -> Vec<Knot> {
+        let n = points.len() - 1;
+        points.iter().enumerate().map(|(i, (x, y))| k((x - 470.0) * 0.01, (330.0 - y) * 0.01, if i == 0 || i == n { w * 0.55 } else { w })).collect()
+    };
+    let curl = |x: f32, y: f32, a: f32, b: f32, lean: f32, turns: f32, from: f32| -> Vec<(f32, f32)> {
+        let n = (turns * 8.0) as usize;
+        (0..=n)
+            .map(|i| i as f32 / n as f32)
+            .map(|t| {
+                let (r, q) = (1.0 - 0.80 * t, from + t * turns * 2.0 * PI);
+                let (u, v) = (a * r * q.cos(), b * r * q.sin());
+                (x + u * lean.cos() - v * lean.sin(), y + u * lean.sin() + v * lean.cos())
+            })
+            .collect()
+    };
+    let (line, thick) = (0.105f32, 0.150f32);
+    let all = vec![
+        at(line, &[(218.0, 252.0), (190.0, 205.0), (194.0, 142.0), (238.0, 101.0), (300.0, 97.0), (344.0, 122.0), (361.0, 152.0)]),
+        at(line, &[(361.0, 152.0), (418.0, 141.0), (502.0, 140.0), (578.0, 163.0)]),
+        at(line, &[(578.0, 163.0), (602.0, 130.0), (662.0, 112.0), (736.0, 144.0), (785.0, 214.0), (774.0, 276.0), (722.0, 296.0)]),
+        at(line, &[(722.0, 296.0), (762.0, 346.0), (768.0, 412.0), (738.0, 466.0), (656.0, 500.0), (470.0, 514.0), (290.0, 500.0), (206.0, 456.0), (172.0, 380.0), (184.0, 300.0), (218.0, 252.0)]),
+        at(line * 0.8, &curl(272.0, 164.0, 34.0, 22.0, -0.30, 1.8, 0.5)),
+        at(line * 0.8, &curl(676.0, 206.0, 38.0, 22.0, 0.95, 1.8, 0.5)),
+        at(thick, &curl(343.0, 323.0, 27.0, 23.0, 0.2, 2.2, 0.0)),
+        at(thick, &curl(567.0, 325.0, 27.0, 24.0, -0.2, 2.2, 0.0)),
+        at(line, &curl_ring(453.0, 391.0, 102.0, 62.0)),
+        at(thick * 0.8, &curl(448.0, 359.0, 25.0, 14.0, 0.0, 1.8, 0.0)),
+        at(line, &[(382.0, 406.0), (416.0, 404.0), (455.0, 402.0), (496.0, 405.0), (521.0, 407.0), (529.0, 396.0)]),
+        at(line, &[(428.0, 566.0), (398.0, 551.0), (366.0, 545.0), (366.0, 566.0), (373.0, 590.0), (400.0, 580.0), (428.0, 566.0)]),
+        at(line, &[(486.0, 566.0), (514.0, 551.0), (546.0, 544.0), (547.0, 566.0), (542.0, 589.0), (514.0, 581.0), (486.0, 566.0)]),
+        at(line, &curl_ring(457.0, 566.0, 21.0, 15.0)),
+    ];
+    finished(&all, 0.0)
+}
+
+/// A ring that is closed, from its top on.
+fn curl_ring(x: f32, y: f32, a: f32, b: f32) -> Vec<(f32, f32)> {
+    (0..=14).map(|i| i as f32 / 13.0 * 2.0 * PI).map(|q| (x + a * q.sin(), y - b * q.cos())).collect()
+}
+
+/// Lays out the strokes and says when each touch falls.
+fn finished(all: &[Vec<Knot>], lean: f32) -> Line {
+    let mut strokes: Vec<Vec<Touch>> = Vec::new();
+    for s in all {
+        let mut t = Vec::new();
+        along(s, lean, 0.022, &mut t);
+        strokes.push(t);
+    }
+    pace(&mut strokes);
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+    for t in strokes.iter().flatten() {
+        left = left.min(t.x);
+        right = right.max(t.x);
+    }
+    Line { strokes, left, right }
+}
+
+/// Says when the pen is where. A hand slows down where the line bends, by about the third root of the bend, and hurries
+/// through the air between two strokes.
+fn pace(strokes: &mut [Vec<Touch>]) {
+    let mut now = 0.0f32;
+    let mut last: Option<(f32, f32)> = None;
+    for s in strokes.iter_mut() {
+        if let Some((x, y)) = last {
+            now += 0.05 + ((s[0].x - x).powi(2) + (s[0].y - y).powi(2)).sqrt() * 0.22;
+        }
+        let n = s.len();
+        // The bend, taken over a stretch of the line, so that the pace is even.
+        let bend: Vec<f32> = (0..n)
+            .map(|i| {
+                let (a, b) = (i.saturating_sub(7), (i + 7).min(n - 1));
+                let way = |p: usize, q: usize| (s[q].y - s[p].y).atan2(s[q].x - s[p].x);
+                let (m0, m1) = ((a + 1).min(n - 1), b.max(1) - 1);
+                let long = ((s[b].x - s[a].x).powi(2) + (s[b].y - s[a].y).powi(2)).sqrt().max(0.02);
+                wrap(way(m1, b) - way(a, m0)).abs() / long
+            })
+            .collect();
+        for i in 0..n {
+            if i > 0 {
+                let d = ((s[i].x - s[i - 1].x).powi(2) + (s[i].y - s[i - 1].y).powi(2)).sqrt();
+                now += d * (0.10 + 0.5 * (bend[i] + bend[i - 1])).powf(0.3333);
+            }
+            s[i].at = now;
+        }
+        last = s.last().map(|t| (t.x, t.y));
+    }
+    let all = 1.0 / now.max(1e-6);
+    for t in strokes.iter_mut().flatten() {
+        t.at *= all;
+    }
+}

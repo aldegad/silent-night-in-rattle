@@ -1,0 +1,66 @@
+//! Light in sixteen bits, for keeping on a disk: a float with a sign, five bits for its size and ten for its digits.
+//!
+//! Everything here is done with whole numbers, on the bits of floats.
+
+/// The sixteen bits for a float's bits, both without the sign.
+#[inline(always)]
+fn pack_size(size: u32) -> u32
+    ensures is { result ≡ specs.packed_size size }
+    ensures finite { result < 31744 }
+{
+    if size >= 0x477f_e000 {
+        return 0x7bff;
+    }
+    if size >= 0x3880_0000 {
+        return ((size + 0x1000) >> 13) - 0x1_c000;
+    }
+    // Below 2^-14 the steps are even, 2^-24 each.
+    let power = size >> 23;
+    if power < 102 {
+        return 0;
+    }
+    (((size % 0x80_0000 + 0x80_0000) >> (125 - power)) + 1) >> 1
+}
+
+/// To the nearest float of sixteen bits, and away from nought if two are as near. What is too large, an infinity too,
+/// becomes the largest there is, 65504, and what isn't a number becomes nought.
+#[inline]
+pub fn pack(x: f32) -> u16
+    ensures is { result ≡ specs.packed (specs.bits_of x) }
+    ensures finite { specs.IsFiniteHalf result }
+    ensures near { specs.IsNear (specs.bits_of x) result }
+{
+    let bits = x.to_bits();
+    let size = bits % 0x8000_0000;
+    if size > 0x7f80_0000 {
+        return 0;
+    }
+    ((bits >> 31) * 0x8000 + pack_size(size)) as u16
+}
+
+/// The number that sixteen bits stand for, just as it is. The patterns that elsewhere are an infinity or not a number
+/// go on as numbers here, from 65,536 up, so that nothing endless ever comes from a disk, not even from a damaged file.
+#[inline]
+pub fn unpack(half: u16) -> f32
+    ensures stands { specs.StandsFor half (specs.bits_of result) }
+    ensures finite { specs.IsFinite (specs.bits_of result) }
+{
+    let sign = (half as u32 >> 15) << 31;
+    let size = half as u32 % 0x8000;
+    if size >= 0x400 {
+        return f32::from_bits(sign + (size << 13) + 0x3800_0000);
+    }
+    if size == 0 {
+        return f32::from_bits(sign);
+    }
+    // Its digits move up until the first one is where a float leaves it out.
+    let up = size.leading_zeros() - 8;
+    f32::from_bits(sign + (size << up) + ((125 - up) << 23))
+}
+
+/// There and back again. No pattern that `pack` gives is changed.
+pub fn again(half: u16) -> u16
+    ensures { specs.IsFiniteHalf half → result ≡ half }
+{
+    pack(unpack(half))
+}

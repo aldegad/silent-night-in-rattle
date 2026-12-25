@@ -1,0 +1,29 @@
+-- Sound in 24 bits.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.core.specs.Numbers.F64.Plain use ties_away, to_whole
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use ℤ, pos, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- To the nearest whole number, and away from nought if two are as near. This is an `i32`, so what is beyond stops at its
+-- ends, and what isn't a number is 0.
+abbrev pub rounded : Float → ℤ
+rounded steps = float_as_signed 32 (to_whole ties_away binary64 steps)
+
+-- What whoever reads the file makes of three bytes.
+abbrev pub heard : (bytes : List ℕ) → ℤ
+heard bytes =
+    let n = get_or bytes 0 0 + 256 * get_or bytes 1 0 + 65536 * get_or bytes 2 0 in
+    cond (ltb n 8388608) (pos n) (pos n -ℤ pos 16777216)
+
+-- The same number if there is room for it, and otherwise the end that is nearest to it.
+pub record IsHeld (whole it : ℤ) : Type 0 where
+  pub within : pos 0 -ℤ pos 8388608 ≤ℤ whole → whole ≤ℤ pos 8388607 → it ≡ whole
+  pub above : pos 8388607 <ℤ whole → it ≡ pos 8388607
+  pub below : whole <ℤ pos 0 -ℤ pos 8388608 → it ≡ pos 0 -ℤ pos 8388608

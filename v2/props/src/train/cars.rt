@@ -1,0 +1,706 @@
+//! What the engine draws: a tender full of coal, three carriages with warm windows, and at the tail an open wagon with
+//! the presents. Each has its front buffers at the origin and goes back along -z.
+
+use super::tools::*;
+use crate::cabin::{pillow, Spot};
+use crate::fir::{grow, needle, Fir};
+use crate::trim::gift;
+use craft::mesh::{Mesh, Stuff, CAPPED, PIPE};
+use craft::Lamp;
+use maths::{lerp, noise3, step, v3, Dice, Frame, Pose, PI, TAU, V3};
+
+pub const LONG_TENDER: f32 = 0.340;
+pub const TENDER_AXLES: [f32; 3] = [-0.078, -0.172, -0.266];
+pub const TENDER_WHEEL: f32 = 0.036;
+pub const LONG_CAR: f32 = 0.660;
+/// Where a carriage rests on its two bogies, and half of what lies between a bogie's axles.
+pub const CAR_BOGIES: [f32; 2] = [-0.142, -0.518];
+pub const CAR_BASE: f32 = 0.047;
+pub const LONG_WAGON: f32 = 0.420;
+pub const WAGON_AXLES: [f32; 2] = [-0.112, -0.300];
+/// Where the seat on the last wagon is. Who sits there looks back along the line.
+pub const SEAT: V3 = v3(0.0, 0.1125, -0.3320);
+
+const LAKE: Stuff = stuff(ENAMEL, 6);
+const IVORY: Stuff = stuff(ENAMEL, 9);
+const LEAD: Stuff = stuff(ENAMEL, 8 + 16 * 3);
+const PLANK: Stuff = stuff(BOARD, 0);
+const HEMP: Stuff = stuff(BOARD, 3);
+const WARM: V3 = v3(1.0, 0.50, 0.155);
+
+/// The first point again at the end.
+fn closed(mut points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let first = points[0];
+    points.push(first);
+    points
+}
+
+/// An axle's box in its guides on the outside of a frame at `x`, and the leaves of its spring above it.
+fn journal(m: &mut Mesh, x: f32, y: f32, z: f32, half: f32) {
+    let hand = x.signum();
+    let out = X * hand;
+    let at = v3(x + hand * 0.0050, y, z);
+    brick(m, at, &FLAT, v3(0.0050, 0.0082, 0.0080), 0.0012, BLACK);
+    let f = facing(out, Y);
+    plate(m, at + out * 0.0056, &f, &oblong(0.0, -0.0008, 0.0058, 0.0060, 0.0028, 4), 0.0010, 0.0005, stuff(ENAMEL, 16 * 2));
+    nut(m, at + out * 0.0064 + Y * 0.0030, out, 0.0013, 0.2, TURNED);
+    m.ball(at + out * 0.0066 - Y * 0.0026, 0.0016, BUSH);
+    for side in [-1.0f32, 1.0] {
+        brick(m, v3(x + hand * 0.0034, y + 0.0010, z + side * 0.0096), &FLAT, v3(0.0036, 0.0120, 0.0016), 0.0005, BLACK);
+    }
+    let top = v3(at.x, y + 0.0205, z);
+    spring(m, top, half, 6, stuff(ENAMEL, 16 * 2));
+    rod(m, v3(at.x, y + 0.0070, z), v3(at.x, y + 0.0150, z), 0.0020, 10, BLACK);
+    for side in [-1.0f32, 1.0] {
+        let e = top + v3(0.0, 0.0075, side * (half - 0.0010));
+        rod(m, e + Y * 0.0020, e - Y * 0.0140, 0.0011, 8, BLACK);
+        nut(m, e + Y * 0.0008, Y, 0.0019, 0.4, BLACK);
+        brick(m, e - Y * 0.0130 - out * 0.0028, &FLAT, v3(0.0040, 0.0016, 0.0024), 0.0006, BLACK);
+    }
+}
+
+/// Two steps that hang from a floor, with trodden snow on them.
+fn steps(m: &mut Mesh, x: f32, z: f32, from: f32, rows: &[f32], half: f32) {
+    let hand = x.signum();
+    for side in [-1.0f32, 1.0] {
+        bar(m, v3(x + hand * 0.0040, from, z + side * (half - 0.0012)), v3(x + hand * 0.0040, rows[rows.len() - 1] - 0.0010, z + side * (half - 0.0012)), Z, 0.0030, 0.0009, BLACK);
+    }
+    for (k, y) in rows.iter().enumerate() {
+        brick(m, v3(x + hand * 0.0040, *y, z), &FLAT, v3(0.0100, 0.0011, half), 0.0005, PLANK);
+        pillow(m, &Spot { at: v3(x + hand * (0.0046 - 0.0010 * k as f32), y + 0.0016, z), f: FLAT }, V3::ZERO, v3(0.0082, 0.0024, half * 0.92), z * 91.0 + k as f32 * 7.0 + hand);
+    }
+}
+
+/// A wreath of fir on a wall, `r` from its middle, with berries and a red bow.
+pub fn wreath(m: &mut Mesh, s: &Spot, r: f32, dice: &mut Dice) {
+    let ring: Vec<V3> = (0..=36).map(|i| i as f32 / 36.0 * TAU).map(|a| s.p(r * a.sin(), r * a.cos(), r * 0.10)).collect();
+    m.pipe(&ring, 10, PIPE, stuff(NEEDLE, 3), |v, u| r * (0.17 + 0.03 * noise3(v3(v * 40.0, u * 6.0, r))));
+    for k in 0..900 {
+        let a = k as f32 * 2.399_963;
+        let d = s.f.s * a.sin() + s.f.t * a.cos();
+        let round = s.f.s * a.cos() - s.f.t * a.sin();
+        // Where about the ring's own thickness it grows.
+        let b = dice.between(-0.62, 0.62) * PI;
+        let out = d * b.sin() + s.f.n * b.cos();
+        let from = s.at + d * r + s.f.n * (r * 0.10) + out * (r * 0.13);
+        let way = (out * dice.between(0.55, 1.05) + round * dice.between(0.55, 1.0) + v3(dice.off(0.16), dice.off(0.16), dice.off(0.16))).unit();
+        let side = way.cross(out).unit();
+        let snow = maths::sat(0.85 * out.y + 0.45 * d.y - 0.30 + dice.off(0.35)) * 0.90;
+        needle(m, from, way, side, r * dice.between(0.24, 0.38), r * 0.052, stuff(NEEDLE, 3), (dice.unit() * 31.0).floor() + snow);
+    }
+    for i in 0..13 {
+        let a = (i as f32 + dice.off(0.25)) / 13.0 * TAU + 0.25;
+        if (a - PI).abs() < 0.35 {
+            continue;
+        }
+        let q = r * (1.0 + dice.off(0.12));
+        m.ball(s.p(q * a.sin(), q * a.cos(), r * 0.34), r * dice.between(0.066, 0.086), stuff(BERRY, i as u16));
+    }
+    // The bow: two loops, a knot and two tails.
+    let red = stuff(RIBBON, 0);
+    let c = s.at(0.0, -r, r * 0.42, 0);
+    for hand in [-1.0f32, 1.0] {
+        let path: Vec<V3> = (0..=16).map(|i| {
+            let t = i as f32 / 16.0 * TAU;
+            c.p(hand * r * 0.30 * (1.0 - t.cos()), r * (0.17 * t.sin() + 0.05 * (1.0 - t.cos())), r * 0.05 * (1.0 - t.cos()))
+        }).collect();
+        ribbon(m, &path, c.f.n, r * 0.115, red);
+        let tail = [c.p(0.0, 0.0, 0.0), c.p(hand * r * 0.13, -r * 0.26, r * 0.04), c.p(hand * r * 0.22, -r * 0.55, -r * 0.02), c.p(hand * r * 0.33, -r * 0.80, r * 0.03)];
+        ribbon(m, &craft::mesh::smooth_path(&tail, 6), c.f.n.cross(Y).unit(), r * 0.085, red);
+    }
+    m.lump(c.p(0.0, 0.0, r * 0.05), 14, 9, red, |d| d * (r * 0.105));
+}
+
+/// A flat ribbon along a path, `wide` to either side along `side`, thin but not without a back.
+fn ribbon(m: &mut Mesh, path: &[V3], side: V3, wide: f32, stuff: Stuff) {
+    let n = path.len() - 1;
+    grid(m, 2, n, false, stuff, |j, i| path[j] + side * (wide * (i as f32 - 1.0)));
+}
+
+/// A star of eight points, about the origin of its face.
+fn star(r: f32) -> Vec<(f32, f32)> {
+    (0..16)
+        .map(|i| {
+            let a = i as f32 / 16.0 * TAU;
+            let k = r * if i % 4 == 0 { 1.0 } else if i % 2 == 0 { 0.62 } else { 0.25 };
+            (k * a.sin(), k * a.cos())
+        })
+        .collect()
+}
+
+/// Letters in gold leaf with their shade in black.
+fn gilt(m: &mut Mesh, s: &Spot, text: &str, size: f32, wide: f32) {
+    let shade = Spot { at: s.p(size * 0.055, -size * 0.055, 0.0), f: s.f };
+    words(m, &shade, text, size, wide, 0.0002, stuff(ENAMEL, 0));
+    words(m, s, text, size, wide, 0.0006, LEAF);
+}
+
+/// The tender: a tank with flared copings, and the coal in its lap.
+pub fn tender() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut dice = Dice::new(1224);
+    let mut edge: Vec<(f32, f32, f32)> = vec![(-0.3060, 0.1050, 0.0), (-0.3060, 0.0640, 0.010)];
+    for z in [TENDER_AXLES[2], TENDER_AXLES[1], TENDER_AXLES[0]] {
+        edge.extend([(z - 0.0240, 0.0600, 0.010), (z - 0.0150, 0.0225, 0.004), (z + 0.0150, 0.0225, 0.004), (z + 0.0240, 0.0600, 0.010)]);
+    }
+    edge.extend([(-0.0120, 0.0640, 0.010), (-0.0120, 0.1050, 0.0)]);
+    let shape = bend(&edge, true, 4);
+    let (front, back) = (-0.0100f32, -0.3105f32);
+    let (mid, half) = ((front + back) * 0.5, (front - back) * 0.5);
+    for hand in [-1.0f32, 1.0] {
+        let out = X * hand;
+        plate(&mut m, out * 0.0640, &SIDE, &shape, 0.0016, 0.0005, BLACK);
+        rivets(&mut m, v3(hand * 0.0656, 0.0985, -0.018), v3(hand * 0.0656, 0.0985, -0.300), out, 44, 0.0009, BLACK);
+        for z in TENDER_AXLES {
+            journal(&mut m, hand * 0.0656, TENDER_WHEEL, z, 0.0265);
+            // A brake's block ahead of each wheel, on its hanger.
+            bar(&mut m, v3(hand * 0.0450, 0.1000, z + 0.0430), v3(hand * 0.0450, 0.0300, z + 0.0400), Z, 0.0014, 0.0020, BLACK);
+            brick(&mut m, v3(hand * 0.0450, 0.0370, z + 0.0388), &FLAT, v3(0.0036, 0.0100, 0.0020), 0.0006, SOOT);
+        }
+        // The valance and its lines.
+        brick(&mut m, v3(hand * 0.0948, 0.0990, mid), &FLAT, v3(0.0012, 0.0060, half), 0.0004, RED);
+        let face = Spot { at: v3(hand * 0.09608, 0.0990, mid), f: facing(out, Y) };
+        line(&mut m, &face, &oblong(0.0, 0.0, half - 0.0030, 0.0036, 0.0010, 2), true, 0.00042, LEAF);
+    }
+    brick(&mut m, v3(0.0, 0.1065, mid), &FLAT, v3(0.0962, 0.0021, half), 0.0006, BLACK);
+    brick(&mut m, v3(0.0, 0.0820, -0.1640), &FLAT, v3(0.0380, 0.0230, 0.1380), 0.0030, BLACK);
+    // The tank.
+    let (tm, th) = (-0.1640f32, 0.1420f32);
+    let wall = bend(&[(0.0, 0.1080, 0.0), (0.0, 0.2130, 0.0100), (0.0082, 0.2275, 0.0004), (0.0072, 0.2282, 0.0004), (-0.0012, 0.2138, 0.0100), (-0.0012, 0.1800, 0.0)], false, 4);
+    let rings: Vec<Vec<(f32, f32)>> = wall.iter().map(|(d, _)| oblong(0.0, tm, 0.0880 + d, th + d, 0.0150 + d, 7)).collect();
+    let n = rings[0].len();
+    grid(&mut m, n, wall.len() - 1, true, GREEN, |j, i| {
+        let (x, z) = rings[j][i % n];
+        v3(x, wall[j].1, z)
+    });
+    let rim: Vec<V3> = closed(oblong(0.0, tm, 0.0880 + 0.0078, th + 0.0078, 0.0228, 7)).iter().map(|(x, z)| v3(*x, 0.2280, *z)).collect();
+    m.pipe(&rim, 8, PIPE, BRIGHT, |_, _| 0.00115);
+    for hand in [-1.0f32, 1.0] {
+        let out = X * hand;
+        let f = facing(out, Y);
+        let face = Spot { at: v3(hand * 0.08808, 0.1620, tm), f };
+        line(&mut m, &face, &oblong(0.0, 0.0, 0.1290, 0.0400, 0.0100, 6), true, 0.00065, LEAF);
+        line(&mut m, &face, &oblong(0.0, 0.0, 0.1262, 0.0372, 0.0085, 6), true, 0.00025, stuff(ENAMEL, 1));
+        gilt(&mut m, &face, "NORDSTERN", 0.0270, 0.0019);
+        rivets(&mut m, v3(hand * 0.0880, 0.1130, tm - th + 0.018), v3(hand * 0.0880, 0.1130, tm + th - 0.018), out, 52, 0.0008, GREEN);
+        for z in [tm - th + 0.0170, tm + th - 0.0170] {
+            rivets(&mut m, v3(hand * 0.0880, 0.1150, z), v3(hand * 0.0880, 0.2080, z), out, 20, 0.0008, GREEN);
+        }
+        // Rails to hold on by, at the front corners.
+        let x = hand * 0.0930;
+        rod(&mut m, v3(x, 0.1180, -0.0300), v3(x, 0.2060, -0.0300), 0.0013, 10, BRIGHT);
+        for y in [0.1210f32, 0.2030] {
+            rod(&mut m, v3(hand * 0.0875, y, -0.0300), v3(x, y, -0.0300), 0.0010, 8, BRIGHT);
+            m.ball(v3(x, y, -0.0300), 0.0021, BRIGHT);
+        }
+        steps(&mut m, hand * 0.0840, -0.0230, 0.1050, &[0.0760, 0.0480], 0.0120);
+        // Snow on the ledge beside the tank, and what has thawed and frozen again below it.
+        blanket(&mut m, 110, 8, 0.0062, 3.0 + hand, 2.0, 46.0, Y, |u, v| v3(hand * lerp(0.0872, 0.0970, v), 0.1088, lerp(front - 0.002, back + 0.002, u)));
+        fringe(&mut m, v3(hand * 0.0952, 0.0936, front - 0.010), v3(hand * 0.0952, 0.0936, back + 0.006), 26, 0.0150, &mut dice);
+    }
+    // The coal, heaped up behind and dug away in front.
+    let heap = |x: f32, z: f32| -> f32 {
+        let q = v3(x * 34.0, 1.0, z * 34.0);
+        0.1960 + 0.0410 * step(-0.0300, -0.1150, z) - 0.0070 * step(-0.1500, -0.2150, z) - 0.0170 * (x / 0.0850).powi(2) + 0.0050 * noise3(q) + 0.0022 * noise3(q * 2.9)
+    };
+    grid(&mut m, 26, 48, false, stuff(COALS, 3), |j, i| {
+        let (x, z) = (lerp(-0.0868, 0.0868, i as f32 / 26.0), lerp(-0.0245, -0.2150, j as f32 / 48.0));
+        v3(x, heap(x, z) - 0.0030, z)
+    });
+    for k in 0..900 {
+        let (x, z) = (dice.off(0.0835), dice.between(-0.2130, -0.0265));
+        let r = 0.0034 + 0.0058 * dice.unit().powi(2);
+        nugget(&mut m, v3(x, heap(x, z) + dice.off(0.0016), z), v3(r, r * dice.between(0.62, 0.95), r * dice.between(0.75, 1.1)), &mut dice, stuff(COALS, k % 32));
+    }
+    // The bulkhead behind it, and the deck with the filler, tool boxes and all its snow.
+    let mut arch = vec![(-0.0862f32, 0.1950f32), (0.0862, 0.1950)];
+    arch.extend((0..=20).map(|i| { let x = lerp(0.0862, -0.0862, i as f32 / 20.0); (x, 0.2330 + 0.0130 * (1.0 - (x / 0.0862).powi(2))) }));
+    plate(&mut m, v3(0.0, 0.0, -0.2160), &AHEAD, &arch, 0.0012, 0.0005, GREEN);
+    brick(&mut m, v3(0.0, 0.2160, -0.2610), &FLAT, v3(0.0866, 0.0014, 0.0440), 0.0004, BLACK);
+    quilt(&mut m, 44, 26, 0.0090, 5.0, |u, v| (v3(lerp(-0.0860, 0.0860, u), 0.2172, lerp(-0.2180, -0.3045, v)), Y));
+    lathe(&mut m, v3(0.0, 0.2170, -0.2640), &facing(Y, Z), &[(0.0, 0.0170, 0.0), (0.0140, 0.0170, 0.0005), (0.0142, 0.0186, 0.0004), (0.0166, 0.0184, 0.0008), (0.0204, 0.0110, 0.0040), (0.0210, 0.0, 0.0)], 40, BRIGHT);
+    pillow(&mut m, &Spot { at: v3(0.0010, 0.2372, -0.2640), f: FLAT }, V3::ZERO, v3(0.0150, 0.0085, 0.0150), 6.0);
+    for hand in [-1.0f32, 1.0] {
+        brick(&mut m, v3(hand * 0.0600, 0.2260, -0.2620), &FLAT, v3(0.0150, 0.0090, 0.0300), 0.0008, GREEN);
+        brick(&mut m, v3(hand * 0.0600, 0.2356, -0.2620), &FLAT, v3(0.0158, 0.0010, 0.0308), 0.0005, GREEN);
+        pillow(&mut m, &Spot { at: v3(hand * 0.0600, 0.2364, -0.2620), f: FLAT }, V3::ZERO, v3(0.0160, 0.0092, 0.0310), hand * 2.0 + 9.0);
+    }
+    // A shovel in the coal, and the long irons for the fire on their rack.
+    let (a, b) = (v3(0.0320, 0.2060, -0.0700), v3(0.0560, 0.2620, -0.0240));
+    rod(&mut m, a, b, 0.0014, 10, PLANK);
+    let across = (b - a).cross(Y).unit();
+    rod(&mut m, b - across * 0.0052, b + across * 0.0052, 0.0013, 8, PLANK);
+    for k in 0..2 {
+        let x = -0.0820 + 0.0050 * k as f32;
+        rod(&mut m, v3(x, 0.2360, -0.0420), v3(x, 0.2360, -0.2900 + 0.02 * k as f32), 0.0009, 8, SOOT);
+    }
+    for z in [-0.0800f32, -0.2500] {
+        rod(&mut m, v3(-0.0860, 0.2200, z), v3(-0.0860, 0.2400, z), 0.0010, 8, BLACK);
+        rod(&mut m, v3(-0.0860, 0.2350, z), v3(-0.0740, 0.2350, z), 0.0010, 8, BLACK);
+    }
+    // The front, where the fireman stands: boards, a hole with some coal before it, a brake and a water valve.
+    brick(&mut m, v3(0.0, 0.1490, -0.0110), &FLAT, v3(0.0640, 0.0013, 0.0150), 0.0005, PLANK);
+    brick(&mut m, v3(0.0, 0.1280, -0.0160), &FLAT, v3(0.0600, 0.0200, 0.0080), 0.0010, BLACK);
+    let face = Spot { at: v3(0.0, 0.1720, -0.0220), f: AHEAD };
+    ridge(&mut m, &face, &closed(oblong(0.0, 0.0, 0.0290, 0.0210, 0.0040, 4)), 0.0016, 0.0020, BLACK);
+    plate(&mut m, face.p(0.0, 0.0, 0.0002), &face.f, &oblong(0.0, 0.0, 0.0280, 0.0200, 0.0030, 4), 0.0004, 0.0001, stuff(COALS, 9));
+    for k in 0..46 {
+        let (x, y) = (dice.off(0.0250), dice.unit());
+        let r = dice.between(0.0030, 0.0062);
+        nugget(&mut m, v3(x, 0.1520 + 0.0300 * y * y, -0.0205 + 0.0120 * (1.0 - y)), V3::all(r), &mut dice, stuff(COALS, k));
+    }
+    for hand in [-1.0f32, 1.0] {
+        let at = v3(hand * 0.0520, 0.1500, -0.0140);
+        rod(&mut m, at, at + Y * 0.0560, 0.0020, 12, BRIGHT);
+        let ring: Vec<V3> = (0..=20).map(|i| i as f32 / 20.0 * TAU).map(|a| at + Y * 0.0560 + (X * a.cos() + Z * a.sin()) * 0.0092).collect();
+        m.pipe(&ring, 8, PIPE, RED, |_, _| 0.0010);
+        for k in 0..2 {
+            let a = k as f32 * PI * 0.5 + 0.4;
+            let d = (X * a.cos() + Z * a.sin()) * 0.0092;
+            rod(&mut m, at + Y * 0.0560 - d, at + Y * 0.0560 + d, 0.0007, 6, RED);
+        }
+    }
+    // The back: a ladder, the number and the beam.
+    for x in [-0.0110f32, 0.0110] {
+        rod(&mut m, v3(x, 0.1090, -0.3096), v3(x, 0.2370, -0.3096), 0.0010, 8, BLACK);
+    }
+    for k in 0..6 {
+        let y = 0.1230 + 0.0190 * k as f32;
+        rod(&mut m, v3(-0.0110, y, -0.3096), v3(0.0110, y, -0.3096), 0.0009, 8, BLACK);
+    }
+    gilt(&mut m, &spot(v3(0.0520, 0.1820, -0.30608), -Z, Y), "1818", 0.0180, 0.0013);
+    end(&mut m, -LONG_TENDER, -1.0, RED, true);
+    (m, Vec::new())
+}
+
+/// The underside of a carriage's roof.
+fn vault(x: f32) -> f32 {
+    0.2610 + 0.0350 * (1.0 - (x / 0.1070) * (x / 0.1070)).max(0.0).sqrt()
+}
+
+/// The way out of the roof there.
+fn slope(x: f32, f: impl Fn(f32) -> f32) -> V3 {
+    let e = 0.0008;
+    v3(f(x - e) - f(x + e), 2.0 * e, 0.0).unit()
+}
+
+/// The roof of its raised middle.
+fn crest(x: f32) -> f32 {
+    0.3150 + 0.0085 * (1.0 - (x / 0.0450) * (x / 0.0450)).max(0.0).sqrt()
+}
+
+/// A slab that follows a curve of the roof from `-w` to `w`, `half` long to either side of `mid`.
+fn arched(m: &mut Mesh, mid: f32, w: f32, half: f32, low: impl Fn(f32) -> f32, high: impl Fn(f32) -> f32, count: usize, stuff: Stuff) {
+    let mut line: Vec<(f32, f32)> = (0..=count).map(|i| lerp(-w, w, i as f32 / count as f32)).map(|x| (x, low(x))).collect();
+    line.extend((0..=count).rev().map(|i| lerp(-w, w, i as f32 / count as f32)).map(|x| (x, high(x))));
+    plate(m, Z * mid, &AHEAD, &line, half, 0.0005, stuff);
+}
+
+/// A window: the glass behind its hole, a frame of brass, and a lamp for the snow outside. `s` is the wall's face.
+fn window(m: &mut Mesh, l: &mut Vec<Lamp>, s: &Spot, x: f32, y: f32, w: f32, h: f32, behind: f32, bright: f32) {
+    let at = s.p(x, y, -behind);
+    let (a, b) = (s.f.s * (w + 0.0007), s.f.t * (h + 0.0007));
+    m.quad([at - a - b, at + a - b, at + a + b, at - a + b], stuff(SALOON, l.len() as u16));
+    l.push(Lamp::pane(at, a, b, s.f.n, WARM * bright, role::CARRIAGE));
+}
+
+const HALF: f32 = 0.2490;
+const SILL: f32 = 0.1590;
+const PANES: f32 = 0.2000;
+
+/// A carriage: crimson below and ivory above, with seven windows a side, open platforms at its ends, and a roof with a
+/// raised middle under deep snow.
+pub fn carriage() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut l: Vec<Lamp> = Vec::new();
+    let mut dice = Dice::new(2512);
+    let mid = -0.5 * LONG_CAR;
+    for hand in [-1.0f32, 1.0] {
+        let out = X * hand;
+        let f = facing(out, Y);
+        let core = v3(hand * 0.0985, 0.0, mid);
+        let face = Spot { at: v3(hand * 0.1000, 0.0, mid), f };
+        plate(&mut m, core, &f, &[(-HALF, 0.0960), (HALF, 0.0960), (HALF, SILL), (-HALF, SILL)], 0.0015, 0.0003, LAKE);
+        let bay = |k: usize| (k as f32 - 3.0) * 0.0700;
+        let holes: Vec<Vec<(f32, f32)>> = (0..7).map(|k| oblong(bay(k), PANES, 0.0245, 0.0335, 0.0065, 5)).collect();
+        pierced(&mut m, core, &f, &[(-HALF, SILL), (HALF, SILL), (HALF, 0.2660), (-HALF, 0.2660)], &holes, 0.0015, 0.0006, IVORY);
+        // Rails along the waist and the foot, and the posts at the corners.
+        brick(&mut m, face.p(0.0, SILL, 0.0008), &f, v3(HALF, 0.0015, 0.0013), 0.0006, BRIGHT);
+        brick(&mut m, face.p(0.0, 0.0972, 0.0006), &f, v3(HALF, 0.0012, 0.0010), 0.0005, BRIGHT);
+        brick(&mut m, face.p(0.0, 0.2620, 0.0010), &f, v3(HALF, 0.0022, 0.0014), 0.0006, LAKE);
+        for a in [-HALF + 0.0022, HALF - 0.0022] {
+            brick(&mut m, face.p(a, 0.1810, 0.0002), &f, v3(0.0022, 0.0840, 0.0012), 0.0006, LAKE);
+        }
+        for k in 0..7 {
+            let a = bay(k);
+            window(&mut m, &mut l, &face, a, PANES, 0.0245, 0.0335, 0.0038, 13.0);
+            ridge(&mut m, &face, &closed(oblong(a, PANES, 0.0259, 0.0349, 0.0078, 5)), 0.0014, 0.0013, BRIGHT);
+            brick(&mut m, face.p(a, PANES + 0.0165, -0.0020), &f, v3(0.0248, 0.0011, 0.0010), 0.0004, BRIGHT);
+            pillow(&mut m, &Spot { at: face.p(a, PANES - 0.0340, 0.0010), f }, V3::ZERO, v3(0.0225, 0.0030, 0.0020), a * 77.0 + hand);
+            // Below each window a raised panel with a line of gold.
+            ridge(&mut m, &face, &closed(oblong(a, 0.1275, 0.0300, 0.0240, 0.0050, 4)), 0.0007, 0.0007, LEAF);
+            if k == 3 {
+                plate(&mut m, face.p(a, 0.1275, 0.0003), &f, &star(0.0165), 0.0007, 0.0003, LEAF);
+            } else {
+                line(&mut m, &Spot { at: face.p(0.0, 0.0, 0.00008), f }, &oblong(a, 0.1275, 0.0272, 0.0212, 0.0040, 4), true, 0.00028, LEAF);
+            }
+        }
+        for k in 0..6 {
+            brick(&mut m, face.p(bay(k) + 0.0350, 0.2100, 0.0003), &f, v3(0.0010, 0.0500, 0.0007), 0.0004, LEAF);
+        }
+        // The board with the train's name.
+        brick(&mut m, face.p(0.0, 0.2500, 0.0012), &f, v3(0.1010, 0.0070, 0.0012), 0.0005, LAKE);
+        ridge(&mut m, &Spot { at: face.p(0.0, 0.2500, 0.0024), f }, &closed(oblong(0.0, 0.0, 0.0994, 0.0056, 0.0012, 2)), 0.00045, 0.0005, LEAF);
+        gilt(&mut m, &Spot { at: face.p(0.0, 0.2500, 0.0025), f }, "NORDSTERN EXPRESS", 0.0082, 0.00062);
+        // Below the floor: a long bar on each side, held up by a rod under two posts, and boxes.
+        brick(&mut m, v3(hand * 0.0860, 0.0895, mid), &FLAT, v3(0.0024, 0.0072, 0.2960), 0.0007, BLACK);
+        let y = 0.0540;
+        tube(&mut m, &[v3(hand * 0.0830, 0.0830, mid - 0.1150), v3(hand * 0.0830, y, mid - 0.0500), v3(hand * 0.0830, y, mid), v3(hand * 0.0830, y, mid + 0.0500), v3(hand * 0.0830, 0.0830, mid + 0.1150)], 4, 0.0012, 8, BLACK);
+        for z in [-0.0500f32, 0.0500] {
+            rod(&mut m, v3(hand * 0.0830, y, mid + z), v3(hand * 0.0830, 0.0840, mid + z), 0.0020, 8, BLACK);
+        }
+        brick(&mut m, v3(hand * 0.0600, 0.0680, mid + hand * 0.0100), &FLAT, v3(0.0160, 0.0145, 0.0360), 0.0010, BLACK);
+        for z in [-0.0200f32, 0.0200] {
+            brick(&mut m, v3(hand * 0.0762, 0.0690, mid + hand * 0.0100 + z), &FLAT, v3(0.0006, 0.0110, 0.0012), 0.0003, SOOT);
+        }
+    }
+    lathe(&mut m, v3(0.0, 0.0640, mid - 0.0750), &AHEAD, &[(-0.0300, 0.0, 0.0), (-0.0300, 0.0130, 0.0020), (0.0300, 0.0130, 0.0020), (0.0300, 0.0, 0.0)], 24, BLACK);
+    brick(&mut m, v3(0.0, 0.0905, mid), &FLAT, v3(0.0840, 0.0040, 0.2950), 0.0010, BLACK);
+    for way in [-1.0f32, 1.0] {
+        porch(&mut m, &mut l, mid, way, &mut dice);
+    }
+    // The roof, a slab each for the sides and the middle, and between them the row of small windows.
+    arched(&mut m, mid, 0.1055, 0.3010, vault, |x| vault(x) + 0.0024, 30, LEAD);
+    arched(&mut m, mid, 0.0435, 0.2690, crest, |x| crest(x) + 0.0018, 16, LEAD);
+    for hand in [-1.0f32, 1.0] {
+        let out = X * hand;
+        let f = facing(out, Y);
+        brick(&mut m, v3(hand * 0.0360, 0.3050, mid), &FLAT, v3(0.0010, 0.0125, 0.2600), 0.0004, IVORY);
+        let s = Spot { at: v3(hand * 0.0372, 0.3085, mid), f };
+        let (a, b) = (f.s * 0.2540, Y * 0.0062);
+        m.quad([s.at - a - b, s.at + a - b, s.at + a + b, s.at - a + b], stuff(SALOON, l.len() as u16));
+        l.push(Lamp::pane(s.at, a, b, out, WARM * 5.0, role::CARRIAGE));
+        for k in 0..=14 {
+            let wide = if k % 2 == 0 { 0.0024 } else { 0.0009 };
+            brick(&mut m, s.p(lerp(-0.2540, 0.2540, k as f32 / 14.0), 0.0, 0.0006), &f, v3(wide, 0.0066, 0.0009), 0.0004, IVORY);
+        }
+        brick(&mut m, s.p(0.0, -0.0066, 0.0008), &f, v3(0.2570, 0.0007, 0.0012), 0.0003, BRIGHT);
+        quilt(&mut m, 26, 190, 0.0105, 11.0 + hand * 3.0, |u, v| {
+            let x = hand * lerp(0.0385, 0.1045, u);
+            (v3(x, vault(x) + 0.0022, mid + lerp(-0.2995, 0.2995, v)), slope(x, vault))
+        });
+        for (k, z) in [-0.1650f32, 0.0, 0.1650].iter().enumerate() {
+            let at = v3(hand * 0.0700, vault(0.0700) + 0.0020, mid + z);
+            lathe(&mut m, at, &facing(Y, Z), &[(0.0, 0.0052, 0.0), (0.0165, 0.0052, 0.0004), (0.0168, 0.0090, 0.0005), (0.0186, 0.0088, 0.0006), (0.0222, 0.0030, 0.0020), (0.0226, 0.0, 0.0)], 18, LEAD);
+            pillow(&mut m, &Spot { at: at + Y * 0.0205, f: FLAT }, V3::ZERO, v3(0.0082, 0.0048, 0.0082), k as f32 * 5.0 + hand);
+        }
+        fringe(&mut m, v3(hand * 0.1050, vault(0.1050) + 0.0006, mid - 0.2960), v3(hand * 0.1050, vault(0.1050) + 0.0006, mid + 0.2960), 58, 0.0210, &mut dice);
+    }
+    for way in [-1.0f32, 1.0] {
+        let ends: Vec<(f32, f32)> = (0..=10).map(|i| lerp(-0.0345, 0.0345, i as f32 / 10.0)).map(|x| (x, crest(x))).collect();
+        let mut line = vec![(-0.0345f32, 0.2930f32), (0.0345, 0.2930)];
+        line.extend(ends.iter().rev());
+        plate(&mut m, Z * (mid + way * 0.2600), &AHEAD, &line, 0.0010, 0.0004, IVORY);
+    }
+    quilt(&mut m, 26, 170, 0.0135, 21.0, |u, v| {
+        let x = lerp(-0.0430, 0.0430, u);
+        (v3(x, crest(x) + 0.0016, mid + lerp(-0.2680, 0.2680, v)), slope(x, crest))
+    });
+    // The pipe of the stove.
+    let at = v3(-0.0620, vault(0.0620), mid - 0.2150);
+    lathe(&mut m, at, &facing(Y, Z), &[(0.0, 0.0064, 0.0), (0.0080, 0.0064, 0.0010), (0.0084, 0.0040, 0.0004), (0.0480, 0.0040, 0.0), (0.0480, 0.0030, 0.0)], 18, SOOT);
+    lathe(&mut m, at + Y * 0.0520, &facing(Y, Z), &[(0.0, 0.0086, 0.0), (0.0008, 0.0088, 0.0003), (0.0056, 0.0010, 0.0004), (0.0060, 0.0, 0.0)], 18, SOOT);
+    rod(&mut m, at + Y * 0.0460, at + Y * 0.0560, 0.0008, 6, SOOT);
+    end(&mut m, 0.0, 1.0, BLACK, false);
+    end(&mut m, -LONG_CAR, -1.0, BLACK, true);
+    (m, l)
+}
+
+/// One end of a carriage: the wall with a door and its wreath about a round window, lamps, and a platform with a railing
+/// under the roof. `way` is the way that it looks along z.
+fn porch(m: &mut Mesh, l: &mut Vec<Lamp>, mid: f32, way: f32, dice: &mut Dice) {
+    let f = facing(Z * way, Y);
+    let core = Z * (mid + way * (HALF - 0.0015));
+    let face = Spot { at: Z * (mid + way * HALF), f };
+    let mut wall = vec![(-0.0985f32, 0.0960f32), (0.0985, 0.0960)];
+    wall.extend((0..=22).map(|i| lerp(0.0985, -0.0985, i as f32 / 22.0)).map(|x| (x, vault(x) + 0.0004)));
+    let door = |d: f32| oblong(0.0, 0.1700, 0.0320 + d, 0.0700 + d, 0.0060 + d, 5);
+    let side = |x: f32| oblong(x, PANES, 0.0140, 0.0320, 0.0060, 5);
+    pierced(m, core, &f, &wall, &[door(0.0), side(-0.0690), side(0.0690)], 0.0015, 0.0005, IVORY);
+    // Its lower part is crimson, on both sides of the door.
+    for hand in [-1.0f32, 1.0] {
+        brick(m, face.p(hand * 0.0668, 0.1275, 0.0006), &f, v3(0.0318, 0.0305, 0.0008), 0.0004, LAKE);
+        ridge(m, &Spot { at: face.p(hand * 0.0668, 0.1275, 0.0014), f }, &closed(oblong(0.0, 0.0, 0.0268, 0.0240, 0.0050, 4)), 0.0007, 0.0007, LEAF);
+        brick(m, face.p(hand * 0.0668, SILL, 0.0010), &f, v3(0.0318, 0.0015, 0.0014), 0.0006, BRIGHT);
+        window(m, l, &face, hand * 0.0690, PANES, 0.0140, 0.0320, 0.0038, 11.0);
+        ridge(m, &face, &closed(oblong(hand * 0.0690, PANES, 0.0154, 0.0334, 0.0072, 5)), 0.0013, 0.0013, BRIGHT);
+        pillow(m, &Spot { at: face.p(hand * 0.0690, PANES - 0.0330, 0.0012), f }, V3::ZERO, v3(0.0130, 0.0028, 0.0020), way + hand * 3.0);
+        // A lamp on its arm beside the door, and a rail to hold on by.
+        let at = face.p(hand * 0.0440, 0.2130, 0.0130);
+        tube(m, &[face.p(hand * 0.0440, 0.2280, 0.0), face.p(hand * 0.0440, 0.2310, 0.0060), face.p(hand * 0.0440, 0.2290, 0.0130)], 5, 0.0008, 8, BRIGHT);
+        lantern(m, l, at, f.n, 0.0050, v3(1.0, 0.60, 0.25) * 520.0, role::LANTERN, BRIGHT);
+        let r = face.p(hand * 0.0390, 0.0, 0.0060);
+        rod(m, r + Y * 0.1200, r + Y * 0.1830, 0.0011, 8, BRIGHT);
+        for y in [0.1225f32, 0.1805] {
+            rod(m, r + Y * y - f.n * 0.0060, r + Y * y, 0.0009, 8, BRIGHT);
+        }
+    }
+    ridge(m, &face, &closed(door(0.0016)), 0.0016, 0.0014, BRIGHT);
+    // The door, a little back in its frame.
+    let leaf = Spot { at: face.p(0.0, 0.0, -0.0014), f };
+    let round: Vec<(f32, f32)> = (0..36).map(|i| i as f32 / 36.0 * TAU).map(|a| (0.0165 * a.cos(), PANES + 0.0165 * a.sin())).collect();
+    pierced(m, leaf.p(0.0, 0.0, -0.0010), &f, &door(-0.0004), &[round.clone()], 0.0010, 0.0005, GREEN);
+    window(m, l, &leaf, 0.0, PANES, 0.0168, 0.0168, 0.0030, 13.0);
+    lathe(m, leaf.p(0.0, PANES, 0.0), &f, &[(-0.0004, 0.0164, 0.0), (0.0016, 0.0164, 0.0005), (0.0016, 0.0186, 0.0005), (-0.0004, 0.0188, 0.0)], 44, BRIGHT);
+    wreath(m, &Spot { at: leaf.p(0.0, PANES, 0.0014), f }, 0.0232, dice);
+    ridge(m, &leaf, &closed(oblong(0.0, 0.1330, 0.0230, 0.0240, 0.0040, 4)), 0.0007, 0.0007, LEAF);
+    plate(m, leaf.p(0.0, 0.1300, 0.0004), &f, &star(0.0140), 0.0007, 0.0003, LEAF);
+    lathe(m, leaf.p(0.0262, 0.1630, 0.0), &f, &[(0.0, 0.0030, 0.0), (0.0008, 0.0030, 0.0004), (0.0010, 0.0010, 0.0), (0.0034, 0.0010, 0.0), (0.0036, 0.0026, 0.0006), (0.0060, 0.0020, 0.0010), (0.0062, 0.0, 0.0)], 16, BRIGHT);
+    // The platform's boards, with snow that has been blown into its corners.
+    let at = |x: f32, y: f32, c: f32| v3(x, y, mid + way * c);
+    for k in 0..4 {
+        let c = HALF + 0.0064 + 0.0124 * k as f32;
+        brick(m, at(0.0, 0.0975 + dice.off(0.0002), c), &FLAT, v3(0.0930, 0.0018, 0.0059), 0.0006, stuff(BOARD, 4 + k % 2));
+    }
+    for hand in [-1.0f32, 1.0] {
+        quilt(m, 18, 14, 0.0075, way * 5.0 + hand * 2.0 + 31.0, |u, v| {
+            let c = lerp(HALF + 0.0010, HALF + 0.0490, v);
+            (at(hand * lerp(0.0300 + 0.0120 * (c * 90.0).sin(), 0.0920, u), 0.0992, c), Y)
+        });
+        steps(m, hand * 0.0900, mid + way * 0.2750, 0.0850, &[0.0710, 0.0470], 0.0190);
+        // Posts, rails and bars.
+        let c = 0.2945;
+        rod(m, at(hand * 0.0905, 0.0980, c), at(hand * 0.0905, vault(0.0905), c), 0.0018, 12, BLACK);
+        for y in [0.1280f32, 0.1720] {
+            m.ball(at(hand * 0.0905, y, c), 0.0030, BRIGHT);
+        }
+        rod(m, at(hand * 0.0350, 0.0980, c), at(hand * 0.0350, 0.1700, c), 0.0017, 12, BLACK);
+        m.ball(at(hand * 0.0350, 0.1745, c), 0.0033, BRIGHT);
+        rod(m, at(hand * 0.0350, 0.1680, c), at(hand * 0.0905, 0.1680, c), 0.0017, 10, BRIGHT);
+        rod(m, at(hand * 0.0350, 0.1070, c), at(hand * 0.0905, 0.1070, c), 0.0012, 8, BLACK);
+        dusted(m, at(hand * 0.0370, 0.1692, c), at(hand * 0.0885, 0.1692, c), 0.0017, hand + way * 3.0);
+        for k in 1..6 {
+            let x = hand * lerp(0.0350, 0.0905, k as f32 / 6.0);
+            rod(m, at(x, 0.1070, c), at(x, 0.1680, c), 0.0008, 6, BLACK);
+            m.ball(at(x, 0.1375, c), 0.0017, BRIGHT);
+        }
+    }
+    // Two chains across the gap.
+    for (y, sag) in [(0.1600f32, 0.0120f32), (0.1320, 0.0120)] {
+        for k in 0..18 {
+            let p = |t: f32| at(lerp(-0.0350, 0.0350, t), y - sag * 4.0 * t * (1.0 - t), 0.2945);
+            let (a, b) = (p(k as f32 / 18.0), p((k + 1) as f32 / 18.0));
+            let d = (b - a).unit();
+            let s = if k % 2 == 0 { Y } else { Z };
+            let s = (s - d * s.dot(d)).unit();
+            let c = (a + b) * 0.5;
+            let long = (b - a).length() * 0.68;
+            let ring: Vec<V3> = (0..=8).map(|i| i as f32 / 8.0 * TAU).map(|t| c + d * (long * t.cos()) + s * (0.0011 * t.sin())).collect();
+            m.pipe(&ring, 5, PIPE, SOOT, |_, _| 0.0004);
+        }
+    }
+    // The board that ends the roof, cut in scallops, and icicles from it.
+    arched(m, mid + way * 0.3016, 0.1052, 0.0009, |x| vault(x) - 0.0062 - 0.0024 * (x * 480.0).sin().abs(), |x| vault(x) + 0.0028, 88, LAKE);
+    let trim: Vec<(f32, f32)> = (0..=30).map(|i| lerp(-0.1040, 0.1040, i as f32 / 30.0)).map(|x| (x, vault(x) - 0.0024)).collect();
+    line(m, &Spot { at: Z * (mid + way * 0.30258), f: AHEAD }, &trim, false, 0.00050, LEAF);
+    for k in 0..15 {
+        let x = lerp(-0.0980, 0.0980, (k as f32 + dice.unit()) / 15.0);
+        icicle(m, at(x, vault(x) - 0.0055, 0.3016), -Y, dice.between(0.004, 0.016), k as f32 * 3.0 + way);
+    }
+}
+
+/// A carriage's bogie without its wheels, about the middle of it at the height of the rails.
+pub fn truck() -> Mesh {
+    let mut m = Mesh::new();
+    let shape = bend(&[
+        (-0.0660, 0.0480, 0.004), (-0.0620, 0.0230, 0.004), (-0.0330, 0.0230, 0.005), (-0.0240, 0.0430, 0.008), (0.0240, 0.0430, 0.008), (0.0330, 0.0230, 0.005), (0.0620, 0.0230, 0.004),
+        (0.0660, 0.0480, 0.004), (0.0600, 0.0570, 0.005), (-0.0600, 0.0570, 0.005),
+    ], true, 4);
+    for hand in [-1.0f32, 1.0] {
+        plate(&mut m, X * (hand * 0.0585), &SIDE, &shape, 0.0014, 0.0005, BLACK);
+        for z in [-CAR_BASE, CAR_BASE] {
+            journal(&mut m, hand * 0.0599, 0.0320, z, 0.0195);
+        }
+        for z in [-0.0130f32, 0.0130] {
+            lathe(&mut m, v3(hand * 0.0500, 0.0460, z), &facing(Y, Z), &[(0.0, 0.0062, 0.0), (0.0, 0.0074, 0.0004), (0.0210, 0.0074, 0.0004), (0.0210, 0.0, 0.0)], 16, SOOT);
+        }
+    }
+    brick(&mut m, v3(0.0, 0.0720, 0.0), &FLAT, v3(0.0580, 0.0060, 0.0170), 0.0015, BLACK);
+    brick(&mut m, v3(0.0, 0.0430, 0.0), &FLAT, v3(0.0580, 0.0040, 0.0150), 0.0015, BLACK);
+    lathe(&mut m, v3(0.0, 0.0760, 0.0), &facing(Y, Z), &[(0.0, 0.0200, 0.0), (0.0080, 0.0200, 0.001), (0.0080, 0.0, 0.0)], 24, SOOT);
+    for z in [-0.0625f32, 0.0625] {
+        brick(&mut m, v3(0.0, 0.0480, z), &FLAT, v3(0.0580, 0.0045, 0.0014), 0.0005, BLACK);
+    }
+    m
+}
+
+/// Hemp, laid of three strands.
+fn rope(m: &mut Mesh, points: &[V3], per: usize, r: f32) {
+    let path = craft::mesh::smooth_path(points, per);
+    let long: f32 = path.windows(2).map(|p| (p[1] - p[0]).length()).sum();
+    m.pipe(&path, 9, CAPPED, HEMP, |v, u| r * (0.86 + 0.20 * ((u * 3.0 - v * long / (r * 7.0)) * TAU).sin()));
+}
+
+/// The last wagon: low sides of green planks, and in it presents, a small fir under ropes, and a seat at the open end.
+pub fn wagon() -> (Mesh, Vec<Lamp>) {
+    let mut m = Mesh::new();
+    let mut l: Vec<Lamp> = Vec::new();
+    let mut dice = Dice::new(24);
+    let (front, back) = (-0.0330f32, -0.3870f32);
+    let (mid, half) = ((front + back) * 0.5, (front - back) * 0.5);
+    let floor = 0.1030f32;
+    let green = |k: usize| stuff(BOARD, 2 + 0 * k as u16);
+    for hand in [-1.0f32, 1.0] {
+        let out = X * hand;
+        let f = facing(out, Y);
+        brick(&mut m, v3(hand * 0.0850, 0.0905, mid), &FLAT, v3(0.0026, 0.0078, half - 0.0010), 0.0007, BLACK);
+        // Guards for the axles: plates cut to a W.
+        for z in WAGON_AXLES {
+            let w = bend(&[
+                (z - 0.0360, 0.0880, 0.0), (z - 0.0300, 0.0880, 0.0), (z - 0.0165, 0.0440, 0.004), (z - 0.0165, 0.0235, 0.002), (z + 0.0165, 0.0235, 0.002), (z + 0.0165, 0.0440, 0.004), (z + 0.0300, 0.0880, 0.0), (z + 0.0360, 0.0880, 0.0),
+                (z + 0.0360, 0.0900, 0.0), (z - 0.0360, 0.0900, 0.0),
+            ], true, 3);
+            let hole = bend(&[(z - 0.0090, 0.0500, 0.002), (z + 0.0090, 0.0500, 0.002), (z + 0.0180, 0.0820, 0.004), (z - 0.0180, 0.0820, 0.004)], true, 3);
+            pierced(&mut m, X * (hand * 0.0640), &SIDE, &w, &[hole], 0.0012, 0.0004, BLACK);
+            journal(&mut m, hand * 0.0652, TENDER_WHEEL, z, 0.0300);
+        }
+        // Two planks a side, irons with their nuts, and the snow on top.
+        for (k, y) in [0.0118f32, 0.0352].iter().enumerate() {
+            let seed = hand * 3.0 + k as f32;
+            warped(&mut m, v3(hand * 0.0945, floor + y, mid), &FLAT, v3(0.0024, 0.0112, half), 0.0007, green(k), |p| p + X * (0.0003 * noise3(v3(p.z * 14.0, seed, 0.0))));
+        }
+        for z in [front - 0.0100, mid + 0.0600, mid - 0.0600, back + 0.0100] {
+            brick(&mut m, v3(hand * 0.0976, floor + 0.0190, z), &FLAT, v3(0.0010, 0.0300, 0.0042), 0.0004, BLACK);
+            for y in [-0.0060f32, 0.0070, 0.0165, 0.0305, 0.0420] {
+                nut(&mut m, v3(hand * 0.0985, floor + y, z), out, 0.0014, y * 70.0, BLACK);
+            }
+        }
+        blanket(&mut m, 120, 8, 0.0056, 41.0 + hand, 2.4, 50.0, Y, |u, v| v3(hand * lerp(0.0918, 0.0972, v), floor + 0.0466, lerp(front - 0.002, back + 0.002, u)));
+        fringe(&mut m, v3(hand * 0.0860, 0.0836, front - 0.012), v3(hand * 0.0860, 0.0836, back + 0.010), 20, 0.0130, &mut dice);
+        gilt(&mut m, &Spot { at: v3(hand * 0.09698, floor + 0.0236, mid), f }, "24.12", 0.0170, 0.0013);
+        // A post at the corner with a red lamp for whoever comes after.
+        rod(&mut m, v3(hand * 0.0930, floor - 0.004, back + 0.0035), v3(hand * 0.0930, floor + 0.0660, back + 0.0035), 0.0024, 12, BLACK);
+        lantern(&mut m, &mut l, v3(hand * 0.0930, floor + 0.0745, back + 0.0010), -Z, 0.0060, v3(1.0, 0.060, 0.030) * 260.0, role::LANTERN, SOOT);
+        pillow(&mut m, &Spot { at: v3(hand * 0.0930, floor + 0.0876, back + 0.0010), f: FLAT }, V3::ZERO, v3(0.0036, 0.0024, 0.0036), hand);
+        // It has a second glass, a clear one, that lights the load and whoever sits before it.
+        let way = v3(-hand * 0.86, -0.22, 0.46).unit();
+        let eye = v3(hand * 0.0930, floor + 0.0745, back + 0.0010) + way * 0.0052;
+        lathe(&mut m, eye, &facing(way, Y), &[(-0.0010, 0.0024, 0.0), (0.0014, 0.0024, 0.0003), (0.0014, 0.0032, 0.0003), (-0.0010, 0.0034, 0.0)], 18, BRIGHT);
+        m.ball(eye, 0.0024, stuff(LAMP, l.len() as u16));
+        l.push(Lamp::beam(eye, 0.0024, way, 0.70, 0.10, v3(1.0, 0.60, 0.26) * 900.0, 0.0, role::LANTERN));
+        // The tailboard is let down, and hangs level on its chains.
+        for k in 0..22 {
+            let p = |t: f32| v3(hand * 0.0905, floor + 0.0470, back + 0.0030).lerp(v3(hand * 0.0870, floor - 0.0010, back - 0.0400), t) - Y * (0.0060 * 4.0 * t * (1.0 - t));
+            let (a, b) = (p(k as f32 / 22.0), p((k + 1) as f32 / 22.0));
+            let d = (b - a).unit();
+            let s = if k % 2 == 0 { X } else { d.cross(X).unit() };
+            let c = (a + b) * 0.5;
+            let long = (b - a).length() * 0.70;
+            let ring: Vec<V3> = (0..=8).map(|i| i as f32 / 8.0 * TAU).map(|t| c + d * (long * t.cos()) + s * (0.0011 * t.sin())).collect();
+            m.pipe(&ring, 5, PIPE, SOOT, |_, _| 0.0004);
+        }
+    }
+    for (k, y) in [0.0118f32, 0.0352].iter().enumerate() {
+        brick(&mut m, v3(0.0, floor + y, front - 0.0024), &FLAT, v3(0.0930, 0.0112, 0.0024), 0.0007, green(k + 2));
+    }
+    for k in 0..2 {
+        brick(&mut m, v3(0.0, floor - 0.0030, back - 0.0115 - 0.0228 * k as f32), &FLAT, v3(0.0900, 0.0022, 0.0110), 0.0007, green(k));
+    }
+    for x in [-0.0560f32, 0.0560] {
+        brick(&mut m, v3(x, floor - 0.0056, back - 0.0200), &FLAT, v3(0.0044, 0.0009, 0.0230), 0.0004, BLACK);
+        lathe(&mut m, v3(x - 0.0044, floor - 0.0030, back + 0.0004), &facing(X, Y), &[(0.0, 0.0, 0.0), (0.0, 0.0024, 0.0004), (0.0088, 0.0024, 0.0004), (0.0088, 0.0, 0.0)], 12, BLACK);
+    }
+    // The floor.
+    for k in 0..12 {
+        let z = lerp(front, back, (k as f32 + 0.5) / 12.0);
+        brick(&mut m, v3(0.0, floor - 0.0024 + dice.off(0.0003), z), &FLAT, v3(0.0922, 0.0022, half / 12.0 - 0.0004), 0.0006, stuff(BOARD, 4 + k % 3));
+    }
+    brick(&mut m, v3(0.0, 0.0880, mid), &FLAT, v3(0.0560, 0.0090, half - 0.004), 0.0020, BLACK);
+    end(&mut m, 0.0, 1.0, BLACK, false);
+    end(&mut m, -LONG_WAGON, -1.0, RED, false);
+    // Snow in the corners and about the seat.
+    quilt(&mut m, 40, 56, 0.0070, 71.0, |u, v| {
+        let (x, z) = (lerp(-0.0915, 0.0915, u), lerp(front - 0.005, back + 0.003, v));
+        // It has been swept away where the seat is.
+        let gone = step(0.0750, 0.0480, x.abs()) * step(-0.2600, -0.2900, z);
+        (v3(x, floor - 0.0004 - 0.0085 * gone, z), Y)
+    });
+    // The load. Each present has its place, its turn and its size.
+    let load: [(usize, f32, f32, f32, f32, f32); 13] = [
+        (0, -0.0480, 0.0, -0.0850, 0.10, 1.10),
+        (2, 0.0330, 0.0, -0.0760, -0.25, 1.10),
+        (4, 0.0720, 0.0, -0.1200, 0.30, 0.80),
+        (3, -0.0520, 0.0, -0.1620, -0.12, 1.10),
+        (1, 0.0140, 0.0, -0.1450, 0.18, 1.05),
+        (5, -0.0100, 0.0, -0.2100, -0.35, 0.95),
+        (2, -0.0660, 0.0, -0.2220, 0.42, 0.80),
+        (6, 0.0480, 0.0, -0.2350, 0.55, 1.20),
+        (6, -0.0380, 0.0, -0.2520, -0.60, 0.95),
+        (3, -0.0440, 0.0576, -0.1220, 0.45, 0.88),
+        (5, 0.0140, 0.0400, -0.1480, -0.30, 0.90),
+        (4, -0.0500, 0.0366, -0.1640, 0.25, 0.86),
+        (6, -0.0460, 0.0874, -0.1220, -0.20, 1.10),
+    ];
+    for (k, (which, x, y, z, turn, size)) in load.iter().enumerate() {
+        let from = mark(&m);
+        gift(&mut m, *which);
+        shift(&mut m, from, &Pose { at: v3(*x, floor + y, *z), ..Pose::about(Y, *turn) }.sized(*size));
+        // A little snow on those that lie open.
+        if *y > 0.03 || k == 6 || k == 7 {
+            let tall = [0.0520f32, 0.0380, 0.0680, 0.0330, 0.0480, 0.0400, 0.0250][*which] * size;
+            let wide = [0.0340f32, 0.0270, 0.0240, 0.0300, 0.0230, 0.0240, 0.0160][*which] * size;
+            pillow(&mut m, &Spot { at: v3(x + wide * 0.45, floor + y + tall + 0.0010, z - wide * 0.40), f: FLAT }, V3::ZERO, v3(wide * 0.50, 0.0042, wide * 0.46), k as f32 * 9.0);
+        }
+    }
+    // A small fir lies over them with its top towards the open end, and two ropes hold it.
+    let from = mark(&m);
+    grow(&mut m, &Fir { foot: V3::ZERO, height: 0.300, reach: 0.0560, tiers: 5, boughs: 7, needle: 0.0092, thick: 1.5, dense: 0.55, snow: 0.10, fine: 0.35, seed: 24 });
+    let (foot, top) = (v3(0.0500, floor + 0.0800, -0.0480), v3(0.0660, floor + 0.0560, -0.3260));
+    shift(&mut m, from, &Pose::facing(foot, v3(0.10, 1.0, 0.05), (top - foot).unit()));
+    let ties = [-0.0880f32, -0.1560];
+    let held = |z: f32| -> f32 { ties.iter().map(|t| 1.0 - 0.56 * (-((z - t) / 0.0200) * ((z - t) / 0.0200)).exp()).fold(1.0, |a: f32, b| a.min(b)) };
+    for k in from.0..m.at.len() {
+        let p = m.at[k];
+        let c = foot.lerp(top, (p.z - foot.z) / (top.z - foot.z));
+        let k2 = held(p.z);
+        m.at[k] = v3(c.x + (p.x - c.x) * k2, c.y + (p.y - c.y) * k2, p.z);
+    }
+    lathe(&mut m, foot, &Frame::about((foot - top).unit()), &[(-0.0060, 0.0070, 0.0), (0.0060, 0.0066, 0.0006), (0.0064, 0.0, 0.0)], 16, stuff(LOG_END, 0));
+    for z in ties {
+        let t = (z - foot.z) / (top.z - foot.z);
+        let c = foot.lerp(top, t);
+        let r = 0.0560 * (1.0 - t).powf(0.86) * 0.44 + 0.0050;
+        let on = |a: f32| v3(c.x + r * a.sin(), c.y + r * a.cos(), z);
+        let (p, q) = (on(1.15), on(-1.05));
+        let taut = bend(&[
+            (0.0986, floor + 0.0200, 0.0), (0.0990, floor + 0.0490, 0.003), (p.x, p.y, 0.004), (on(0.60).x, on(0.60).y, 0.006), (on(0.0).x, on(0.0).y, 0.006), (on(-0.55).x, on(-0.55).y, 0.006), (q.x, q.y, 0.004),
+            (-0.0990, floor + 0.0490, 0.003), (-0.0986, floor + 0.0200, 0.0),
+        ], false, 4);
+        let path: Vec<V3> = taut.iter().map(|(x, y)| v3(*x, *y, z + 0.0012 * noise3(v3(x * 30.0, y * 30.0, z)))).collect();
+        rope(&mut m, &path, 2, 0.0015);
+        // Once round the tree itself.
+        let ring: Vec<V3> = (0..=8).map(|k| on(k as f32 / 8.0 * TAU)).collect();
+        rope(&mut m, &ring, 5, 0.0014);
+        for hand in [-1.0f32, 1.0] {
+            let ring: Vec<V3> = (0..=12).map(|i| i as f32 / 12.0 * TAU).map(|a| v3(hand * 0.0988, floor + 0.0170 + 0.0040 * a.cos(), z + 0.0040 * a.sin())).collect();
+            m.pipe(&ring, 6, PIPE, SOOT, |_, _| 0.0008);
+        }
+    }
+    // The seat: a folded blanket, thick and soft, on the boards.
+    for (k, (y, red)) in [(0.0024f32, true), (0.0070, false)].iter().enumerate() {
+        let (w, d) = (0.0470 - 0.0015 * k as f32, 0.0420 - 0.0020 * k as f32);
+        let at = v3(0.0010 * k as f32, floor + y, SEAT.z);
+        let wool = if *red { stuff(CLOTH, 1) } else { stuff(CLOTH, 0) };
+        m.sheet(48, 12, CAPPED, wool, |u, v| {
+            let (a, b) = (u * TAU, v * PI);
+            let sq = |x: f32, k: f32| x.signum() * x.abs().powf(k);
+            let ring = b.sin().max(0.0).powf(0.30);
+            let q = v3(sq(a.cos(), 0.28) * ring, -sq(b.cos(), 0.55), sq(a.sin(), 0.28) * ring);
+            let soft = 0.0007 * noise3(v3(q.x * 5.0 + k as f32, q.y, q.z * 5.0));
+            // It gives way in the middle.
+            let dip = if q.y > 0.0 { 0.0012 * (1.0 - q.x * q.x) * (1.0 - q.z * q.z) } else { 0.0 };
+            at + v3(q.x * w, q.y * 0.0026 + soft - dip, q.z * d)
+        });
+    }
+    (m, l)
+}

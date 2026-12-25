@@ -1,0 +1,27 @@
+-- How far a walk through a tree has come. No promise names these, only the invariants of its loops.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernels.specs.Tree use LEAF, Leads, depth_of
+from native.List use get_or
+from std.List use List
+
+-- A node weighs nine times as much as anything below it, so that it outweighs its eight children.
+abbrev pub weight : (deep : ℕ) → ℕ
+weight deep = 9 ^ deep
+
+-- What is on the stack, taken together.
+unfoldable pub due : (rank stack : List ℕ) (top : ℕ) → ℕ
+due rank stack zero = 0
+due rank stack (suc n) = due rank stack n + weight (depth_of rank (get_or stack n 0))
+
+-- What was put off at place `i` goes no further down than 18 less a seventh of `i`.
+abbrev pub IsDue : (rank : List ℕ) (tris balls i at : ℕ) → Type 0
+IsDue rank tris balls i at = Leads rank tris balls at × (i + 7 * depth_of rank at ≤ 126)
+
+pub record IsWalk (rank : List ℕ) (tris balls : ℕ) (stack : List ℕ) (top at : ℕ) : Type 0 where
+  pub here : IsDue rank tris balls top at
+  pub later : (i : ℕ) → i < top → IsDue rank tris balls i (get_or stack i 0)
+
+-- A node's children come after it.
+abbrev pub AreAfter : (child : List ℕ) (i : ℕ) → Type 0
+AreAfter child i = (k : ℕ) → k < 8 → get_or child k 0 < LEAF → i < get_or child k 0

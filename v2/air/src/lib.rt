@@ -1,0 +1,103 @@
+//! What hangs in the air: haze, the glow of lamps in it, steam, the beam of a headlight, snow, sparks and stars.
+//!
+//! The light in a picture is followed from surface to surface only. All that is here is laid over the finished picture,
+//! and the way to the first surface in each pixel tells what stands before it and what behind. So none of it lights the
+//! ground or casts a shadow there, and none of it is seen in a mirror or in the ice.
+#![dialect(Rust)]
+
+pub mod fleck;
+pub mod haze;
+mod rim;
+pub mod steam;
+
+pub use fleck::Fleck;
+pub use haze::Beam;
+pub use steam::Puff;
+
+use craft::Lamp;
+use maths::V3;
+use post::by_rows;
+use render::Camera;
+
+/// What the air before a pixel does to the light behind it: the share that it lets through, and the light that it adds.
+#[derive(Clone, Copy, Debug)]
+pub struct Veil {
+    pub through: f32,
+    pub own: V3,
+}
+
+impl Veil {
+    pub const NONE: Veil = Veil { through: 1.0, own: V3::ZERO };
+}
+
+/// The air of a picture.
+pub struct Air {
+    pub flecks: Vec<Fleck>,
+    pub puffs: Vec<Puff>,
+    pub beams: Vec<Beam>,
+    /// The way to the moon and the light that it lays on what faces it, and the light from everywhere else.
+    pub moon: V3,
+    pub moonlight: V3,
+    pub sky: V3,
+    /// The share of light that the haze takes in one unit at the height `floor`, and over how much height it thins.
+    pub haze: f32,
+    pub floor: f32,
+    pub thin: f32,
+    /// How much lamps glow in it.
+    pub mist: f32,
+}
+
+impl Air {
+    /// No air at all.
+    pub fn none() -> Air {
+        Air {
+            flecks: Vec::new(),
+            puffs: Vec::new(),
+            beams: Vec::new(),
+            moon: V3::UP,
+            moonlight: V3::ZERO,
+            sky: V3::ZERO,
+            haze: 0.0,
+            floor: 0.0,
+            thin: 1.0,
+            mist: 0.0,
+        }
+    }
+}
+
+/// A picture on its way: its light, how far each pixel's surface is, and the lens at some moments of the open shutter.
+pub struct Shot<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub threads: usize,
+    pub far: &'a [f32],
+    pub cameras: &'a [Camera],
+    pub frame: u32,
+}
+
+impl Shot<'_> {
+    fn camera(&self) -> &Camera {
+        &self.cameras[self.cameras.len() / 2]
+    }
+
+    /// The way through the middle of a pixel, of length one, and its place in the picture.
+    #[inline(always)]
+    fn way(&self, c: &Camera, x: usize, y: usize) -> (V3, f32, f32) {
+        let u = (x as f32 + 0.5) / self.width as f32 * 2.0 - 1.0;
+        let v = 1.0 - (y as f32 + 0.5) / self.height as f32 * 2.0;
+        ((c.f.s * (u * c.tall * c.aspect) + c.f.t * (v * c.tall) + c.f.n).unit(), u, v)
+    }
+}
+
+/// Lays the air over a picture's light.
+pub fn lay(light: Vec<V3>, shot: &Shot, air: &Air, lamps: &[Lamp]) -> Vec<V3> {
+    let veil = rim::soft(steam::veil(haze::veil(shot, air, lamps), shot, air), shot);
+    let w = shot.width;
+    let light = by_rows(w, shot.height, shot.threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let v = veil[y * w + x];
+            *o = light[y * w + x] * v.through + v.own;
+        }
+    });
+    fleck::lay(light, shot, &air.flecks)
+}

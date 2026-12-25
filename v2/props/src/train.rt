@@ -1,0 +1,265 @@
+//! A small express for a snowy night: an engine with six coupled wheels, its tender, three carriages with rows of warm
+//! windows, and an open wagon with the presents. A vehicle's own frame has its front towards z and its left towards x,
+//! and its origin on the middle of the track at the height of the rails, under its front buffers.
+
+pub mod cars;
+pub mod engine;
+pub mod tools;
+pub mod wheels;
+
+use craft::{Lamp, Mesh};
+use maths::{noise3, v3, Pose, TAU, V3};
+use tools::{RED, X, Y, Z};
+use wheels::*;
+
+/// How far the train goes while its driving wheels turn once.
+pub const ROLL: f32 = TAU * DRIVER;
+
+/// What lights the running gear from under the boards, so that a lens sees the rods at work.
+pub const MOTION: u16 = 80;
+
+/// The driving axles, from the front buffers, and the one that the pistons drive.
+pub const AXLES: [f32; 3] = [-0.292, -0.444, -0.596];
+const DRIVEN: f32 = AXLES[1];
+/// The main rod's length, and where the crosshead is in the middle of its way.
+const REACH: f32 = 0.225;
+/// The pin that the slotted link rocks about (along, up), and how far below it the small rod takes hold and the block
+/// stands in the slot.
+const ROCKER: (f64, f64) = (-0.322, 0.1175);
+const FOOT: f64 = 0.030;
+const BLOCK: f64 = 0.014;
+/// The lever by the cylinder: where the valve's pin is when the lever hangs straight, and how far its top is above and
+/// its foot below that.
+const VALVES: (f64, f64) = (-0.200, 0.1135);
+const ABOVE: f64 = 0.012;
+const BELOW: f64 = 0.0695;
+/// Where the crosshead's arm ends, from its pin: along, and up.
+const HANG: (f64, f64) = (-0.014, -0.0255);
+
+type P = (f64, f64);
+
+fn far(a: P, b: P) -> f64 {
+    ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt()
+}
+
+/// Where the pins of one side's gear are, along and up, when its crank has turned by `turn` from pointing ahead.
+#[derive(Clone, Copy, Debug)]
+pub struct Gear {
+    pub pin: P,
+    pub cross: P,
+    pub small: P,
+    pub foot: P,
+    /// Up the slotted link.
+    pub rise: P,
+    pub block: P,
+    pub hang: P,
+    pub low: P,
+    pub valve: P,
+    pub top: P,
+}
+
+struct Lengths {
+    small: f64,
+    radius: f64,
+    union: f64,
+}
+
+/// The lengths of the rods, taken from how the gear stands in the middle of its way.
+fn lengths() -> Lengths {
+    let y = DRIVER as f64;
+    let (a, z) = (DRIVEN as f64, (DRIVEN + REACH) as f64);
+    Lengths {
+        small: far((a, y), (ROCKER.0, ROCKER.1 - FOOT)),
+        radius: far((ROCKER.0, ROCKER.1 - BLOCK), (VALVES.0, VALVES.1 + ABOVE)),
+        union: far((z + HANG.0, y + HANG.1), (VALVES.0, VALVES.1 - BELOW)),
+    }
+}
+
+/// The gear as Walschaerts made it, worked out from its pins: every rod keeps its length.
+pub fn gear(turn: f64) -> Gear {
+    let l = lengths();
+    let (s, c) = turn.sin_cos();
+    let (a, y, r, e) = (DRIVEN as f64, DRIVER as f64, CRANK as f64, VALVE as f64);
+    let pin = (a + r * c, y - r * s);
+    let reach = REACH as f64;
+    let cross = (pin.0 + (reach * reach - (pin.1 - y) * (pin.1 - y)).sqrt(), y);
+    let small = (a + e * s, y + e * c);
+    // The foot of the slotted link is as far from the small crank's pin as its rod is long, and below the rocker.
+    let d = (ROCKER.0 - small.0, ROCKER.1 - small.1);
+    let q = (d.0 * d.0 + d.1 * d.1).sqrt();
+    let along = (l.small * l.small - FOOT * FOOT + q * q) / (2.0 * q);
+    let off = (l.small * l.small - along * along).max(0.0).sqrt();
+    let u = (d.0 / q, d.1 / q);
+    let foot = (small.0 + u.0 * along + u.1 * off, small.1 + u.1 * along - u.0 * off);
+    let rise = ((ROCKER.0 - foot.0) / FOOT, (ROCKER.1 - foot.1) / FOOT);
+    // The block keeps to the slot, which is bent about the far end of the radius rod.
+    let bow = BLOCK * BLOCK / (2.0 * l.radius);
+    let block = (ROCKER.0 - rise.0 * BLOCK + rise.1 * bow, ROCKER.1 - rise.1 * BLOCK - rise.0 * bow);
+    let hang = (cross.0 + HANG.0, cross.1 + HANG.1);
+    // The lever leans so that both rods reach it, with the valve's pin on its line.
+    let lean = |k: f64| -> (P, P, P) {
+        let (sk, ck) = k.sin_cos();
+        let low = VALVES.1 - BELOW * ck;
+        let z = hang.0 + (l.union * l.union - (low - hang.1) * (low - hang.1)).max(0.0).sqrt();
+        ((z, low), (z + BELOW * sk, VALVES.1), (z + (BELOW + ABOVE) * sk, VALVES.1 + ABOVE * ck))
+    };
+    let miss = |k: f64| far(lean(k).2, block) - l.radius;
+    let (mut k0, mut k1) = (0.0f64, 0.02f64);
+    let (mut m0, mut m1) = (miss(k0), miss(k1));
+    for _ in 0..12 {
+        if (m1 - m0).abs() < 1e-15 {
+            break;
+        }
+        let k = k1 - m1 * (k1 - k0) / (m1 - m0);
+        (k0, m0) = (k1, m1);
+        k1 = k;
+        m1 = miss(k1);
+    }
+    let (low, valve, top) = lean(k1);
+    Gear { pin, cross, small, foot, rise, block, hang, low, valve, top }
+}
+
+fn at(x: f32, p: P) -> V3 {
+    v3(x, p.1 as f32, p.0 as f32)
+}
+
+fn way(a: P, b: P) -> V3 {
+    let l = far(a, b).max(1e-12);
+    v3(0.0, ((b.1 - a.1) / l) as f32, ((b.0 - a.0) / l) as f32)
+}
+
+/// All the models of the train, in the order that `places` counts them in.
+pub fn meshes() -> Vec<(Mesh, Vec<Lamp>)> {
+    let l = lengths();
+    let bare = |m: Mesh| (m, Vec::new());
+    vec![
+        engine::body(),
+        bare(engine::bogie()),
+        bare(pair(engine::BOGIE_WHEEL, 11, RED, true)),
+        bare(drivers(false)),
+        bare(drivers(true)),
+        bare(coupling(AXLES[1] - AXLES[2])),
+        bare(main_rod(REACH)),
+        bare(crosshead(1.0, v3(0.0, HANG.1 as f32, HANG.0 as f32))),
+        bare(crosshead(-1.0, v3(0.0, HANG.1 as f32, HANG.0 as f32))),
+        bare(slim(l.small as f32, 0.0066, 0.0046, 0.0032, 0.0018)),
+        bare(slotted(FOOT as f32, l.radius as f32)),
+        bare(radius_rod(l.radius as f32)),
+        bare(lever((ABOVE + BELOW) as f32, BELOW as f32)),
+        bare(slim(l.union as f32, 0.0034, 0.0034, 0.0021, 0.0013)),
+        bare(spindle()),
+        cars::tender(),
+        bare(pair(cars::TENDER_WHEEL, 10, RED, true)),
+        cars::carriage(),
+        bare(cars::truck()),
+        cars::wagon(),
+    ]
+}
+
+/// From the front buffers of the engine to those of the tender, each carriage and the wagon, and to the train's end.
+pub const TENDER: f32 = engine::LONG_ENGINE;
+pub const CARS: [f32; 3] = [TENDER + cars::LONG_TENDER, TENDER + cars::LONG_TENDER + cars::LONG_CAR, TENDER + cars::LONG_TENDER + 2.0 * cars::LONG_CAR];
+pub const WAGON: f32 = CARS[2] + cars::LONG_CAR;
+pub const LONG: f32 = WAGON + cars::LONG_WAGON;
+
+/// A body that rides on two points of the line, `a` and `b` from its front, and sways a little as it goes.
+fn body(front: f32, a: f32, b: f32, sway: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> Pose {
+    let (p, q) = (rail(front + a).0, rail(front + b).0);
+    let n = (p - q).unit();
+    let pose = Pose::facing(p - n * a, n, V3::UP);
+    let roll = sway * (noise3(v3(front * 2.3, a * 9.0, 1.0)) + 0.35 * noise3(v3(front * 7.1, a * 9.0, 2.0)));
+    pose.of(&Pose::about(Z, roll))
+}
+
+/// Which model stands where when the front buffers are at `front` along the line and the driving wheels have turned
+/// `turns` times. `rail` gives the point on the middle of the track at the height of the rails, and the way that the
+/// line goes there. There are as many entries at any time, and in the same order.
+pub fn places(front: f32, turns: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> Vec<(u32, Pose)> {
+    let mut out: Vec<(u32, Pose)> = Vec::new();
+    // How far any wheel has gone, for those of other sizes. The parts of a turn are all that shows.
+    let spun = |r: f32| -> f32 {
+        let k = turns as f64 * (DRIVER / r) as f64;
+        ((k - k.floor()) * std::f64::consts::TAU) as f32
+    };
+    let roll = |p: V3, r: f32| Pose { at: p, ..Pose::about(X, spun(r)) };
+    let e = body(front, AXLES[0], AXLES[2], 0.0016, rail);
+    out.push((0, e));
+    let (p, d) = rail(front + engine::BOGIE);
+    let b = Pose::facing(p, d, V3::UP);
+    out.push((1, b));
+    for z in [engine::BOGIE_BASE, -engine::BOGIE_BASE] {
+        out.push((2, b.of(&roll(v3(0.0, engine::BOGIE_WHEEL, z), engine::BOGIE_WHEEL))));
+    }
+    for (z, model) in [(AXLES[0], 3), (AXLES[1], 4), (AXLES[2], 3)] {
+        out.push((model, e.of(&roll(v3(0.0, DRIVER, z), DRIVER))));
+    }
+    let t = turns as f64;
+    let turn = (t - t.floor()) * std::f64::consts::TAU;
+    for (hand, k) in [(1.0f32, 0u32), (-1.0, 1)] {
+        let g = gear(turn - k as f64 * std::f64::consts::FRAC_PI_2);
+        let last = (g.pin.0 + (AXLES[2] - DRIVEN) as f64, g.pin.1);
+        let mut put = |model: u32, p: Pose| out.push((model, e.of(&p)));
+        put(5, Pose::at(at(hand * COUPLING, last)));
+        put(6, Pose::facing(at(hand * MAIN, g.pin), way(g.pin, g.cross), Y));
+        put(7 + k, Pose::at(at(hand * MAIN, g.cross)));
+        put(9, Pose::facing(at(hand * GEAR, g.small), way(g.small, g.foot), Y));
+        put(10, Pose::facing(at(hand * GEAR, ROCKER), way(g.foot, ROCKER), -Z));
+        put(11, Pose::facing(at(hand * (GEAR - 0.0043), g.block), way(g.block, g.top), Y));
+        put(12, Pose::facing(at(hand * GEAR, g.low), way(g.low, g.top), -Z));
+        put(13, Pose::facing(at(hand * (GEAR + 0.0032), g.hang), way(g.hang, g.low), Y));
+        put(14, Pose::at(at(hand * (GEAR - 0.0045), g.valve)));
+    }
+    let t = body(front - TENDER, cars::TENDER_AXLES[0], cars::TENDER_AXLES[2], 0.0020, rail);
+    out.push((15, t));
+    for z in cars::TENDER_AXLES {
+        out.push((16, t.of(&roll(v3(0.0, cars::TENDER_WHEEL, z), cars::TENDER_WHEEL))));
+    }
+    for car in CARS {
+        out.push((17, body(front - car, cars::CAR_BOGIES[0], cars::CAR_BOGIES[1], 0.0045, rail)));
+        for z in cars::CAR_BOGIES {
+            let (p, d) = rail(front - car + z);
+            let b = Pose::facing(p, d, V3::UP);
+            out.push((18, b));
+            for k in [cars::CAR_BASE, -cars::CAR_BASE] {
+                out.push((2, b.of(&roll(v3(0.0, engine::BOGIE_WHEEL, k), engine::BOGIE_WHEEL))));
+            }
+        }
+    }
+    let w = wagon(front, rail);
+    out.push((19, w));
+    for z in cars::WAGON_AXLES {
+        out.push((16, w.of(&roll(v3(0.0, cars::TENDER_WHEEL, z), cars::TENDER_WHEEL))));
+    }
+    out
+}
+
+fn wagon(front: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> Pose {
+    body(front - WAGON, cars::WAGON_AXLES[0], cars::WAGON_AXLES[1], 0.0050, rail)
+}
+
+/// The seat on the last wagon: its middle, at the height of the blanket, for one who looks back along the line.
+pub fn seat(front: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> Pose {
+    wagon(front, rail).of(&Pose { at: cars::SEAT, ..Pose::about(Y, std::f32::consts::PI) })
+}
+
+/// Where steam jets from the cylinders' cocks, and which way: the left side's front and back, then the right side's.
+pub fn cocks(front: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> [(V3, V3); 4] {
+    let e = body(front, AXLES[0], AXLES[2], 0.0016, rail);
+    let one = |k: usize, hand: f32| {
+        let (p, d) = engine::COCKS[k];
+        (e.point(v3(p.x * hand, p.y, p.z)), e.way(v3(d.x * hand, d.y, d.z)).unit())
+    };
+    [one(0, 1.0), one(1, 1.0), one(0, -1.0), one(1, -1.0)]
+}
+
+/// The headlight's glass, and the way that its beam goes.
+pub fn headlight(front: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> (V3, V3) {
+    let e = body(front, AXLES[0], AXLES[2], 0.0016, rail);
+    (e.point(engine::HEADLIGHT), e.way(v3(0.0, -0.055, 1.0)).unit())
+}
+
+/// The chimney's mouth, and the way that it points.
+pub fn chimney(front: f32, rail: &dyn Fn(f32) -> (V3, V3)) -> (V3, V3) {
+    let e = body(front, AXLES[0], AXLES[2], 0.0016, rail);
+    (e.point(engine::CHIMNEY), e.way(Y))
+}

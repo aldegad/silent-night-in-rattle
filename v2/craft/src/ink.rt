@@ -1,0 +1,114 @@
+//! A line of light that a pen draws through the world: where the pen goes, the band that it leaves, and what time it is
+//! there.
+//!
+//! The band is one mesh for the whole line, and every piece of it knows when the pen is there. So the line is drawn, glows
+//! and goes out without any change to the mesh.
+
+use crate::kinds::INK;
+use crate::mesh::{Mesh, Stuff};
+use maths::{sat, v3, TAU, V3};
+
+/// How a line glows once it has cooled, and what the pen adds where it is.
+pub const GOLD: V3 = v3(0.86, 0.46, 0.115);
+pub const HOT: V3 = v3(6.0, 4.6, 2.7);
+
+/// A point of the line: where it is, the way its broad side faces, half its breadth, half its thickness, and when the pen
+/// is there, from 0 to 1.
+#[derive(Clone, Copy)]
+pub struct Dab {
+    pub p: V3,
+    pub n: V3,
+    pub wide: f32,
+    pub thick: f32,
+    pub at: f32,
+    /// How far along the line it is, in breadths, where the line is to go to dust in the end. Elsewhere it is nought, and
+    /// the line goes out piece by piece.
+    pub dust: f32,
+}
+
+/// What time it is on a line, as a number that a place can carry.
+#[derive(Clone, Copy)]
+pub struct Ink {
+    /// The time since the pen set out, how long the pen takes, and how long the line glows after it (nought: for good).
+    pub now: f32,
+    pub span: f32,
+    pub stay: f32,
+}
+
+impl Ink {
+    /// Sixteen bits for the time in shares of the span, up to four of them, and eight each for the others, in sixteenths
+    /// of a second.
+    pub fn tag(&self) -> u32 {
+        let now = (self.now / self.span * 16_384.0).clamp(0.0, 65_535.0) as u32;
+        let eight = |x: f32| (x * 16.0 + 0.5).clamp(0.0, 255.0) as u32;
+        now | eight(self.stay) << 16 | eight(self.span) << 24
+    }
+
+    pub fn read(tag: u32) -> Ink {
+        let span = (tag >> 24) as f32 / 16.0;
+        Ink { now: (tag & 0xffff) as f32 / 16_384.0 * span, span, stay: (tag >> 16 & 0xff) as f32 / 16.0 }
+    }
+
+    /// How long ago the pen was at the piece with this tag, in seconds. Below nought it hasn't come there yet.
+    pub fn age(&self, tag: u16) -> f32 {
+        self.now - tag as f32 / 65_535.0 * self.span
+    }
+
+    /// How bright the line is, for the light that it throws, where the pen was `age` seconds ago.
+    pub fn glow(&self, age: f32) -> f32 {
+        if age < 0.0 {
+            return 0.0;
+        }
+        let out = if self.stay > 0.0 { sat((1.0 - age / self.stay) * 2.2) } else { 1.0 };
+        (1.0 + 3.5 * (-age * 9.0).exp()) * out
+    }
+}
+
+const SIDES: usize = 8;
+
+/// The band along one stroke, with round ends.
+pub fn band(m: &mut Mesh, dabs: &[Dab]) {
+    let n = dabs.len();
+    if n < 2 {
+        return;
+    }
+    let mut rows: Vec<(V3, V3, V3, f32, f32, f32, f32)> = Vec::with_capacity(n + 6);
+    let way = |i: usize| (dabs[(i + 1).min(n - 1)].p - dabs[i.max(1) - 1].p).unit();
+    let mut side = V3::ZERO;
+    for i in 0..n {
+        let (d, t) = (dabs[i], way(i));
+        let across = d.n.cross(t);
+        // Where the line runs straight at the way that it faces, it keeps the side that it had.
+        side = if across.length2() > 1e-6 { across.unit() } else if side.length2() > 0.0 { side } else { t.cross(v3(0.31, 0.87, 0.39)).unit() };
+        let up = t.cross(side).unit();
+        if i == 0 {
+            for (back, k) in [(0.98f32, 0.20f32), (0.80, 0.60), (0.44, 0.90)] {
+                rows.push((d.p - t * (d.wide * back), side, up, d.wide * k, d.thick * k, d.at, d.dust));
+            }
+        }
+        rows.push((d.p, side, up, d.wide, d.thick, d.at, d.dust));
+        if i == n - 1 {
+            for (on, k) in [(0.44f32, 0.90f32), (0.80, 0.60), (0.98, 0.20)] {
+                rows.push((d.p + t * (d.wide * on), side, up, d.wide * k, d.thick * k, d.at, d.dust));
+            }
+        }
+    }
+    let first = m.at.len() as u32;
+    for (p, side, up, wide, thick, _, dust) in &rows {
+        for k in 0..SIDES {
+            let a = k as f32 / SIDES as f32 * TAU;
+            let (s, c) = (a.sin(), a.cos());
+            let normal = *side * (c / wide.max(1e-9)) + *up * (s / thick.max(1e-9));
+            m.vertex(*p + *side * (c * wide) + *up * (s * thick), normal.unit(), k as f32 / SIDES as f32, *dust);
+        }
+    }
+    for i in 1..rows.len() {
+        let stuff = Stuff { kind: INK, tag: (rows[i].5.max(rows[i - 1].5) * 65_535.0).clamp(0.0, 65_535.0) as u16 };
+        let (a, b) = (first + ((i - 1) * SIDES) as u32, first + (i * SIDES) as u32);
+        for k in 0..SIDES as u32 {
+            let q = (k + 1) % SIDES as u32;
+            m.face(a + k, a + q, b + q, stuff);
+            m.face(a + k, b + q, b + k, stuff);
+        }
+    }
+}

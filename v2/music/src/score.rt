@@ -1,0 +1,564 @@
+//! "Silent Night" by Franz Xaver Gruber (1818), set for a music box and everyone else. The notation is told in `notes`.
+//!
+//! | bars   | key | the tune is with                   | and beneath and above it                                     |
+//! |--------|-----|------------------------------------|--------------------------------------------------------------|
+//! | before | C   | -                                  | a cadence for the strings, a chord to each turn of the key   |
+//! | 0..4   | C   | the box                            | the strings fade                                             |
+//! | 4..8   | C   | the box, a clarinet, then a flute  | harp, plucked strings, soft low strings                      |
+//! | 8, 9   | C   | the violins                        | everyone comes in, for the wide view                         |
+//! | 10, 11 | C   | one oboe                           | a cello that answers; strings, as softly as they can         |
+//! | 12     | -   | -                                  | E minor, then A with the fourth held over: it turns to D     |
+//! | 13, 14 | D   | violins, low                       | the celesta, a note to each lit window; plucked strings      |
+//! | 15, 16 | D   | clarinets and violins              | women far away on "oo", and high violins that answer         |
+//! | 17, 18 | D   | one flute                          | the bass climbs by half steps; far voices                    |
+//! | 19, 20 | D   | violins                            | cellos and a horn sing against it, a flute above             |
+//! | 21, 22 | D   | all the violins                    | up the tree, and the star on the highest note                |
+//! | 23, 24 | D   | one cello and an oboe              | it sinks                                                     |
+//! | 25, 26 | -   | the horns call its first notes     | G minor, then C with the seventh: drums, organ               |
+//! | 27, 28 | F   | everyone: "Silent night", which is | bells; horns and cellos sing against it; the choir on "oh"   |
+//! |        |     | written on the sky at that time    |                                                              |
+//! | 29, 30 | F   | choir and strings, tenderly        | harp and flutes, for the lanterns; no heavy brass            |
+//! | 31..33 | F   | everyone, as loud as they can      | the bell on each half bar                                    |
+//! | 34..37 | C   | the box, twice, slower and slower  | nobody; and under the card a few strings and the harp        |
+
+use crate::notes::{at, curve, line, seconds, Curve};
+use crate::rise;
+use crate::strings::{Held, Stroke};
+
+/// When, which key, and how strong.
+pub type Note = (f64, f64, f64);
+
+/// The five voices of the strings.
+pub fn strings() -> [Vec<Held>; 5] {
+    let firsts = [
+        line(7, 0.0, "-:3 e4:1 ~g4 ~b4 | d5:2 d5:1 f5:1.5 ~d5:.5 ~b4:1 | c5:3 /e5:3 | ~e5:2.4 -:3.6 | -:3 g4:3 | b4:3 ~a4:2 ~cs5:1 |"),
+        line(13, 0.0, "a4:1.5' ~b4:.5' ~a4:1' fs4:3' | a4:1.5' ~b4:.5' ~a4:1' fs4:2.8' -:.2 |"),
+        line(15, 0.0, "-:3 e5:1,, ~g5,, ~b5,, | a5:3,, ~g5:1,, ~fs5:2,, |"),
+        line(17, 0.0, "d5:6, | d5:3, ~cs5 | b4:2' b4:1' d5:1.5' ~cs5:.5' ~b4:1' | a4:1.5' ~b4:.5' ~a4:1' fs4:3' |"),
+        line(21, 0.0, "e5:2 e5:1 g5:1.5 ~e5:.5 ~cs5:1 | d5:3 /fs5:3' | ~fs5:3, ~e5 | ~d5:6 |"),
+        line(25, 0.0, "*d5:1 *e5 *fs5 *g5 *a5 *bf5 | *g5:1 *g5 *a5 *bf5:3 |"),
+        line(27, 0.0, "c6:1.5 ~d6:.5 ~c6:1 a5:3 | c6:1.5 ~d6:.5 ~c6:1 a5:3 | g5:2 g5:1 e5:3 | f5:2 f5:1 c5:3 | g5:2 g5:1 bf5:1.5 ~g5:.5 ~e5:1 | f5:3 /a5:3' | ~a5:3 |"),
+    ];
+    let seconds = [
+        line(6, 0.0, "f4:3 ~a4 | g4:3 ~c5 | b4:2 b4:1 d5:1.5 ~b4:.5 ~g4:1 | g4:3 ~c5:3 | g4:3 f4 | ~f4:2 ~e4:4 | e4:3 e4 |"),
+        line(13, 0.0, "fs4:1.5 ~g4:.5 ~fs4:1 d4:3 | fs4:1.5 ~g4:.5 ~fs4:1 d4:2.8 -:.2 |"),
+        line(15, 0.0, "e5:2 e5:1 cs5:2.8 -:.2 | d5:2 d5:1 a4:2.8 -:.2 |"),
+        line(17, 0.0, "b4:6, | a4:3, ~as4 | fs4:2 fs4:1 b4:1.5 ~a4:.5 ~gs4:1 | fs4:1.5 ~g4:.5 ~fs4:1 d4:1.5 ~ds4:1.5 |"),
+        line(21, 0.0, "cs5:2 cs5:1 e5:1.5 ~cs5:.5 ~a4:1 | a4:3 ~d5:3 | ~a4:3 ~g4 | fs4:6 |"),
+        line(25, 0.0, "*a4:1 *a4 *d5 *bf4 *d5 *g5 | *d5:1 *d5 *f5 *g5:3 |"),
+        line(27, 0.0, "c5:1.5 ~d5:.5 ~c5:1 a4:3 | c5:1.5 ~d5:.5 ~c5:1 a4:3 | bf4:2 bf4:1 bf4:3 | a4:2 a4:1 a4:1.5 ~bf4:1.5 | e5:2 e5:1 g5:1.5 ~e5:.5 ~c5:1 | c5:3 ~f5:3 | ~f5:3 |"),
+    ];
+    let violas = [
+        line(5, 0.0, "-:3 c4:3 | c4:6 | c4:3 ~e4 | f4:3 g4 | g4:2 ~a4:1 ~g4:3 | e4:3 d4:2 ~b3:1 | c4:6 | b3:3 d4:1.5 ~cs4:1.5 |"),
+        line(13, 0.0, "a3:6, | a3:3, ~b3:3, | b3:3, ~cs4:3, |"),
+        line(16, 0.0, "a4:3, ~fs4:3 |"),
+        line(17, 0.0, "g4:3 ~gs4 | fs4:3 ~e4 | fs4:3 ~d4:1 ~fs4:2 | fs4:3 ~a4 | b3:3 ~e4 | d4:3 ~fs4 | fs4:1, fs4, fs4, e4, e4, e4, | fs4, fs4, fs4, fs4, a4, fs4, |"),
+        line(25, 0.0, "*fs4:3 *g4 | *bf4:3 *e4:3 |"),
+        line(27, 0.0, "f4:.5' c4 a3 c4 f4 c4 f4' c4 a3 c4 f4 c4 | f4:.5' d4 a3 d4 f4 d4 f4' d4 bf3 d4 f4 d4 | d4:3 ~g4 | c4:3 ~f4:1.5 ~d4:1.5 | g4:.5' e4 c4 e4 g4 e4 g4' e4 c4 e4 bf4 g4 | a4:.5' f4 c4 f4 a4 f4 bf4' f4 d4 f4 a4 f4 | a4:3 |"),
+    ];
+    let cellos = [
+        line(6, 0.0, "f3:3 ~a3 | g3:3 ~c4 | g3:2 ~a3:1 b3:2 ~d4:1 | e4:1.5 ~d4:.5 ~c4:1 g3:2 ~a3:1 |"),
+        line(12, 0.0, "e3:1 ~g3 ~b3 a3:1' ~cs4' ~e4' |"),
+        line(13, 0.0, "d3:1 ~a3 ~d4 ~fs4' ~d4 ~a3 | d3:1 ~a3 ~d4 b2:1 ~fs3 ~d4 | e3:1 ~b3 ~e4 a2:1 ~e3 ~cs4 | d3:1 ~a3 ~d4 ~fs4:1 ~e4 ~d4 |"),
+        line(17, 0.0, "b3:1 ~d4 ~g4 ~e4:2 ~d4:1 | ~fs4:2 ~d4:1 ~cs4:1 ~e4 ~fs4 | d3:1 ~fs3 ~b3 b3:2' ~gs3:1 | a3:2 ~fs3:1 ~a3:1 ~b3 ~ds4 | e4:2' ~b3:1 ~cs4:1 ~e4 ~g4 | fs4:3' ~d4:2 ~a3:1 | ~a3:3 ~g3 | ~fs3:3 ~a3:1 ~d4:2 |"),
+        line(25, 0.0, "d3:1.5 ~e3:.5 ~fs3:1 g3:1.5 ~a3:.5 ~bf3:1 | c4:1.5 ~bf3:.5 ~g3:1 bf3:1 ~c4 ~e4 |"),
+        line(27, 0.0, "c4:3 f4:2 ~e4:1 | d4:3 f4:2 ~d4:1 | d4:3 g4:1 ~a4 ~bf4 | a4:3 f4:1.5 ~g4 | bf4:3 c5 | c5:3 d5:1 ~c5:2 | ~c5:3 |"),
+    ];
+    let basses = [
+        line(8, 0.0, "g2:3 g2 | c3:3 a2 | g2:3 g2 | c2:6 |"),
+        line(13, 0.0, "d2:6 | d2:3 b1 | e2:3 a1 | d2:6 | g2:3 gs2 | a2:3 as2 | b2:3 gs2 | a2:3 ds2 | e2:3 a1 | d2:6 | a1:6 | d2:6 |"),
+        line(25, 0.0, "d2:3 g1 | c2:6 |"),
+        line(27, 0.0, "f1:1.5' f1 a1' a1 | d2:1.5' d2 bf1' bf1 | g1:3 c2 | a1:3 d2:1.5 g1 | c2:1.5' c2 c2' c2 | f1:1.5' f1 f1' f1 | f1:3 |"),
+    ];
+    let mut cellos = cellos.concat();
+    // What they sing against the tune is a tune of its own.
+    for n in cellos.iter_mut() {
+        n.lean += 0.11 * rise(at(16.9), at(17.1), n.from) * (1.0 - rise(at(22.4), at(22.9), n.from));
+    }
+    // Nobody covers the tune.
+    let mut firsts = firsts.concat();
+    for n in firsts.iter_mut().filter(|n| n.from > at(26.9) || (n.from > at(18.9) && n.from < at(22.4))) {
+        n.lean += 0.05;
+    }
+    [firsts, seconds.concat(), violas.concat(), cellos, basses.concat()]
+}
+
+/// The first two desks have the tune an octave above the others where it is to shine.
+pub fn high_violins() -> Vec<Held> {
+    let shines = [
+        line(8, 0.0, "d6:2 d6:1 f6:1.5 ~d6:.5 ~b5:1 | c6:3 /e6:3 | ~e6:2.4 -:3.6 |"),
+        line(21, 0.0, "e6:2 e6:1 g6:1.5 ~e6:.5 ~cs6:1 | d6:3 /fs6:2.9 -:.1 |"),
+        line(27, 0.0, "c6:1.5 ~d6:.5 ~c6:1 a5:3 | c6:1.5 ~d6:.5 ~c6:1 a5:3 | g6:2,, g6:1,, e6:3,, | f6:2,, f6:1,, c6:3,, | g6:2,, g6:1,, bf6:1.5,, ~g6:.5,, ~e6:1,, | f6:3,, f6:3,, | ~f6:3,, |"),
+    ];
+    shines.concat()
+}
+
+/// Half of the cellos leave the tune to the others in the great verse, and stand by the basses.
+pub fn low_cellos() -> Vec<Held> {
+    line(27, 0.0, "f2:3 a2 | d3:3 bf2 | g2:3 c3 | a2:3 d3:1.5 g2 | c3:3 c3 | f2:3 f2 | ~f2:3 |")
+}
+
+/// The breaths that the tune is made of: from where to where, where each is fullest, and how far it swells.
+const PHRASES: [(f64, f64, f64, f64); 15] = [
+    (4.0, 5.0, 6.0, 0.08),
+    (6.0, 7.1, 7.95, 0.10),
+    (7.95, 9.45, 10.0, 0.14),
+    (13.0, 13.55, 13.97, 0.10),
+    (13.97, 14.55, 14.97, 0.11),
+    (14.97, 15.75, 16.95, 0.13),
+    (16.95, 17.60, 18.95, 0.16),
+    (18.95, 19.62, 20.93, 0.17),
+    (20.93, 22.55, 24.95, 0.14),
+    (27.0, 27.35, 27.97, 0.12),
+    (27.97, 28.40, 28.95, 0.14),
+    (28.95, 29.30, 29.95, 0.13),
+    (29.95, 30.30, 30.6, 0.10),
+    (30.6, 31.65, 31.98, 0.13),
+    (31.98, 32.75, 33.4, 0.08),
+];
+
+/// How hard the bows press.
+pub fn bows() -> Curve {
+    curve(&[
+        (5.0, 0.30), (6.0, 0.38), (7.4, 0.46), (8.0, 0.58), (8.7, 0.68), (9.4, 0.66), (9.75, 0.56), (10.0, 0.42), (10.35, 0.24), (10.45, 0.30), (10.62, 0.42), (11.0, 0.30), (11.35, 0.38), (11.9, 0.24),
+        (12.1, 0.27), (12.5, 0.33), (12.92, 0.47), (13.1, 0.40), (14.5, 0.44), (15.4, 0.50), (16.8, 0.42), (17.4, 0.50), (18.8, 0.46), (19.5, 0.58), (20.8, 0.54),
+        (21.0, 0.57), (22.0, 0.67), (22.55, 0.76), (23.0, 0.58), (23.35, 0.54), (24.0, 0.54), (24.6, 0.40), (25.0, 0.36), (25.40, 0.50), (25.55, 0.44), (25.92, 0.63), (26.05, 0.54), (26.44, 0.72), (26.55, 0.66), (26.90, 0.86), (26.965, 0.36),
+        (27.0, 1.0), (27.15, 0.87), (27.42, 0.80), (27.80, 0.87), (28.0, 0.84), (28.62, 0.78), (28.92, 0.68), (29.05, 0.60), (29.6, 0.57), (30.2, 0.62), (30.6, 0.76), (30.95, 0.95), (31.03, 1.0), (31.17, 0.90), (31.42, 0.84), (31.9, 0.95), (32.06, 0.84), (32.5, 1.02), (32.70, 0.90), (33.1, 1.02), (33.5, 0.5),
+    ])
+    .breathing(&PHRASES, 1.3)
+}
+
+/// The one cello that goes with the bear: beneath the oboe at first, and then it answers.
+pub fn alone() -> Vec<Held> {
+    let bear = line(10, 0.0, "c4:3 ~b3:1.5 ~a3:.5 ~g3:1 | ~e3:2 ~g3:1 c4:1 ~d4 ~e4 | /g4:2.6 -:3.4 |");
+    // And when the star has lit, it has the last line of the tune.
+    let hush = line(23, 0.0, "d5:1.5 ~a4:.5 ~fs4:1 /a4:1.5 ~g4:.5 ~e4:1 | d4:5 -:1 |");
+    bear.into_iter().chain(hush).collect()
+}
+
+pub fn alone_bow() -> Curve {
+    curve(&[(10.0, 0.34), (10.25, 0.52), (10.48, 0.46), (10.62, 0.60), (10.95, 0.44), (11.15, 0.46), (11.50, 0.56), (11.85, 0.62), (12.08, 0.52), (12.45, 0.12), (22.9, 0.62), (23.1, 0.74), (23.45, 0.58), (23.62, 0.72), (23.95, 0.54), (24.3, 0.50), (24.9, 0.20)])
+}
+
+/// Before the box begins, the strings have a cadence: the first, the fourth and the fifth chord, one to each turn of the
+/// key. The next chord is the box's own, and they fade while it says its first words.
+pub fn before() -> [Vec<Held>; 4] {
+    let when = [0.0, story::CLICKS[1] as f64, story::CLICKS[2] as f64, at(0.0), at(1.65)];
+    let voice = |keys: [f64; 4]| -> Vec<Held> {
+        (0..4).map(|k| Held { from: when[k], to: when[k + 1], key: keys[k], lean: 0.0, stroke: if k == 0 { Stroke::Drawn } else { Stroke::Tied } }).collect()
+    };
+    [voice([76.0, 77.0, 79.0, 79.0]), voice([72.0, 72.0, 74.0, 76.0]), voice([67.0, 69.0, 71.0, 72.0]), voice([48.0, 53.0, 55.0, 48.0])]
+}
+
+/// They begin as one who has been startled, and then they hold their breath until the catch lets go.
+pub fn before_bow() -> Curve {
+    seconds(&[(0.0, 0.30), (0.40, 0.58), (0.80, 0.42), (0.95, 0.42), (1.35, 0.30), (1.70, 0.44), (2.10, 0.33), (2.45, 0.50), (2.90, 0.36), (3.50, 0.58), (3.70, 0.54), (4.40, 0.49), (5.0, 0.46), (5.9, 0.40), (7.2, 0.31), (8.6, 0.20), (10.1, 0.02)])
+}
+
+/// One note stays when all the others are gone, under the box, until it is seen from outside.
+pub fn it_stays() -> Vec<Held> {
+    vec![Held { from: at(story::TOUCH as f64) + 0.22, to: at(35.1), key: 72.0, lean: 0.0, stroke: Stroke::Drawn }]
+}
+
+pub fn stays_bow(t: f64) -> f64 {
+    let touch = at(story::TOUCH as f64);
+    0.12 + 0.28 * rise(touch + 0.2, touch + 1.5, t) - 0.30 * rise(at(34.35), at(35.1), t)
+}
+
+/// While the card is written, the strings have the first bar of the tune once more in thirds, as it was sung for the
+/// first time of all. The last note comes when the last letter stands.
+pub fn once_more() -> [Vec<Held>; 4] {
+    let stands = story::LAST_LINE[1] as f64;
+    let sung = |keys: [f64; 4]| -> Vec<Held> {
+        let from = [-2.40, -1.18, -0.80, 0.0, 3.5];
+        (0..4).map(|k| Held { from: stands + from[k], to: stands + from[k + 1], key: keys[k], lean: 0.0, stroke: if k == 0 || k == 3 { Stroke::Drawn } else { Stroke::Tied } }).collect()
+    };
+    let held = |late: f64, key: f64| vec![Held { from: stands - 2.40 + late, to: stands + 3.3, key, lean: -0.05, stroke: Stroke::Drawn }];
+    [sung([67.0, 69.0, 67.0, 64.0]), sung([64.0, 65.0, 64.0, 60.0]), held(0.10, 55.0), held(0.04, 48.0)]
+}
+
+pub fn once_more_bow(t: f64) -> f64 {
+    let t = t - story::LAST_LINE[1] as f64;
+    0.16 + 0.36 * rise(-2.5, -1.5, t) - 0.10 * rise(-0.7, -0.1, t) + 0.10 * rise(0.0, 0.5, t) - 0.44 * rise(0.9, 3.3, t)
+}
+
+/// And the harp has a chord for the first of these notes and for the last.
+pub fn once_more_harp() -> Vec<Note> {
+    let stands = story::LAST_LINE[1] as f64;
+    let mut out = Vec::new();
+    for (t, keys, level) in [(stands - 2.40, [48.0, 55.0, 60.0, 64.0], 0.24), (stands, [36.0, 48.0, 55.0, 60.0], 0.30)] {
+        for (k, key) in keys.iter().enumerate() {
+            out.push((t + 0.085 * (k as f64 - 3.0), *key, level));
+        }
+    }
+    out
+}
+
+/// The oboe sings to the bear.
+pub fn oboe_alone() -> Vec<Held> {
+    let bear = line(10, 0.0, "c6:1.5 ~g5:.5 ~e5:1 g5:1.5 ~f5:.5 ~d5:1 | c5:3.6 -:2.4 |");
+    // And with the cello it brings verse 2 to its end.
+    let hush = line(23, 0.0, "d5:1.5 ~a4:.5 ~fs4:1 a4:1.5 ~g4:.5 ~e4:1 | d4:4.6 -:1.4 |");
+    bear.into_iter().chain(hush).collect()
+}
+
+/// A few violins sing with it, an octave below.
+pub fn with_the_oboe() -> Vec<Held> {
+    line(10, 0.0, "c5:1.5 ~g4:.5 ~e4:1 g4:1.5 ~f4:.5 ~d4:1 | c4:4.6 -:1.4 |")
+}
+
+pub fn oboe_breath() -> Curve {
+    curve(&[(10.0, 0.52), (10.18, 0.66), (10.45, 0.48), (10.52, 0.60), (10.70, 0.76), (10.97, 0.50), (11.0, 0.52), (11.25, 0.58), (11.62, 0.26), (22.9, 0.46), (23.12, 0.62), (23.45, 0.48), (23.62, 0.60), (23.95, 0.46), (24.30, 0.44), (24.75, 0.18)])
+}
+
+/// One flute has the third line of the second verse to itself, for those who skate.
+pub fn flute_alone() -> Vec<Held> {
+    line(16, 0.0, "-:3 -:1 d5:1 ~fs5 | b5:2 b5:1 d6:1.5 ~cs6:.5 ~b5:1 | a5:1.5 ~b5:.5 ~a5:1 fs5:2.7 -:.3 |")
+}
+
+pub fn flute_breath() -> Curve {
+    curve(&[(16.6, 0.44), (17.0, 0.58), (17.30, 0.66), (17.55, 0.78), (17.95, 0.58), (18.0, 0.64), (18.30, 0.66), (18.55, 0.56), (18.95, 0.34)])
+}
+
+/// Strings plucked: low ones on the beat, and the others after it.
+pub fn plucked() -> [Vec<Held>; 2] {
+    let low = [
+        line(4, 0.0, "f2:3' c2 | c2:3' g2 | f2:3' a2 | c2:3' g2 |"),
+        line(12, 0.0, "e2:3 a1 |"),
+        line(13, 0.0, "d2:3' a2 | d2:3' b1 | e2:3' a1 | d2:3' d2 |"),
+        line(17, 0.0, "g2:3 gs2 | a2:3 as2 | b2:3 gs2 | a2:3 ds2 |"),
+    ];
+    let high = [
+        line(4, 0.0, "-:1 a3 c4 -:1 a3 c4 | -:1 g3 c4 -:1 g3 e4 | -:1 a3 c4 -:1 c4 f4 | -:1 g3 c4 -:1 g3 e4 |"),
+        line(12, 0.0, "-:1 g3 b3 -:1 g3 cs4 |"),
+        line(17, 0.0, "-:1 b3 d4 -:1 b3 e4 | -:1 a3 d4 -:1 as3 e4 | -:1 b3 d4 -:1 b3 fs4 | -:1 a3 d4 -:1 a3 ds4 |"),
+    ];
+    // It is a waltz: the first beat has the weight, the second comes a hair early, and the third waits and is light.
+    let mut out = [low.concat(), high.concat()];
+    for n in out.iter_mut().flatten() {
+        let x = story::place(n.from as f32) as f64;
+        let e = (((x - x.floor()) * 6.0 + 0.3) as usize).min(5);
+        n.lean += [0.11, -0.08, -0.19, 0.01, -0.13, -0.23][e] - if x.floor() as usize % 2 == 0 && x > 12.9 { 0.05 } else { 0.0 };
+        n.from += [0.0, -0.012, 0.009, 0.0, -0.009, 0.013][e];
+    }
+    out
+}
+
+pub fn finger() -> Curve {
+    curve(&[(4.0, 0.62), (7.0, 0.70), (8.0, 0.76), (11.9, 0.46), (12.6, 0.56), (13.0, 0.70), (15.0, 0.74), (17.0, 0.62), (21.0, 0.68)])
+}
+
+/// Two flutes, an oboe, two clarinets, a bassoon.
+pub fn winds() -> [Vec<Held>; 4] {
+    let flutes = [
+        line(6, 0.0, "a5:2 a5:1 c6:1.5 ~b5:.5 ~a5:1 | g5:1.5 ~a5:.5 ~g5:1 e5:3 | d6:2 d6:1 f6:1.5 ~d6:.5 ~b5:1 | c6:3 e6:2.8 -:.2 |"),
+        line(14, 0.0, "-:3 -:.5 a5:.5 d6:.5 ~e6:.5 fs6:1 | -:6 | -:6 | -:6 | -:3 -:1 cs5 ~fs5 | b5:1 d6:1 ~e6 ~fs6:2 ~e6:1 | ~d6:1.5 ~e6:.5 ~d6:1 ~a5:1 ~b5 ~ds6 | e6:2 e6:1 g6:1.5 ~e6:.5 ~cs6:1 | d6:3 fs6:3 |"),
+        line(26, 0.0, "-:3 bf5:2.7 -:.3 |"),
+        line(27, 0.0, "c6:1.5 ~d6:.5 ~c6:1 a5:3 | c6:1.5 ~d6:.5 ~c6:1 a5:3 | bf5:1 ~d6 ~f6 ~g6:3 | ~f6:3 ~f6:1 ~g6 ~a6 | bf5:3 ~g5 | a5:3 ~c6:3 | ~c6:3 |"),
+    ];
+    let oboe = [
+        line(7, 0.0, "-:3 g4:1 ~a4 ~b4 | d5:2 d5:1 f5:1.5 ~d5:.5 ~b4:1 | c5:3 e5:2.8 -:.2 |"),
+        line(21, 0.0, "e5:2 e5:1 g5:1.5 ~e5:.5 ~cs5:1 | d5:3 fs5:3 | -:6 | -:1 a5:1 ~fs5 ~d5:3 |"),
+        line(27, 0.0, "a4:1.5 ~bf4:.5 ~a4:1 f4:3 | a4:1.5 ~bf4:.5 ~a4:1 f4:3 | bf4:3 ~c5 | ~c5:3 ~a4:1.5 ~bf4 | d5:3 ~e5 | f5:3 f5:3 | ~f5:3 |"),
+    ];
+    let clarinets = [
+        line(4, 0.0, "a4:2 a4:1 c5:1.5 ~b4:.5 ~a4:1 | g4:1.5 ~a4:.5 ~g4:1 e4:2.8 -:.2 | f4:2 f4:1 a4:1.5 ~g4:.5 ~f4:1 | e4:1.5 ~f4:.5 ~e4:1 c4:2.8 -:.2 | f4:3 g4 | g4:3 c5:2.8 -:.2 |"),
+        line(12, 0.0, "-:3 e4:1 ~g4 ~cs5 | d5:3 ~d5:1 ~e5 ~fs5 |"),
+        line(14, 0.0, "~d5:3 -:2 a4:1 | e5:2 e5:1 cs5:2.8 -:.2 | d5:2 d5:1 a4:2.8 -:.2 | b4:6 | a4:3 ~as4 | ~b4:6 | ~a4:6 | b4:3 ~cs5 | d5:6 |"),
+        line(26, 0.0, "-:3 g4:2.7 -:.3 |"),
+        line(27, 0.0, "a4:3 ~f4 | ~f4:6 | g4:6 | ~a4:3 ~f4:1.5 ~g4 | bf4:3 ~c5 | c5:3 d5:2 ~c5:1 | ~c5:3 |"),
+    ];
+    let bassoon = [
+        line(4, 0.0, "f2:3 c3 | c3:3 g2 | f2:3 a2 | c3:3 e3:1 ~d3 ~b2 | g2:3 b2 | c3:3 a2:2.8 -:.2 |"),
+        line(17, 0.0, "g2:3 gs2 | a2:3 as2 | b2:3 gs2 | a2:3 ds3 | e3:3 a2 | d3:6 |"),
+        line(27, 0.0, "f2:3 a2 | d3:3 bf2 | g2:3 c3 | a2:3 d3:1.5 g2 | c3:6 | f2:6 | ~f2:3 |"),
+    ];
+    [flutes.concat(), oboe.concat(), clarinets.concat(), bassoon.concat()]
+}
+
+pub fn breath() -> Curve {
+    curve(&[
+        (4.0, 0.62), (5.9, 0.64), (7.5, 0.66), (8.5, 0.76), (9.6, 0.62), (9.95, 0.40), (12.5, 0.34), (12.95, 0.46), (13.4, 0.42), (13.85, 0.56), (14.3, 0.44), (14.8, 0.48), (15.0, 0.52), (15.5, 0.58), (16.9, 0.48), (17.0, 0.40), (19.4, 0.60), (20.9, 0.54), (22.0, 0.68),
+        (22.6, 0.76), (22.95, 0.62), (24.0, 0.42), (26.4, 0.58), (26.90, 0.66), (26.965, 0.28), (27.0, 0.66), (28.6, 0.60), (29.0, 0.52), (29.9, 0.54), (30.5, 0.62), (30.95, 0.68), (32.0, 0.70), (32.55, 0.74), (33.1, 0.62), (33.5, 0.5),
+    ])
+    .breathing(&PHRASES, 0.8)
+}
+
+/// Four horns on two lines, three trumpets on one, three trombones, a tuba.
+pub fn brass() -> [Vec<Held>; 7] {
+    let high_horns = [
+        line(8, 0.0, "f4:6 | e4:3 e4:3 | ~e4:2 -:4 |"),
+        line(17, 0.0, "g3:3 ~gs3 | a3:3 ~as3 | d3:1 ~fs3 ~b3 b3:2 ~gs3:1 | a3:2 ~fs3:1 ~a3 ~b3 ~a3 | g3:3 a3 | a4:6 | ~a4:6, | ~fs4:4.6,, -:1.4 |"),
+        line(25, 0.0, "-:3 d4:1.5 ~ef4:.5 ~d4:1 | g4:1.5 ~a4:.5 ~g4:1 bf4:1.5 ~c5:.5 ~bf4:1 | c4:3 f4:2 ~e4:1 | d4:3 f4:2 ~d4:1 | d4:3 g4:1 ~a4 ~bf4 | a4:3 f4:1.5 ~g4 | bf4:3 c5 | c5:3 d5:1 ~c5:2 | ~c5:3 |"),
+    ];
+    let low_horns = [
+        line(8, 0.0, "d4:6 | c4:3 c4:3 | ~c4:2 -:4 |"),
+        line(17, 0.0, "d3:3 ~e3 | d3:3 ~cs3 | b3:3 ~d4 | d4:3 ~b3 | b3:3 cs4 | d4:3 fs4:2.7 -:.3 |"),
+        line(25, 0.0, "-:3 bf3:1.5 ~c4:.5 ~bf3:1 | d4:1.5 ~f4:.5 ~d4:1 g4:1.5 ~a4:.5 ~g4:1 | c4:3 f4:2 ~e4:1 | d4:3 f4:2 ~d4:1 | d4:3 g4:1 ~a4 ~bf4 | a4:3 f4:1.5 ~g4 | bf4:3 c5 | c5:3 d5:1 ~c5:2 | ~c5:3 |"),
+    ];
+    let trumpets = [
+        line(27, 0.0, "c5:1.5'' d5:.5'' c5:1'' a4:2.6'' -:.4 | c5:1.5'' d5:.5'' c5:1'' a4:2.6'' -:.4 |"),
+        line(30, 0.0, "-:3 d4:1.5 d4 | bf4:1.5 bf4:.5 bf4:1 g4:1.5 g4:.5 g4:1 | a4:1.5 a4:.5 a4:1 bf4:2' ~a4:1 | ~a4:3 |"),
+    ];
+    let first = line(26, 0.0, "-:3 c4:2.7 -:.3 | f4:2.3 -:.7 f4:2.3 -:.7 | f4:2.3 -:.7 f4:2.3 -:.7 | -:6 | -:3 f4:3 | g4:2.3 -:.7 g4:2.3 -:.7 | f4:2.4 -:.6 f4:3 | ~f4:3 |");
+    let second = line(26, 0.0, "-:3 g3:2.7 -:.3 | c4:2.3 -:.7 c4:2.3 -:.7 | d4:2.3 -:.7 d4:2.3 -:.7 | -:6 | -:3 d4:3 | d4:2.3 -:.7 e4:2.3 -:.7 | c4:2.4 -:.6 d4:2 ~c4:1 | ~c4:3 |");
+    let third = line(26, 0.0, "-:3 e3:2.7 -:.3 | f2:2.3 -:.7 a2:2.3 -:.7 | d3:2.3 -:.7 bf2:2.3 -:.7 | -:6 | -:3 d3:1.5 g2:1.5 | c3:2.3 -:.7 c3:2.3 -:.7 | f2:2.4 -:.6 c3:3 | ~c3:3 |");
+    let tuba = line(26, 0.0, "c2:5.7, -:.3 | f1:2.3 -:.7 a1:2.3 -:.7 | d2:2.3 -:.7 bf1:2.3 -:.7 | -:6 | -:3 d2:1.5 g1 | c2:2.3 -:.7 c2:2.3 -:.7 | f1:2.4 -:.6 f1:3 | ~f1:3 |");
+    [high_horns.concat(), low_horns.concat(), trumpets.concat(), first, second, third, tuba]
+}
+
+pub fn lips() -> Curve {
+    curve(&[
+        (8.0, 0.34), (8.8, 0.52), (9.6, 0.42), (10.0, 0.32), (10.35, 0.16), (11.0, 0.2), (17.0, 0.36), (19.4, 0.48), (21.0, 0.46), (22.5, 0.50), (22.9, 0.46), (23.1, 0.44), (23.5, 0.42), (24.0, 0.38), (24.6, 0.30),
+        (24.9, 0.30), (25.42, 0.46), (25.6, 0.40), (25.92, 0.58), (26.05, 0.50), (26.44, 0.66), (26.55, 0.60), (26.90, 0.78), (26.965, 0.28), (27.0, 0.95), (27.15, 0.75), (27.45, 0.67), (27.85, 0.78), (28.0, 0.76), (28.55, 0.66), (29.0, 0.50), (29.9, 0.50), (30.45, 0.64), (30.95, 0.92), (31.03, 0.98), (31.17, 0.80), (31.42, 0.73), (31.9, 0.90), (32.06, 0.78),
+        (32.5, 0.97), (32.70, 0.82), (33.1, 0.96), (33.5, 0.4),
+    ])
+    .breathing(&PHRASES, 0.7)
+}
+
+/// Sopranos, altos, tenors and basses.
+pub fn choir() -> [Vec<Held>; 4] {
+    let sopranos = [
+        line(15, 0.0, "e5:6 | d5:5.7 -:.3 | d5:6 | d5:3 ~cs5:2.7 -:.3 | b4:3 ~d5 | d5:3 ~ds5 | e5:3 ~g5 | fs5:3 a5 | ~a5:2.4,, -:3.6 |"),
+        line(26, 0.0, "g4:3 bf4 | c5:1.5 d5:.5 c5:1 a4:3 | c5:1.5 d5:.5 c5:1 a4:3 | g5:2 g5:1 e5:3 | f5:2 f5:1 c5:3 | g5:2 g5:1 bf5:1.5 g5:.5 e5:1 | f5:3 ~a5 | ~a5:3 |"),
+    ];
+    let altos = [
+        line(15, 0.0, "g4:6 | fs4:3 ~a4:2.7 -:.3 | b4:6 | a4:3 ~as4:2.7 -:.3 | fs4:3 ~b4 | a4:6 | b4:3 ~cs5 | d5:6 | ~d5:2.4,, -:3.6 |"),
+        line(26, 0.0, "f4:3 g4 | a4:1.5 bf4:.5 a4:1 f4:3 | a4:1.5 bf4:.5 a4:1 f4:3 | bf4:2 bf4:1 bf4:3 | a4:2 a4:1 a4:1.5 ~bf4 | bf4:2 bf4:1 c5:1.5 c5:.5 c5:1 | a4:3 ~bf4:2 ~a4:1 | ~a4:3 |"),
+    ];
+    let tenors = [
+        line(16, 0.0, "d4:3 ~c4:2.7 -:.3 | g4:3 ~gs4 | fs4:3 ~e4:2.7 -:.3 | d4:3 ~fs4 | fs4:6 | g4:3 ~e4 | fs4:6 | ~fs4:2.4,, -:3.6 |"),
+        line(26, 0.0, "d4:3 e4 | f4:1.5 f4:.5 f4:1 c4:3 | f4:1.5 f4:.5 f4:1 d4:3 | d4:2 d4:1 g4:3 | c4:2 c4:1 f4:1.5 ~d4 | d4:2 d4:1 e4:1.5 e4:.5 g4:1 | c4:3 ~d4:2 ~c4:1 | ~c4:3 |"),
+    ];
+    let basses = [
+        line(16, 0.0, "d3:5.7 -:.3 | g2:3 ~gs2 | a2:3 ~as2:2.7 -:.3 | b2:3 ~gs2 | a2:3 ~ds3 | e3:3 a2 | d3:6 | ~d3:2.4,, -:3.6 |"),
+        line(26, 0.0, "c3:6 | f3:1.5 f3:.5 f3:1 a2:3 | d3:1.5 d3:.5 d3:1 bf2:3 | g2:2 g2:1 c3:3 | a2:2 a2:1 d3:1.5 ~g2 | c3:2 c3:1 c3:1.5 c3:.5 c3:1 | f2:3 ~f3 | ~f3:3 |"),
+    ];
+    [sopranos.concat(), altos.concat(), tenors.concat(), basses.concat()]
+}
+
+/// How loud they sing.
+pub fn voices() -> Curve {
+    curve(&[
+        (15.0, 0.20), (15.5, 0.32), (16.0, 0.34), (17.0, 0.38), (19.5, 0.50), (20.9, 0.50), (22.0, 0.55), (22.6, 0.61), (22.98, 0.50), (23.38, 0.20), (24.0, 0.30), (24.9, 0.24),
+        (26.0, 0.40), (26.90, 0.74), (26.965, 0.32), (27.0, 0.90), (27.15, 0.76), (27.45, 0.70), (27.9, 0.78), (28.5, 0.75), (29.0, 0.70), (29.6, 0.72), (30.3, 0.74), (30.95, 0.88), (31.03, 0.92), (31.17, 0.79), (31.42, 0.74), (31.9, 0.87), (32.06, 0.80), (32.5, 0.94), (32.70, 0.85), (33.1, 0.96), (33.5, 0.5),
+    ])
+    .breathing(&PHRASES, 0.9)
+}
+
+/// How far they open their mouths: "oo" is nought, "oh" is one, "ah" is two.
+pub fn mouths() -> Curve {
+    curve(&[(13.0, 0.05), (19.0, 0.15), (21.0, 0.4), (22.4, 1.5), (22.9, 1.4), (24.0, 0.3), (26.0, 0.4), (26.9, 1.0), (27.0, 1.25), (28.5, 1.10), (29.0, 0.55), (30.2, 0.65), (31.0, 1.30), (32.0, 1.35), (32.5, 1.70), (33.1, 1.3)])
+}
+
+/// The organ's hands and feet.
+pub fn organ() -> [Vec<Held>; 2] {
+    let hands = [
+        line(27, 0.0, "c5:3 a4 | c5:3 a4 | d5:3 ~c5 | c5:6 | g5:3 e5 | f5:3 a5 | ~a5:3 |"),
+        line(27, 0.0, "a4:3 f4 | a4:3 f4 | bf4:6 | a4:4.5 ~bf4:1.5 | d5:3 c5 | c5:3 d5:2 ~c5:1 | ~c5:3 |"),
+        line(27, 0.0, "f4:3 c4 | f4:3 d4 | g4:6 | f4:6 | bf4:6 | a4:3 bf4:2 ~a4:1 | ~a4:3 |"),
+        line(27, 0.0, "c4:3 a3 | d4:3 bf3 | d4:3 ~e4 | c4:3 ~d4 | e4:6 | f4:6 | ~f4:3 |"),
+    ];
+    let feet = line(25, 0.0, "-:3 g2:3 | c2:6 | f2:3 a2 | d3:3 bf2 | g2:3 c3 | a2:3 d3:1.5 g2 | c3:6 | f2:6 | ~f2:3 |");
+    [hands.concat(), feet]
+}
+
+/// The harp: single notes, and waves of the hand.
+pub fn harp() -> Vec<Note> {
+    // Three notes lead over from the box to the others.
+    let mut out: Vec<Note> = vec![(at(3.5), 48.0, 0.26), (at(3.0 + 4.0 / 6.0), 55.0, 0.28), (at(3.0 + 5.0 / 6.0), 58.0, 0.32)];
+    let flow = [
+        (line(4, 0.0, "f2:1 c3 f3 a3 c4 f4 | c3 g3 c4 e4 g4 e4 | f2 c3 a3 c4 f4 a4 | c3 g3 c4 e4 g4 c5 |"), 0.42),
+        (line(8, 0.0, "g2:.5 d3 g3 b3 d4 f4 g4 b4 d5 f5 g5 b5 | c3 g3 c4 e4 g4 c5 a2 e3 a3 c4 e4 a4 |"), 0.50),
+        (line(10, 0.0, "c3:1 g3 e4 g2 f3 b3 | c3 g3 c4 e4 c4 g3 |"), 0.40),
+        (line(12, 0.0, "-:3 a2:.5 e3 g3 cs4 e4 a4 |"), 0.42),
+        (line(23, 0.0, "a2:1 d3 a3 a2 e3 cs4 | d3 a3 d4 fs4 a4 d5 |"), 0.52),
+    ];
+    for (notes, level) in flow {
+        for (i, n) in notes.iter().enumerate() {
+            // The hand rolls up over the strings, and leaves the last one lightly.
+            let lean = [0.10, -0.02, 0.01, 0.06, 0.03, -0.05][i % 6];
+            out.push((n.from, n.key, level + lean));
+        }
+    }
+    // Chords, rolled from the thumb up, and now and then a note or two after them. While the windows light up the celesta
+    // has all the small notes, and the harp has none.
+    let rolled: [(f64, &[f64]); 22] = [
+        (12.0, &[40.0, 52.0, 59.0, 64.0, 67.0]),
+        (13.0, &[38.0, 45.0, 54.0, 57.0, 62.0]),
+        (13.5, &[50.0, 57.0, 62.0]),
+        (14.0, &[38.0, 45.0, 54.0, 62.0]),
+        (14.5, &[35.0, 47.0, 54.0, 62.0]),
+        (14.0 + 5.0 / 6.0, &[66.0]),
+        (15.0, &[33.0, 45.0, 52.0, 61.0]),
+        (15.5, &[52.0, 57.0, 61.0, 67.0]),
+        (16.0, &[38.0, 50.0, 57.0, 66.0]),
+        (16.0 + 4.0 / 6.0, &[62.0]),
+        (16.0 + 5.0 / 6.0, &[66.0]),
+        (17.0, &[43.0, 50.0, 59.0, 67.0]),
+        (17.5, &[44.0, 52.0, 59.0, 62.0, 68.0]),
+        (18.0, &[45.0, 50.0, 57.0, 66.0]),
+        (18.5, &[46.0, 52.0, 54.0, 61.0]),
+        (18.0 + 5.0 / 6.0, &[66.0]),
+        (19.0, &[47.0, 54.0, 59.0, 62.0, 66.0]),
+        (19.5, &[44.0, 50.0, 54.0, 59.0, 66.0]),
+        (20.0, &[45.0, 50.0, 57.0, 62.0, 66.0]),
+        (20.5, &[39.0, 47.0, 54.0, 57.0, 63.0]),
+        (20.0 + 4.0 / 6.0, &[69.0]),
+        (20.0 + 5.0 / 6.0, &[75.0]),
+    ];
+    for (bar, keys) in rolled.iter() {
+        for (k, key) in keys.iter().enumerate() {
+            let last = k + 1 == keys.len();
+            out.push((at(*bar) + 0.042 * k as f64 - if keys.len() > 1 { 0.030 } else { 0.0 }, *key, 0.34 + if k == 0 { 0.05 } else { 0.0 } + if last { 0.06 } else { 0.0 }));
+        }
+    }
+    // The hand climbs the seventh chord on A, slower and slower, and waits for the new key.
+    for (k, key) in [45.0, 52.0, 55.0, 61.0, 64.0, 67.0, 69.0, 73.0, 76.0, 79.0].iter().enumerate() {
+        let x = k as f64 / 10.0;
+        out.push((at(12.5) + (at(13.0) - at(12.5)) * (0.80 * x + 0.22 * x * x), *key, 0.36 - 0.10 * x));
+    }
+    // Waves: from where to where in the music, over which strings, and how loud from and to.
+    let f = [2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0];
+    let mut wave = |from: f64, to: f64, low: f64, steps: &[f64; 7], first: usize, n: usize, a: f64, b: f64| {
+        let mut key = low;
+        for i in 0..n {
+            let x = i as f64 / (n - 1) as f64;
+            // The hand hurries towards the end.
+            let u = x.powf(0.80);
+            // No finger is a machine.
+            let stray = 0.006 * ((i * 7 + n * 3) % 11) as f64 / 5.0 - 0.006;
+            out.push((at(from) + (at(to) - at(from)) * u + if i == 0 || i + 1 == n { 0.0 } else { stray }, key, a + (b - a) * x * x + if i % 7 == 3 { 0.03 } else { 0.0 }));
+            key += steps[(first + i) % 7];
+        }
+    };
+    wave(22.0, 22.49, 50.0, &[2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0], 0, 25, 0.26, 0.48);
+    wave(30.72, 30.99, 48.0, &[2.0, 2.0, 1.0, 2.0, 2.0, 1.0, 2.0], 0, 22, 0.24, 0.50);
+    wave(32.25, 32.49, 53.0, &f, 0, 22, 0.24, 0.54);
+    for (k, key) in [41.0, 48.0, 53.0, 57.0, 60.0, 65.0, 69.0, 72.0, 77.0].iter().enumerate() {
+        out.push((at(32.0) + 0.030 * k as f64, *key, 0.44));
+        out.push((at(32.5) + 0.022 * k as f64, *key + 12.0, 0.50));
+    }
+    for (bar, chord) in [(27.0, [29.0, 41.0, 45.0, 48.0, 53.0, 57.0, 60.0, 65.0]), (28.0, [38.0, 45.0, 50.0, 53.0, 57.0, 60.0, 62.0, 65.0]), (29.0, [31.0, 38.0, 43.0, 46.0, 50.0, 53.0, 58.0, 62.0]), (30.0, [33.0, 41.0, 45.0, 48.0, 53.0, 57.0, 60.0, 65.0]), (31.0, [36.0, 43.0, 46.0, 52.0, 55.0, 60.0, 64.0, 67.0])] {
+        for (k, key) in chord.iter().enumerate() {
+            out.push((at(bar) + 0.020 * k as f64, *key, 0.40));
+        }
+    }
+    for (k, key) in [38.0, 45.0, 50.0, 54.0, 57.0, 62.0, 66.0].iter().enumerate() {
+        out.push((at(22.5) + 0.028 * k as f64, *key, 0.50));
+    }
+    // From the star down to where it is quiet.
+    for (k, key) in DOWN.iter().enumerate() {
+        let u = k as f64 / DOWN.len() as f64;
+        out.push((at(22.62 + 0.38 * u.powf(1.12)), *key, 0.50 - 0.16 * u));
+    }
+    out
+}
+
+/// The notes that fall from the star.
+const DOWN: [f64; 12] = [98.0, 93.0, 90.0, 86.0, 81.0, 78.0, 74.0, 69.0, 66.0, 62.0, 57.0, 54.0];
+
+/// The celesta: from bar 13 on a note for each eighth, as the windows light.
+pub fn celesta() -> Vec<Note> {
+    let mut out = Vec::new();
+    let windows = line(
+        13,
+        0.0,
+        "a5:1' d6 fs6 a6' fs6 d6 | a5' d6 fs6 b5' d6 fs6 | a5' cs6 e6 g6' e6 cs6 | a5' d6 fs6 a6' fs6 e6 | b5' d6 g6 b6' gs6 e6 | a5' d6 fs6 as5' cs6 fs6 | b5' d6 fs6 b6' gs6 d6 | a5' d6 fs6 a6' fs6 ds6 |",
+    );
+    for (i, n) in windows.iter().enumerate() {
+        let x = i as f64 / 48.0;
+        // Each belongs to a window, and that waits for nobody.
+        let weight = [1.28, 0.66, 0.82, 1.06, 0.62, 0.76][i % 6] * (0.92 + 0.16 * ((i % 12) as f64 / 12.0 * 3.14).sin()) * if i < 12 { 0.82 } else { 1.0 };
+        out.push((at(story::LAMPS_FROM as f64 + i as f64 / 6.0), n.key, (0.45 + 0.16 * x + n.lean) * weight));
+    }
+    // Up the tree: three to an eighth, two steps up and one back.
+    let climb = [69.0, 74.0, 78.0, 76.0, 79.0, 83.0, 81.0, 85.0, 88.0, 81.0, 85.0, 88.0, 85.0, 88.0, 91.0, 88.0, 91.0, 93.0, 86.0, 90.0, 93.0, 90.0, 93.0, 98.0, 93.0, 98.0, 102.0];
+    for (i, key) in climb.iter().enumerate() {
+        let x = i as f64 / 18.0;
+        out.push((at(21.0 + x / 1.0), *key, 0.40 + 0.22 * x.min(1.5) + if i % 3 == 0 { 0.10 } else { 0.0 }));
+    }
+    for (k, key) in DOWN.iter().enumerate().take(6) {
+        let u = k as f64 / DOWN.len() as f64;
+        out.push((at(22.62 + 0.38 * u.powf(1.12)), *key, 0.42 - 0.20 * u));
+    }
+    for n in line(23, 0.0, "-:1 a6 fs6 -:1 g6 e6 | -:1 d6 fs6 a6 d7:2 |") {
+        out.push((n.from, n.key, 0.40));
+    }
+    out
+}
+
+/// Small bars of steel: a few of the windows, the star, and the tune of the last verse high above everything.
+pub fn chimes() -> Vec<Note> {
+    let mut out = Vec::new();
+    for n in line(17, 0.0, "b6:3 gs6 | fs6:3 fs6 | fs6:3 b6 | a6:3 fs6 |") {
+        out.push((n.from, n.key, 0.24));
+    }
+    let star = at(story::STAR as f64);
+    out.extend([(star - 0.004, 102.0, 0.58), (star, 90.0, 0.50), (star + 0.004, 93.0, 0.36), (star + 0.008, 98.0, 0.34)]);
+    out
+}
+
+/// The strap of bells: on the beats, and lightly between.
+pub fn sleigh() -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for i in 0..(9 * 6) {
+        let x = 12.5 + i as f64 / 6.0;
+        if x >= 21.0 {
+            break;
+        }
+        let e = (i + 3) % 6;
+        let a = [0.74, 0.24, 0.36, 0.62, 0.24, 0.40][e];
+        out.push((at(x), a * (0.6 + 0.4 * ((x - 12.5) / 2.0).min(1.0))));
+    }
+    out
+}
+
+/// Kettledrums: single strokes, and rolls from where to where, on which key, and how loud from and to.
+pub fn drums() -> (Vec<Note>, Vec<(f64, f64, f64, f64, f64)>) {
+    let strokes = vec![
+        (at(9.0), 48.0, 0.46),
+        (at(21.0), 45.0, 0.34),
+        (at(22.0), 50.0, 0.34),
+        (at(22.5), 50.0, 0.36),
+        (at(27.0), 41.0, 0.92),
+        (at(27.5), 45.0, 0.56),
+        (at(27.0 + 5.0 / 6.0), 45.0, 0.40),
+        (at(28.0), 50.0, 0.76),
+        (at(28.5), 46.0, 0.44),
+        (at(29.0), 43.0, 0.30),
+        (at(30.0), 45.0, 0.34),
+        (at(30.75), 48.0, 0.42),
+        (at(30.0 + 5.0 / 6.0), 48.0, 0.52),
+        (at(31.0), 48.0, 0.95),
+        (at(31.25), 48.0, 0.46),
+        (at(31.5), 48.0, 0.78),
+        (at(31.75), 48.0, 0.52),
+        (at(31.0 + 5.0 / 6.0), 48.0, 0.62),
+        (at(31.0 + 11.0 / 12.0), 48.0, 0.70),
+        (at(32.0), 41.0, 1.00),
+        (at(32.25), 41.0, 0.48),
+        (at(32.0 + 5.0 / 12.0), 41.0, 0.60),
+        (at(32.5), 41.0, 1.00),
+    ];
+    let rolls = vec![(8.0, 8.98, 43.0, 0.05, 0.34), (21.5, 22.46, 45.0, 0.05, 0.23), (25.0, 26.0, 43.0, 0.04, 0.26), (26.0, 26.90, 48.0, 0.20, 0.62), (32.55, 33.11, 41.0, 0.34, 0.80)];
+    (strokes, rolls)
+}
+
+/// The cymbals: rolls from where to where and how loud, and clashes.
+pub fn cymbals() -> (Vec<(f64, f64, f64)>, Vec<(f64, f64)>) {
+    (vec![(8.35, 9.0, 0.13), (21.4, 22.5, 0.10), (26.0, 26.90, 0.27), (30.5, 31.0, 0.13), (32.62, 33.11, 0.24)], vec![(27.0, 1.00), (31.0, 0.26), (32.5, 0.80)])
+}
+
+/// The tower's bells, and which of them.
+pub fn tower() -> Vec<Note> {
+    let level = [1.0, 0.84, 0.56, 0.54, 0.88, 0.66, 0.98, 1.0, 0.8];
+    let mut out = Vec::new();
+    for (i, x) in story::STROKES.iter().enumerate() {
+        // While the harmony stands on C, it is the smaller bell of the two; and beneath each a greater one hums.
+        let (t, on_c) = (at(*x as f64), *x == 29.0 || (*x >= 31.0 && *x < 32.0));
+        out.push((t, if on_c { 60.0 } else { 53.0 }, level[i % 9]));
+        out.push((t, if on_c { 48.0 } else { 41.0 }, level[i % 9] * if on_c { 0.40 } else { 0.16 }));
+    }
+    out
+}

@@ -1,0 +1,416 @@
+//! Wheels and rods: all that turns and swings. Each part is a model about its own pin, drawn along z where it is long,
+//! and none has snow lying on it, as it would carry it round.
+
+use super::tools::*;
+use crate::cabin::Spot;
+use craft::mesh::{Mesh, Stuff, CAPPED};
+use maths::{lerp, noise3, step, v3, Frame, PI, TAU, V3};
+
+/// Half the way between the rails.
+pub const GAUGE: f32 = 0.042;
+/// The driving wheels' radius, and the throw of the cranks.
+pub const DRIVER: f32 = 0.070;
+pub const CRANK: f32 = 0.029;
+/// The throw of the small crank that works the valves.
+pub const VALVE: f32 = 0.0115;
+/// How far out the rods run: those that couple the wheels, the main rod, and the valves' gear.
+pub const COUPLING: f32 = 0.0605;
+pub const MAIN: f32 = 0.0735;
+pub const GEAR: f32 = 0.0855;
+
+/// The frame of a wheel's outer face. `hand` is 1 on the left and -1 on the right.
+fn face(hand: f32) -> Frame {
+    facing(X * hand, Y)
+}
+
+/// The frame of a flat link on a wheel's outer face that points along `way`.
+fn arm(hand: f32, way: V3) -> Frame {
+    let n = X * hand;
+    Frame { s: way.cross(n), t: way, n }
+}
+
+/// Tyre and rim, spokes and hub of one wheel of radius `r`.
+fn wheel(m: &mut Mesh, hand: f32, r: f32, spokes: usize, colour: Stuff, lining: bool, fine: bool) {
+    let f = face(hand);
+    let sides = if fine { 120 } else { 56 };
+    let big = r > 0.05;
+    let deep = if big { 0.0068 } else { 0.0050 };
+    // The tyre, with its flange on the inner side.
+    lathe(m, V3::ZERO, &f, &[
+        (0.0390, r - deep - 0.002, 0.0), (0.0385, r + 0.0008, 0.0010), (0.0393, r + 0.0036, 0.0008), (0.0407, r + 0.0036, 0.0008), (0.0417, r + 0.0003, 0.0014),
+        (0.0505, r - 0.0004, 0.0004), (0.0511, r - 0.0011, 0.0003), (0.0511, r - deep, 0.0002), (0.0500, r - deep - 0.0004, 0.0),
+    ], sides, TURNED);
+    // The rim it is shrunk on.
+    let rim = if big { 0.0052 } else { 0.0032 };
+    let inner = r - deep - rim;
+    lathe(m, V3::ZERO, &f, &[
+        (0.0402, r - deep, 0.0), (0.0402, inner + 0.0008, 0.0006), (0.0412, inner, 0.0008), (0.0490, inner, 0.0010), (0.0504, inner + 0.0008, 0.0006),
+        (0.0504, r - deep - 0.0002, 0.0004), (0.0498, r - deep + 0.0002, 0.0),
+    ], sides, colour);
+    if lining {
+        let k = r - deep - rim * 0.46;
+        lathe(m, V3::ZERO, &f, &[(0.05052, k - 0.0004, 0.0), (0.05052, k + 0.0004, 0.0)], sides, LINING);
+    }
+    let hub = if big { 0.0155 } else { r * 0.27 };
+    // The spokes swell where they meet hub and rim, as castings do.
+    let half = PI * inner / spokes as f32;
+    for i in 0..spokes {
+        let a = (i as f32 + 0.5) / spokes as f32 * TAU;
+        let way = Y * a.cos() + Z * a.sin();
+        let side = X.cross(way);
+        let (from, to) = (hub * 0.86, inner + 0.0012);
+        let rows = if fine { 14 } else { 7 };
+        let thin = if big { 0.0019 } else { 0.0014 };
+        grid(m, if fine { 14 } else { 8 }, rows, true, colour, |j, k| {
+            // Rows lie closer together near the ends.
+            let t = j as f32 / rows as f32;
+            let t = t + 0.10 * (t * TAU).sin() * -1.0;
+            let at = lerp(from, to, t);
+            let near = step(0.42, 0.0, t);
+            let flare = step(0.86, 1.0, t);
+            let w = thin * (1.0 + 0.55 * near) + (half * 0.80 - thin) * flare * flare;
+            let d = lerp(if big { 0.0048 } else { 0.0036 }, if big { 0.0030 } else { 0.0024 }, step(0.0, 0.7, t)) + 0.0008 * flare;
+            let b = k as f32 / (if fine { 14.0 } else { 8.0 }) * TAU;
+            let sq = |x: f32| if x < 0.0 { -(-x).powf(0.72) } else { x.powf(0.72) };
+            way * at + side * (w * sq(b.sin())) + X * (hand * (lerp(0.0472, 0.0455, t) + d * sq(b.cos())))
+        });
+    }
+    // The hub, and the end of the axle in it.
+    let (out, axle) = if big { (0.0532, 0.0085) } else { (0.0525, r * 0.135) };
+    lathe(m, V3::ZERO, &f, &[
+        (0.0395, axle, 0.0), (0.0395, hub * 0.95, 0.0008), (0.0420, hub, 0.0008), (out - 0.0012, hub, 0.0010), (out, hub * 0.90, 0.0006), (out, axle + 0.0012, 0.0004), (out - 0.0008, axle + 0.0010, 0.0),
+    ], sides / 2, colour);
+    lathe(m, V3::ZERO, &f, &[(0.0500, axle + 0.0012, 0.0), (out + 0.0010, axle, 0.0006), (out + 0.0010, axle * 0.34, 0.0003), (out - 0.0012, axle * 0.22, 0.0), (out - 0.0012, 0.0, 0.0)], sides / 3, TURNED);
+}
+
+fn axle(m: &mut Mesh, r: f32) {
+    lathe(m, V3::ZERO, &facing(X, Y), &[(-0.0400, r, 0.0), (0.0400, r, 0.0)], 24, stuff(ENAMEL, 32));
+}
+
+/// A pair of driving wheels on their axle, as they stand when the left crank points ahead. The right one is a quarter
+/// of a turn on. `main` is the pair that the pistons drive, with the small cranks that work the valves.
+pub fn drivers(main: bool) -> Mesh {
+    let mut m = Mesh::new();
+    axle(&mut m, 0.0085);
+    for (hand, pin, small) in [(1.0f32, Z, Y), (-1.0, Y, -Z)] {
+        wheel(&mut m, hand, DRIVER, 18, RED, true, true);
+        let out = X * hand;
+        // The boss about the crank's pin.
+        let f = arm(hand, pin);
+        plate(&mut m, out * 0.0482, &f, &link(0.0168, 0.0118, CRANK, 18), 0.0060, 0.0010, RED);
+        // The weight across from it, that balances the rods: a plate with a painted line about its edge.
+        let f = arm(hand, -pin);
+        let (r0, wide, sag) = (0.0572f32, 0.86f32, 0.0365f32);
+        let crescent = |inset: f32| -> Vec<(f32, f32)> {
+            let r = r0 - inset;
+            let a1 = wide - inset / r * 1.7;
+            let mut out = Vec::new();
+            for k in 0..=26 {
+                let a = lerp(-a1, a1, k as f32 / 26.0);
+                out.push((-r * a.sin(), r * a.cos()));
+            }
+            // Its inner side bends in towards the axle.
+            let (ex, ey) = (r * a1.sin(), r * a1.cos());
+            for k in 1..16 {
+                let t = k as f32 / 16.0;
+                let x = lerp(-ex, ex, t);
+                out.push((x, ey - (ey - sag - inset) * (1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0))));
+            }
+            out
+        };
+        plate(&mut m, out * 0.0462, &f, &crescent(0.0), 0.0040, 0.0006, RED);
+        line(&mut m, &Spot { at: out * 0.05028, f }, &crescent(0.0030), true, 0.00036, LINING);
+        for a in [-0.55f32, -0.18, 0.18, 0.55] {
+            rivet(&mut m, out * 0.0502 + (-f.s * a.sin() + f.t * a.cos()) * 0.0478, out, 0.0011, RED);
+        }
+        // The pin, with a collar and a nut at its end.
+        let at = pin * CRANK;
+        let end = if main { 0.0785 } else { 0.0652 };
+        let n = face(hand);
+        lathe(&mut m, at, &n, &[
+            (0.0530, 0.0092, 0.0), (0.0552, 0.0092, 0.0006), (0.0556, 0.0058, 0.0003), (0.0640, 0.0058, 0.0), (0.0642, 0.0082, 0.0002), (0.0664, 0.0082, 0.0007),
+            (0.0668, 0.0050, 0.0), (end, 0.0050, 0.0), (end, 0.0, 0.0),
+        ], 28, TURNED);
+        if main {
+            // The small crank, clamped to the pin's end, with a pin of its own.
+            let e = small * VALVE;
+            let d = e - at;
+            let g = arm(hand, d.unit());
+            plate(&mut m, at + out * 0.0800, &g, &link(0.0082, 0.0056, d.length(), 14), 0.0021, 0.0006, stuff(OILED, 1));
+            nut(&mut m, at + out * 0.0820, out, 0.0040, 0.3, TURNED);
+            let side = g.s;
+            nut(&mut m, at + out * 0.0800 + side * 0.0080, side, 0.0019, 0.1, TURNED);
+            lathe(&mut m, e, &n, &[(0.0790, 0.0036, 0.0), (0.0878, 0.0036, 0.0), (0.0878, 0.0054, 0.0002), (0.0892, 0.0054, 0.0005), (0.0896, 0.0030, 0.0003), (0.0896, 0.0, 0.0)], 20, TURNED);
+        } else {
+            nut(&mut m, at + out * 0.0660, out, 0.0044, 0.5, TURNED);
+        }
+    }
+    m
+}
+
+/// A pair of plain wheels.
+pub fn pair(r: f32, spokes: usize, colour: Stuff, lining: bool) -> Mesh {
+    let mut m = Mesh::new();
+    axle(&mut m, r * 0.15);
+    for hand in [1.0f32, -1.0] {
+        wheel(&mut m, hand, r, spokes, colour, lining, false);
+    }
+    m
+}
+
+/// The greater of two, with a fillet between.
+fn swell(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.max(b) + h * h * k * 0.25
+}
+
+/// A forged rod along z about the plane x = 0: eyes `(where, radius)`, a shank whose half width is `shank(z)`, `half` as
+/// thick as it is to either side, and `boss` at the eyes, with a flute `deep` in both faces, whose floor is painted.
+fn forged(m: &mut Mesh, eyes: &[(f32, f32)], shank: impl Fn(f32) -> f32, half: f32, boss: f32, deep: f32, per: usize, floor: Stuff) {
+    let mut rows: Vec<f32> = Vec::new();
+    // A flute runs from eye to eye and is round at both of its ends.
+    let mut flutes: Vec<(f32, f32, f32)> = Vec::new();
+    for (i, (z, r)) in eyes.iter().enumerate() {
+        for k in 0..=14 {
+            rows.push(z - r * (k as f32 / 14.0 * PI).cos());
+        }
+        if i + 1 < eyes.len() {
+            let (e, q) = eyes[i + 1];
+            let (a, b) = (z + r, e - q);
+            let (fa, fb) = (z + r * 1.45, e - q * 1.45);
+            let round = shank((fa + fb) * 0.5) * 0.60;
+            flutes.push((fa, fb, round));
+            rows.push(lerp(a, fa, 0.5));
+            for k in 0..=9 {
+                rows.push(fa + round * (1.0 - (k as f32 / 9.0 * PI * 0.5).cos()));
+            }
+            for k in 1..per {
+                rows.push(lerp(fa + round, fb - round, k as f32 / per as f32));
+            }
+            for k in 0..=9 {
+                rows.push(fb - round * (1.0 - ((9 - k) as f32 / 9.0 * PI * 0.5).cos()));
+            }
+            rows.push(lerp(b, fb, 0.5));
+        }
+    }
+    let (first, last) = (eyes[0].0, eyes[eyes.len() - 1].0);
+    let near = |z: f32, a: f32, b: f32| -> f32 { eyes.iter().map(|(e, r)| step(b, a, (z - e).abs() / r)).fold(0.0, |x: f32, y| x.max(y)) };
+    let broad = |z: f32| -> f32 {
+        let eye = eyes.iter().map(|(e, r)| (r * r - (z - e) * (z - e)).max(0.0).sqrt()).fold(0.0, |x: f32, y| x.max(y));
+        if z <= first || z >= last { eye.max(0.0002) } else { swell(shank(z), eye, 0.0045) }
+    };
+    // How much of its full width a flute has here.
+    let open = |z: f32| -> f32 {
+        let mut k = 0.0f32;
+        for (a, b, r) in &flutes {
+            let e = (z - a).min(b - z) / r;
+            if e > 0.0 {
+                k = (1.0 - (1.0 - e.min(1.0)).powi(2)).max(0.0).sqrt();
+            }
+        }
+        k
+    };
+    let e = 0.0005f32;
+    grid(m, 16, rows.len() - 1, true, LONG, |j, i| {
+        let z = rows[j];
+        let (w, t) = (broad(z), lerp(half, boss, near(z, 1.0, 1.30)));
+        let k = open(z);
+        let d = deep * step(0.0, 0.25, k);
+        let v = shank(z) * 0.60 * k;
+        let b = e.min(w * 0.5);
+        let (y, x) = match i % 16 {
+            0 => (w, -(t - b)),
+            1 => (w, t - b),
+            2 => (w - b, t),
+            3 => (v + d * 0.25, t),
+            4 => (v, t - d),
+            5 => (-v, t - d),
+            6 => (-v - d * 0.25, t),
+            7 => (-(w - b), t),
+            8 => (-w, t - b),
+            9 => (-w, -(t - b)),
+            10 => (-(w - b), -t),
+            11 => (-v - d * 0.25, -t),
+            12 => (-v, -(t - d)),
+            13 => (v, -(t - d)),
+            14 => (v + d * 0.25, -t),
+            _ => (w - b, -t),
+        };
+        v3(x, y, z)
+    });
+    if floor.kind != LONG.kind {
+        for side in [-1.0f32, 1.0] {
+            for (a, b, r) in &flutes {
+                let n = 40;
+                grid(m, 1, n, false, floor, |j, i| {
+                    let z = lerp(a + r * 0.03, b - r * 0.03, 0.5 - 0.5 * (j as f32 / n as f32 * PI).cos());
+                    let t = lerp(half, boss, near(z, 1.0, 1.30));
+                    v3(side * (t - deep + 0.00006), shank(z) * 0.60 * open(z) * (2.0 * i as f32 - 1.0) * 0.99, z)
+                });
+            }
+        }
+    }
+}
+
+/// A bush of bronze in an eye, seen as a ring on both faces.
+fn bush(m: &mut Mesh, z: f32, r: f32, half: f32) {
+    lathe(m, Z * z, &facing(X, Y), &[(-half, r * 0.70, 0.0), (-half, r, 0.0003), (half, r, 0.0003), (half, r * 0.70, 0.0)], 28, BUSH);
+}
+
+/// A cup for oil on top of an eye, with a lid of brass.
+fn cup(m: &mut Mesh, at: V3, r: f32) {
+    lathe(m, at, &facing(Y, Z), &[(-0.0010, r * 0.9, 0.0), (r * 1.3, r * 0.9, 0.0002), (r * 1.3, r * 1.15, 0.0002), (r * 1.8, r * 1.15, 0.0004), (r * 2.0, r * 0.4, 0.0002), (r * 2.6, r * 0.35, 0.0003), (r * 2.6, 0.0, 0.0)], 14, stuff(BRASS, 1));
+}
+
+/// The rod that couples three pairs of wheels, `gap` apart, about the pin of the hindmost.
+pub fn coupling(gap: f32) -> Mesh {
+    let mut m = Mesh::new();
+    forged(&mut m, &[(0.0, 0.0112), (gap, 0.0120), (gap * 2.0, 0.0112)], |_| 0.0062, 0.0027, 0.0034, 0.0016, 16, RED);
+    for (z, r) in [(0.0, 0.0112f32), (gap, 0.0120), (gap * 2.0, 0.0112)] {
+        bush(&mut m, z, r * 0.70, 0.0036);
+        cup(&mut m, v3(0.0, r, z), 0.0018);
+        // A wedge and its cotter hold the bush.
+        brick(&mut m, v3(0.0, -r * 0.92, z), &FLAT, v3(0.0022, 0.0022, 0.0012), 0.0004, TURNED);
+    }
+    // The joint beside the middle eye that lets one half rise over the other.
+    let j = gap - 0.0215;
+    lathe(&mut m, Z * j, &facing(X, Y), &[(-0.0042, 0.0, 0.0), (-0.0042, 0.0036, 0.0005), (0.0042, 0.0036, 0.0005), (0.0042, 0.0, 0.0)], 20, TURNED);
+    plate(&mut m, Z * j, &ROD, &link(0.0068, 0.0060, 0.0105, 12), 0.0031, 0.0005, LONG);
+    m
+}
+
+/// The main rod, from the crank's pin at the origin to the crosshead's `long` ahead of it.
+pub fn main_rod(long: f32) -> Mesh {
+    let mut m = Mesh::new();
+    forged(&mut m, &[(0.0, 0.0142), (long, 0.0078)], |z| lerp(0.0084, 0.0056, z / long), 0.0030, 0.0036, 0.0018, 24, RED);
+    bush(&mut m, 0.0, 0.0098, 0.0038);
+    cup(&mut m, v3(0.0, 0.0142, 0.0), 0.0022);
+    // The strap's bolts and the wedge behind the big end.
+    for z in [0.0168f32, 0.0215] {
+        for (y, n) in [(0.0084f32, Y), (-0.0084, -Y)] {
+            nut(&mut m, v3(0.0, y, z), n, 0.0017, 0.4, TURNED);
+        }
+    }
+    brick(&mut m, v3(0.0, 0.0, 0.0130), &FLAT, v3(0.0041, 0.0052, 0.0011), 0.0004, TURNED);
+    m
+}
+
+/// The crosshead about its pin, with the piston's rod ahead of it, and the arm that hangs from it to work the valve.
+/// `foot` is where the arm ends, from the pin.
+pub fn crosshead(hand: f32, foot: V3) -> Mesh {
+    let mut m = Mesh::new();
+    let steel = LONG;
+    for x in [-0.0050f32, 0.0050] {
+        plate(&mut m, X * x, &ROD, &bend(&[(-0.0098, -0.0105, 0.002), (0.0098, -0.0105, 0.002), (0.0098, 0.0060, 0.005), (0.0052, 0.0125, 0.002), (-0.0052, 0.0125, 0.002), (-0.0098, 0.0060, 0.005)], true, 4), 0.0015, 0.0005, steel);
+    }
+    // Its slippers, faced with bronze.
+    for y in [-1.0f32, 1.0] {
+        brick(&mut m, v3(0.0, y * 0.0104, 0.0), &FLAT, v3(0.0072, 0.0011, 0.0128), 0.0005, steel);
+        brick(&mut m, v3(0.0, y * 0.0118, 0.0), &FLAT, v3(0.0066, 0.0006, 0.0122), 0.0003, BUSH);
+    }
+    let f = facing(X * hand, Y);
+    lathe(&mut m, V3::ZERO, &f, &[(-0.0072, 0.0, 0.0), (-0.0072, 0.0044, 0.0005), (0.0080, 0.0044, 0.0005), (0.0080, 0.0, 0.0)], 20, TURNED);
+    nut(&mut m, X * (hand * 0.0078), X * hand, 0.0036, 0.2, TURNED);
+    // The neck, and the rod that goes into the cylinder.
+    lathe(&mut m, V3::ZERO, &Frame::about(Z), &[(0.0095, 0.0060, 0.0), (0.0165, 0.0058, 0.0010), (0.0175, 0.0040, 0.0006), (0.0180, 0.0032, 0.0), (0.0900, 0.0032, 0.0), (0.0900, 0.0, 0.0)], 22, stuff(OILED, 3));
+    bar(&mut m, v3(-0.0068, 0.0, 0.0138), v3(0.0068, 0.0, 0.0138), Y, 0.0011, 0.0019, TURNED);
+    // The hanging arm: it goes down and back from the outer cheek.
+    let x = hand * 0.0085;
+    let path = [(0.0f32, 0.0f32), (0.42, 0.10), (0.80, 0.55), (1.0, 1.0)];
+    grid(&mut m, 8, 12, true, steel, |j, i| {
+        let t = j as f32 / 12.0;
+        let k = ((t * 3.0) as usize).min(2);
+        let u = t * 3.0 - k as f32;
+        let (a, b) = (path[k], path[k + 1]);
+        let y = lerp(a.0, b.0, u) * foot.y;
+        let z = lerp(a.1, b.1, u) * foot.z;
+        let w = lerp(0.0044, 0.0026, t);
+        let (s, c) = (i as f32 / 8.0 * TAU + PI / 8.0).sin_cos();
+        let sq = |x: f32| maths::clamp(x * 1.35, -1.0, 1.0);
+        v3(x + 0.0013 * sq(c), y, z + w * sq(s))
+    });
+    let e = v3(0.0, foot.y, foot.z);
+    lathe(&mut m, e, &f, &[(0.0068, 0.0, 0.0), (0.0068, 0.0034, 0.0004), (0.0104, 0.0034, 0.0004), (0.0104, 0.0020, 0.0), (0.0172, 0.0020, 0.0003), (0.0172, 0.0, 0.0)], 16, TURNED);
+    m
+}
+
+/// A slim rod of the valves' gear with an eye at either end.
+pub fn slim(long: f32, ra: f32, rb: f32, wide: f32, half: f32) -> Mesh {
+    let mut m = Mesh::new();
+    forged(&mut m, &[(0.0, ra), (long, rb)], |z| lerp(wide * 1.1, wide * 0.92, z / long), half, half * 1.25, half * 0.40, 12, LONG);
+    for (z, r) in [(0.0, ra), (long, rb)] {
+        bush(&mut m, z, r * 0.62, half * 1.35);
+        lathe(&mut m, Z * z, &facing(X, Y), &[(-half * 1.9, 0.0, 0.0), (-half * 1.9, r * 0.44, 0.0003), (half * 1.9, r * 0.44, 0.0003), (half * 1.9, 0.0, 0.0)], 14, TURNED);
+    }
+    m
+}
+
+/// The rod between the slotted link and the lever, with the block that slides in the slot at the origin.
+pub fn radius_rod(long: f32) -> Mesh {
+    let mut m = slim(long, 0.0034, 0.0036, 0.0022, 0.0013);
+    brick(&mut m, X * 0.0, &FLAT, v3(0.0068, 0.0046, 0.0029), 0.0006, BUSH);
+    m
+}
+
+/// The slotted link that rocks about the origin. Its foot hangs `foot` below, and its slot is bent about a point
+/// `bend` ahead. It is drawn along z too: up is z here.
+pub fn slotted(foot: f32, bend: f32) -> Mesh {
+    let mut m = Mesh::new();
+    let reach = 0.0225f32;
+    for side in [-1.0f32, 1.0] {
+        grid(&mut m, 8, 16, true, LONG, |j, i| {
+            let t = lerp(-reach - 0.004, reach + 0.004, j as f32 / 16.0);
+            let (s, c) = (i as f32 / 8.0 * TAU + PI / 8.0).sin_cos();
+            let sq = |x: f32| maths::clamp(x * 1.35, -1.0, 1.0);
+            // Ahead is where the lever is, which lies along -y in this frame.
+            v3(0.0026 * sq(c), side * 0.0046 + 0.0015 * sq(s) - t * t / (2.0 * bend), t)
+        });
+    }
+    for t in [-reach - 0.0030, reach + 0.0030] {
+        brick(&mut m, v3(0.0, -t * t / (2.0 * bend), t), &FLAT, v3(0.0028, 0.0064, 0.0022), 0.0007, LONG);
+    }
+    plate(&mut m, Z * -foot, &ROD, &link(0.0044, 0.0052, foot - reach - 0.002, 10), 0.0024, 0.0005, LONG);
+    lathe(&mut m, Z * -foot, &facing(X, Y), &[(-0.0052, 0.0, 0.0), (-0.0052, 0.0022, 0.0003), (0.0052, 0.0022, 0.0003), (0.0052, 0.0, 0.0)], 14, TURNED);
+    // The trunnions that it hangs by, on a plate at either side.
+    for side in [-1.0f32, 1.0] {
+        plate(&mut m, X * (side * 0.0036), &ROD, &oblong(0.0, 0.0, 0.0072, 0.0062, 0.0030, 4), 0.0009, 0.0003, LONG);
+        lathe(&mut m, V3::ZERO, &facing(X * side, Y), &[(0.0030, 0.0040, 0.0), (0.0072, 0.0040, 0.0005), (0.0072, 0.0, 0.0)], 16, TURNED);
+        for (y, z) in [(-0.0050f32, -0.0042f32), (0.0050, -0.0042), (-0.0050, 0.0042), (0.0050, 0.0042)] {
+            rivet(&mut m, v3(side * 0.0045, y, z), X * side, 0.0009, LONG);
+        }
+    }
+    m
+}
+
+/// The lever that adds the piston's way to the link's: `long` from its foot at the origin to its top, with the valve's
+/// pin at `pin`.
+pub fn lever(long: f32, pin: f32) -> Mesh {
+    let mut m = Mesh::new();
+    forged(&mut m, &[(0.0, 0.0034), (pin, 0.0042), (long, 0.0034)], |z| lerp(0.0022, 0.0034, step(0.0, pin, z)), 0.0013, 0.0017, 0.0005, 10, LONG);
+    for (z, r) in [(0.0, 0.0034f32), (pin, 0.0042), (long, 0.0034)] {
+        lathe(&mut m, Z * z, &facing(X, Y), &[(-0.0052, 0.0, 0.0), (-0.0052, r * 0.50, 0.0003), (0.0052, r * 0.50, 0.0003), (0.0052, 0.0, 0.0)], 14, TURNED);
+        bush(&mut m, z, r * 0.66, 0.0019);
+    }
+    m
+}
+
+/// The valve's spindle: its block at the origin, on a guide, and the rod that goes ahead into the chest.
+pub fn spindle() -> Mesh {
+    let mut m = Mesh::new();
+    brick(&mut m, Z * 0.0010, &FLAT, v3(0.0016, 0.0046, 0.0072), 0.0006, LONG);
+    lathe(&mut m, V3::ZERO, &facing(X, Y), &[(-0.0021, 0.0, 0.0), (-0.0021, 0.0034, 0.0004), (0.0021, 0.0034, 0.0004), (0.0021, 0.0, 0.0)], 16, BUSH);
+    lathe(&mut m, V3::ZERO, &Frame::about(Z), &[(0.0080, 0.0034, 0.0), (0.0100, 0.0034, 0.0004), (0.0102, 0.0020, 0.0), (0.0620, 0.0020, 0.0), (0.0620, 0.0, 0.0)], 16, stuff(OILED, 3));
+    m
+}
+
+/// A little grit and snow that has frozen to a frame: for undersides that nobody sees closely.
+pub fn crumbs(m: &mut Mesh, a: V3, b: V3, count: usize, r: f32, seed: f32) {
+    for i in 0..count {
+        let t = i as f32 / count as f32;
+        let k = noise3(v3(t * 40.0, seed, 0.0));
+        let at = a.lerp(b, t) + v3(k * r, 0.0, noise3(v3(t * 40.0, seed, 7.0)) * r);
+        let k = r * (0.7 + 0.6 * noise3(v3(t * 90.0, seed, 3.0)).abs());
+        m.lump(at, 8, 5, stuff(CRUST, 0), |d| v3(d.x * k * 1.3, d.y * k * 0.8, d.z * k * 1.5));
+    }
+    let _ = CAPPED;
+}

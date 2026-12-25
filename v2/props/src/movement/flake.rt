@@ -1,0 +1,115 @@
+//! Crystals of snow, that settle on the box and fall about it: three that differ, each grown by the same rule on six
+//! arms, and thin as they are.
+
+use crate::movement::shape::{cut, outline, Bench, Skins, P2 as Spot};
+use crate::movement::*;
+use craft::mesh::Mesh;
+use maths::{sat, v3, Dice, Frame, Pose, TAU, V3};
+
+/// How many designs there are.
+pub const KINDS: usize = 3;
+
+fn bar(p: Spot, a: Spot, b: Spot, wide: f32) -> f32 {
+    let (px, py, bx, by) = (p.0 - a.0, p.1 - a.1, b.0 - a.0, b.1 - a.1);
+    let h = sat((px * bx + py * by) / (bx * bx + by * by).max(1e-12));
+    let (x, y) = (px - bx * h, py - by * h);
+    // Every twig is a little thinner at its end.
+    (x * x + y * y).sqrt() - wide * (1.0 - 0.45 * h)
+}
+
+/// How far a spot is from the crystal's edge, for one of a radius of one.
+fn grown(kind: usize, x: f32, y: f32) -> f32 {
+    // One twelfth tells of all: the arm lies along the first axis.
+    let r = (x * x + y * y).sqrt();
+    let a = y.atan2(x) / TAU * 6.0;
+    let a = (a - (a + 0.5).floor()).abs() / 6.0 * TAU;
+    let p = (r * a.cos(), r * a.sin());
+    let six = |c: f32, big: f32| (p.0 - c) * 0.866 + p.1 * 0.5 - big;
+    let (s, c) = (TAU / 6.0).sin_cos();
+    let twig = |from: f32, long: f32, wide: f32| bar(p, (from, 0.0), (from + long * c, long * s), wide);
+    let mut d = bar(p, (0.0, 0.0), (0.985, 0.0), 0.046);
+    match kind {
+        0 => {
+            d = d.min(six(0.0, 0.17));
+            for (from, long) in [(0.30, 0.17), (0.43, 0.27), (0.56, 0.31), (0.69, 0.24), (0.81, 0.14)] {
+                d = d.min(twig(from, long, 0.030));
+            }
+            d = d.min(twig(0.50, 0.12, 0.022));
+        }
+        1 => {
+            d = d.min(six(0.0, 0.26));
+            for (from, long, wide) in [(0.52, 0.24, 0.045), (0.74, 0.17, 0.040)] {
+                d = d.min(twig(from, long, wide));
+            }
+            // A small plate at each tip.
+            let q = (p.0 - 0.93, p.1);
+            d = d.min((q.0.abs() * 0.866 + q.1 * 0.5).max(q.1) - 0.085);
+        }
+        _ => {
+            d = d.min(six(0.0, 0.12));
+            for i in 0..8 {
+                let from = 0.20 + 0.093 * i as f32;
+                let long = 0.36 * (1.0 - ((from - 0.50) / 0.52).powi(2)).max(0.12);
+                d = d.min(twig(from, long, 0.020));
+            }
+        }
+    }
+    d
+}
+
+/// A crystal of a radius of one, lying on the ground.
+pub fn crystal(kind: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let (outer, holes) = outline((-1.08, -1.08), (1.08, 1.08), 0.0135, |a, b| grown(kind, a, b));
+    let k = metal(ICE, POLISHED);
+    cut(&mut m, &Bench::lying(0.0), &outer, &holes, -0.026, 0.026, 0.0, Skins { face: k, side: k, edge: k });
+    m
+}
+
+/// How one lies: on a face that looks up, turned at random and tilted a little, as its arms rest on it.
+fn lies(dice: &mut Dice, at: V3, size: f32) -> Pose {
+    let tilt = v3(dice.off(0.10), 1.0, dice.off(0.10)).unit();
+    let f = Frame::about(tilt);
+    let a = dice.unit() * TAU;
+    let (s, c) = a.sin_cos();
+    let t = f.s * c + f.t * s;
+    Pose { at: at + V3::UP * (0.045 * size), s: t.cross(tilt), t: tilt, n: t, size }
+}
+
+/// Those that lie still: on the barrel's bridge near the key, on teeth that have nothing to play yet, and on the bed.
+pub fn resting() -> Vec<(usize, Pose)> {
+    let mut dice = Dice::new(1224);
+    let mut out = Vec::new();
+    let comb = CY + REST + THICK;
+    let on = |dice: &mut Dice, kind: usize, x: f32, y: f32, z: f32, size: f32| (kind, lies(dice, v3(x, y, z), size));
+    for (k, tooth, z, size) in [(0, 19usize, 1.72, 0.062), (2, 18, 2.28, 0.066), (1, 14, 1.92, 0.064), (0, 13, 1.62, 0.056), (2, 10, 2.05, 0.070), (1, 7, 1.76, 0.062)] {
+        out.push(on(&mut dice, k, tooth_x(tooth), comb, z, size));
+    }
+    for i in 0..26 {
+        let (x, z) = (dice.between(-4.9, 5.9), dice.between(-6.2, -4.9));
+        let size = dice.between(0.05, 0.11);
+        out.push(on(&mut dice, i % KINDS, x, 0.0, z, size));
+    }
+    out
+}
+
+/// Those that fall, about a place that the lens looks at: slowly, turning, each on its own way.
+pub fn falling(t: f32, about: V3, wide: f32, many: usize) -> Vec<(usize, Pose)> {
+    let mut dice = Dice::new(2512);
+    let mut out = Vec::with_capacity(many);
+    let high = wide * 1.3;
+    for i in 0..many {
+        let (x, z, y) = (dice.off(wide), dice.off(wide), dice.unit() * high);
+        let (speed, sway, beat) = (dice.between(0.20, 0.36), dice.between(0.03, 0.10), dice.between(0.5, 1.1));
+        let (size, turn, own) = (dice.between(0.030, 0.062), dice.between(0.5, 1.4), dice.unit() * TAU);
+        let axis = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0) + 0.01).unit();
+        let k = (y - speed * t) / high;
+        let h = (k - k.floor()) * high;
+        let at = about + v3(x + sway * (t * beat + own).sin(), h - high * 0.42, z + sway * (t * beat * 0.8 + own * 2.0).cos());
+        let mut p = Pose::about(axis, own + turn * t);
+        p.at = at;
+        p.size = size;
+        out.push((i % KINDS, p));
+    }
+    out
+}

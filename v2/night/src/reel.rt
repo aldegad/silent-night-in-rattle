@@ -1,0 +1,314 @@
+//! The film in two steps. The first follows the light and takes its noise out, which takes hours, and leaves each
+//! picture's light on the disk with the way to what it shows. The second lays the air over it, lets it glow, and turns
+//! it into a picture for a screen, which takes a second. So the last touches can be tried as often as one likes.
+
+use crate::{camera, plan, OPEN, POSES};
+use kernels::window::span;
+use maths::{Pose, V3};
+use post::half::{half, whole};
+use post::quiet::{quiet, Kept, REACH};
+use post::small::{press, swell};
+use post::tone::Grade;
+use render::film::Dot;
+use render::{expose, Camera, Plan};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::OnceLock;
+use std::time::Instant;
+use world::act1::Act1;
+use world::valley::Valley;
+use world::Act;
+
+/// The whole film: the music box, and then the valley. Each is built when the first of its pictures is asked for.
+pub struct Whole {
+    box_: OnceLock<Act1>,
+    valley: OnceLock<Valley>,
+    cut: f32,
+}
+
+impl Whole {
+    pub fn new() -> Whole {
+        Whole { box_: OnceLock::new(), valley: OnceLock::new(), cut: story::when(world::shots::WHEELS) }
+    }
+
+    /// The act that a picture belongs to whose shutter opens at `t`.
+    pub fn at(&self, t: f32) -> &dyn Act {
+        if t < self.cut { self.box_.get_or_init(Act1::new) } else { self.valley.get_or_init(Valley::new) }
+    }
+}
+
+/// How bright a picture is shown: the film begins at once, and goes out into the dark.
+fn shade(t: f32) -> f32 {
+    let end = story::LENGTH - 0.15;
+    let k = maths::sat((end - t) / (end - story::DARK));
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// The second at which a picture's shutter opens.
+pub fn second(frame: u32) -> f32 {
+    frame as f32 / story::RATE as f32
+}
+
+fn cameras(act: &dyn Act, t: f32) -> Vec<Camera> {
+    (0..POSES).map(|k| camera(&act.view(t + OPEN * (k as f32 + 0.5) / POSES as f32))).collect()
+}
+
+fn path(dir: &str, frame: u32) -> String {
+    format!("{dir}/l{frame:05}")
+}
+
+/// Keeps a picture's light: its width and height, how long the rest is, and then for each pixel three numbers for its
+/// light and one for how far away its surface is, all as halves without their lowest bits.
+fn keep(dir: &str, frame: u32, w: usize, h: usize, light: &[V3], far: &[f32]) {
+    let mut at = Vec::with_capacity(w * h * 4);
+    // What isn't above nought is dark. A half with a minus sign would come out as the brightest light there is.
+    let short = |x: f32| if x > 0.0 { (half(x).min(0x7bf8) + 2) >> 2 } else { 0 };
+    for (c, f) in light.iter().zip(far) {
+        at.extend_from_slice(&[short(c.x), short(c.y), short(c.z), half(*f) >> 1]);
+    }
+    let small = press(&at, w, 4);
+    let mut out = Vec::with_capacity(12 + small.len());
+    for n in [w, h, small.len()] {
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&small);
+    let name = path(dir, frame);
+    if let Err(e) = std::fs::write(&name, out) {
+        eprintln!("{name}: {e}");
+    }
+}
+
+fn number(raw: &[u8], i: usize) -> usize {
+    raw.get(i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+/// Is a picture's light there, and whole?
+fn is_there(dir: &str, frame: u32, w: usize, h: usize) -> bool {
+    let name = path(dir, frame);
+    let mut head = [0u8; 12];
+    let read = std::fs::File::open(&name).is_ok_and(|mut f| f.read_exact(&mut head).is_ok());
+    read && number(&head, 0) == w && number(&head, 4) == h && std::fs::metadata(&name).is_ok_and(|m| m.len() == 12 + number(&head, 8) as u64)
+}
+
+struct Light {
+    w: usize,
+    h: usize,
+    light: Vec<V3>,
+    far: Vec<f32>,
+}
+
+fn take(dir: &str, frame: u32) -> Option<Light> {
+    let raw = std::fs::read(path(dir, frame)).ok()?;
+    let (w, h) = (number(&raw, 0), number(&raw, 4));
+    if w == 0 || h == 0 || raw.len() != 12 + number(&raw, 8) {
+        return None;
+    }
+    let at = swell(&raw[12..], w, h, 4)?;
+    let light = at.chunks_exact(4).map(|p| maths::v3(whole(p[0] << 2), whole(p[1] << 2), whole(p[2] << 2))).collect();
+    let far = at.chunks_exact(4).map(|p| {
+        let f = whole(p[3] << 1);
+        if f > 6.0e4 { 1.0e9 } else { f }
+    });
+    Some(Light { w, h, far: far.collect(), light })
+}
+
+/// How rough a picture may be before its noise is taken out, in steps of an 8-bit screen.
+const ROUGH: f32 = 11.0;
+
+/// In how many rounds the light is smoothed over each surface, and how freely: the more, the fewer samples a pixel has.
+/// The room about the globe has more small lights than any other place, and their light would lie on a cup or a plate in
+/// patches.
+fn smoothing(t: f32, mean: f32) -> (usize, f32) {
+    if story::place(t) >= world::shots::OUT {
+        (5, 4.2)
+    } else if mean < 7.0 {
+        (5, 2.4)
+    } else {
+        (4, 1.6)
+    }
+}
+
+/// How a run of pictures is to be filmed.
+pub struct Run {
+    pub from: u32,
+    pub to: u32,
+    pub step: u32,
+    pub width: usize,
+    pub mean: f32,
+    pub threads: usize,
+    pub dir: String,
+}
+
+/// Films the pictures `from..to` of an act and takes their noise out. Pictures that are there already are left alone if
+/// all that need them are too.
+pub fn light(film: &Whole, run: &Run) {
+    let sign = world::sign();
+    // Shots of different acts may have the same number.
+    let shot = |f: u32| {
+        let t = second(f);
+        (t < film.cut, film.at(t).view(t).shot)
+    };
+    let reach = REACH as u32;
+    let missing = |f: u32| !is_there(&run.dir, f, run.width, run.width * 9 / 16);
+    let wanted: Vec<u32> = (run.from..run.to).filter(|f| missing(*f)).collect();
+    // Which pictures one asks, itself among them: those of its shot within reach.
+    let asks = |f: u32| {
+        let same = |g: &u32| shot(*g) == shot(f);
+        let first = (f.saturating_sub(reach)..f).rev().take_while(same).last().unwrap_or(f);
+        let last = (f + 1..f + reach + 1).take_while(same).last().unwrap_or(f);
+        let (from, to) = span(f as usize, first as usize, last as usize + 1, REACH);
+        (from as u32, to as u32)
+    };
+    let mut kept: VecDeque<(u32, Kept)> = VecDeque::new();
+    let begun = Instant::now();
+    let mut rays_all = 0u64;
+    for (n, f) in wanted.iter().enumerate() {
+        let (a, b) = asks(*f);
+        while kept.front().is_some_and(|k| k.0 < a) {
+            kept.pop_front();
+        }
+        let next = kept.back().map_or(a, |k| (k.0 + 1).max(a));
+        for g in next..b {
+            let clock = Instant::now();
+            let t = second(g);
+            let act = film.at(t);
+            let view = act.view(t + OPEN * 0.5);
+            let moments = act.moments();
+            let times: Vec<f32> = (0..moments).map(|k| t + OPEN * (k as f32 + 0.5) / moments as f32).collect();
+            let stage = world::set(act, &sign, &times, run.width, run.threads);
+            let cameras = cameras(act, t);
+            let set = clock.elapsed().as_secs_f64();
+            let (shown, rays) = expose(&stage, &cameras, &Plan { rough: ROUGH, ..plan(run.width, run.mean, run.threads, g, view.exposure) });
+            let shone = clock.elapsed().as_secs_f64() - set;
+            rays_all += rays;
+            let poses: Vec<Pose> = stage.moments[moments / 2].places.iter().map(|p| p.pose).collect();
+            let noise = shown.noise();
+            kept.push_back((g, Kept::new(shown, cameras[POSES / 2], poses, view.shot, run.threads)));
+            println!("{g}: set {set:.2}, light {shone:.2}, kept {:.2} s, {:.1} million rays, noise {noise:.1}", clock.elapsed().as_secs_f64() - set - shone, rays as f64 * 1e-6);
+        }
+        let clock = Instant::now();
+        let all: Vec<&Kept> = kept.iter().filter(|k| k.0 >= a && k.0 < b).map(|k| &k.1).collect();
+        let here = (*f - a) as usize;
+        let (rounds, ease) = smoothing(second(*f), run.mean);
+        let light = quiet(&all, here, run.threads, rounds, ease);
+        let me = &all[here].film;
+        let far: Vec<f32> = me.dots.iter().map(way).collect();
+        keep(&run.dir, *f, me.width, me.height, &light, &far);
+        let done = (n + 1) as f64;
+        let all = begun.elapsed().as_secs_f64();
+        println!("{f} done: {:.2} s; {:.2} s each, {:.0} min to go, {:.3} billion rays", clock.elapsed().as_secs_f64(), all / done, all / done * (wanted.len() as f64 - done) / 60.0, rays_all as f64 * 1e-9);
+    }
+}
+
+/// What single pictures cost under the film's own settings, without keeping them.
+pub fn count(film: &Whole, run: &Run, seconds: &[f32]) {
+    let sign = world::sign();
+    for t in seconds {
+        let act = film.at(*t);
+        let clock = Instant::now();
+        let view = act.view(t + OPEN * 0.5);
+        let moments = act.moments();
+        let times: Vec<f32> = (0..moments).map(|k| t + OPEN * (k as f32 + 0.5) / moments as f32).collect();
+        let stage = world::set(act, &sign, &times, run.width, run.threads);
+        let set = clock.elapsed().as_secs_f64();
+        let frame = (t * story::RATE as f32) as u32;
+        let (shown, rays) = expose(&stage, &cameras(act, *t), &Plan { rough: ROUGH, ..plan(run.width, run.mean, run.threads, frame, view.exposure) });
+        let shone = clock.elapsed().as_secs_f64() - set;
+        let dots = (shown.width * shown.height) as f64;
+        println!("{t:.2} shot {} set {set:.2} light {shone:.2} rays {:.2} a pixel, noise {:.1}, samples {:.2}", view.shot, rays as f64 / dots, shown.noise(), shown.dots.iter().map(|d| d.count as f64).sum::<f64>() / dots);
+    }
+}
+
+/// The way to what a pixel shows: to the nearer things if it shows the sky as well, and to a veil if that hides the rest.
+fn way(d: &Dot) -> f32 {
+    if d.cover > 0.5 {
+        d.near
+    } else if d.open > 0.5 {
+        1.0e9
+    } else {
+        ((d.far - d.open * 1.0e4) / (1.0 - d.open)).max(0.0)
+    }
+}
+
+/// Films single pictures and finishes them at once, each without the help of others: for a first look.
+pub fn quick(film: &Whole, run: &Run, seconds: &[f32]) {
+    let sign = world::sign();
+    for t in seconds {
+        let act = film.at(*t);
+        let clock = Instant::now();
+        let view = act.view(t + OPEN * 0.5);
+        let stage = world::set(act, &sign, &[t + OPEN * 0.5], run.width, run.threads);
+        let cameras = cameras(act, *t);
+        let set = clock.elapsed().as_secs_f64();
+        let frame = (t * story::RATE as f32) as u32;
+        let (seen, _) = expose(&stage, &cameras, &plan(run.width, run.mean, run.threads, frame, view.exposure));
+        let shone = clock.elapsed().as_secs_f64() - set;
+        let far: Vec<f32> = seen.dots.iter().map(way).collect();
+        let (w, h) = (seen.width, seen.height);
+        let poses: Vec<Pose> = stage.moments[0].places.iter().map(|p| p.pose).collect();
+        let kept = Kept::new(seen, cameras[POSES / 2], poses, view.shot, run.threads);
+        let light = quiet(&[&kept], 0, run.threads, 5, 2.2);
+        let shown = finish(act, *t, frame, w, h, run.threads, light, &far);
+        let name = format!("{}/q{t:07.3}.png", run.dir);
+        if let Err(e) = std::fs::write(&name, post::png::png(&post::tone::bytes(&shown, w, frame), w, h)) {
+            eprintln!("{name}: {e}");
+        }
+        println!("{t:.3}: set {set:.2}, light {shone:.2}, all {:.2} s", clock.elapsed().as_secs_f64());
+    }
+}
+
+/// From a picture's light to what a screen shows.
+fn finish(act: &dyn Act, t: f32, frame: u32, w: usize, h: usize, threads: usize, light: Vec<V3>, far: &[f32]) -> Vec<V3> {
+    let view = act.view(t + OPEN * 0.5);
+    let lamps = world::lamps(act, t + OPEN * 0.5);
+    let air = act.air(t, &view, &lamps);
+    let cameras = cameras(act, t);
+    let shot = air::Shot { width: w, height: h, threads, far, cameras: &cameras, frame };
+    let light = air::lay(light, &shot, &air, &lamps);
+    let glow = post::bloom::bloom(&light, w, h, threads, 1.5 / view.exposure, 0.35);
+    let grade = Grade { exposure: view.exposure * shade(t), vignette: 0.30, grain: 0.022, colour: 1.05 };
+    post::tone::develop(&glow, w, h, threads, &grade, frame)
+}
+
+/// Where the finished pictures go.
+pub enum Way {
+    /// One stream of video, to whoever reads this program's words.
+    Stream,
+    /// A file for each.
+    Files(String),
+}
+
+/// Makes pictures out of light: the air, the glow, the colours, the card.
+pub fn develop(film: &Whole, run: &Run, way: &Way) {
+    let mut f = run.from;
+    let mut head = false;
+    let mut words = std::io::stdout().lock();
+    while f < run.to {
+        let clock = Instant::now();
+        let Some(l) = take(&run.dir, f) else {
+            eprintln!("{f}: no light");
+            f += run.step;
+            continue;
+        };
+        let shown = finish(film.at(second(f)), second(f), f, l.w, l.h, run.threads, l.light, &l.far);
+        match way {
+            Way::Stream => {
+                if !head {
+                    let _ = words.write_all(&post::video::head(l.w, l.h, story::RATE));
+                    head = true;
+                }
+                if words.write_all(&post::video::frame(&shown, l.w, l.h, f)).is_err() {
+                    return;
+                }
+            }
+            Way::Files(dir) => {
+                let name = format!("{dir}/p{f:05}.png");
+                if let Err(e) = std::fs::write(&name, post::png::png(&post::tone::bytes(&shown, l.w, f), l.w, l.h)) {
+                    eprintln!("{name}: {e}");
+                }
+            }
+        }
+        eprintln!("{f}: {:.2} s", clock.elapsed().as_secs_f64());
+        f += run.step;
+    }
+}

@@ -1,0 +1,679 @@
+-- Why the kernels keep their promises.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Dice
+mod Half
+mod Lists
+mod Numbers
+mod Sealing
+mod Small
+mod Tiles
+mod Turning
+mod Walk
+
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌/◌, ◌^◌
+from Rattle.kernels.crate.needs use dice-unit_of-returns-goal
+from Rattle.kernels.crate.needs use
+    drum-impl-Drum-seal-invariant_of-result-goal, drum-impl-Drum-seal-overflow_add-before-goal,
+    drum-impl-Drum-seal-overflow_add-start-goal, drum-impl-Drum-seal-pins-init-goal,
+    drum-impl-Drum-seal-pins-preserved-goal, film-impl-Grid-tile-returns-clause-first-goal, half-again-returns-goal, half-pack_size-returns-clause-finite-goal,
+    half-unpack-overflow_add-result-2-goal, half-unpack-overflow_add-result-3-goal,
+    half-unpack-overflow_sub-up-goal, half-unpack-returns-clause-finite-goal, half-unpack-returns-clause-stands-goal,
+    half-unpack-returns-then-size-ge1024-clause-finite-goal, half-unpack-returns-then-size-ge1024-clause-stands-goal,
+    optics-fresnel-returns-clause-shares-goal, small-differ-numbers-preserved-goal,
+    small-fill-bytes-preserved-goal, small-fill-overflow_add-held-goal, small-gather-numbers-preserved-goal,
+    small-gather-returns-goal, small-plain-returns-clause-few-goal, small-put-bytes-init-goal,
+    small-put-bytes-preserved-goal, small-read-numbers-preserved-goal, small-read-returns-goal,
+    small-read-returns-then-q-gt20-goal, small-write-numbers-init-goal, small-write-numbers-preserved-goal,
+    small-write-returns-goal,
+    tree-descend-lanes-init-goal, tree-descend-lanes-preserved-goal, tree-descend-returns-then-left-le1-goal,
+    tree-impl-Tree-blocked-walk-preserved-goal, tree-impl-Tree-blocked-walk-smaller-goal,
+    tree-impl-Tree-blocked-walk-smaller-2-goal,
+    tree-impl-Tree-closest-walk-preserved-goal, tree-impl-Tree-closest-walk-smaller-goal,
+    tree-impl-Tree-closest-walk-smaller-2-goal, tree-impl-Tree-seal-invariant_of-result-goal,
+    tree-nearest-lanes-preserved-goal, tree-ranks-nodes-init-goal, tree-ranks-nodes-preserved-goal,
+    upper-impl-Upper-blocked-walk-preserved-goal, upper-impl-Upper-blocked-walk-smaller-goal,
+    upper-impl-Upper-blocked-walk-smaller-2-goal, upper-impl-Upper-closest-walk-preserved-goal,
+    upper-impl-Upper-closest-walk-smaller-goal, upper-impl-Upper-closest-walk-smaller-2-goal,
+    upper-impl-Upper-seal-invariant_of-result-goal
+from Rattle.kernels.crate.proofs.Lists use listed, one_of, pushed_none, pushed_one, read
+from Rattle.kernels.crate.proofs.Sealing use checked, one_more
+from Rattle.kernels.crate.proofs.Dice use thrown
+from Rattle.kernels.crate.proofs.Half use back_to_bits, few_left, never_endless, placed, same_again
+from Rattle.kernels.crate.proofs.Numbers use less_a_share
+from Rattle.kernels.crate.proofs.Small use
+    all_same, at_first, at_last, at_start, differ_on, few_digits, first_byte, first_part, fits, gather_on, in_a_word,
+    joined, low_part, lower, no_byte, one_bit, one_byte, one_longer, one_number, past_the_end, plain_same, pushed,
+    same_so_far, shifted, shrunk, stream_next, wider, written, wrote_few, wrote_full
+from Rattle.kernels.crate.proofs.Tiles use same_tile, tile_is
+from Rattle.kernels.crate.proofs.Turning use noughts, one_more_pin
+from Rattle.kernels.crate.proofs.Walk use came_up, went_down
+from Rattle.kernels.specs.Half use bits_of
+from Rattle.kernels.specs.Small use AreSame, foretold, plain, stream, tell, unread
+from Rattle.kernels.specs.Tree use IsOneOf, LEAF
+from native.List use get_elem?, get_or, length, set
+from std.List use List, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The lanes of a pack, and the children of a node
+
+pub tree-nearest-lanes-preserved {𝓁} : tree-nearest-lanes-preserved-goal {𝓁}
+tree-nearest-lanes-preserved known = elim known.if-t-t.branch [
+  | inl way ↦
+      rw way.hit-is
+        (inr (one_of known.args.ids.now known.lowest-i.result known.lowest-i.ensures.value way.element-ids.is))
+  | inr way ↦ rw way.hit-is known.lanes.invariant
+]
+
+pub tree-descend-returns-then-left-le1 {𝓁} : tree-descend-returns-then-left-le1-goal {𝓁}
+tree-descend-returns-then-left-le1 known =
+    rw known.end-stack
+      (pushed_none (one_of known.args.child.now known.lowest-i.result known.lowest-i.ensures.value
+        known.element-child.is))
+
+pub tree-descend-lanes-init {𝓁} : tree-descend-lanes-init-goal {𝓁}
+tree-descend-lanes-init known =
+    let most = known.count_ones-left.ensures.value.1 in
+    (pushed_none (one_of known.args.child.now known.lowest-i.result known.lowest-i.ensures.value
+        known.element-child.is),
+      omega only (most), refl, refl)
+
+pub tree-descend-lanes-preserved {𝓁} : tree-descend-lanes-preserved-goal {𝓁}
+tree-descend-lanes-preserved known =
+    let it = known.lanes.invariant in
+    let test : 1 < known.lanes.left = known.lanes-test.is in
+    let taken : known.left.result ≡ known.lanes.left - 1 = known.left.is in
+    let next : known.top.result ≡ known.lanes.top + 1 = known.top.is in
+    let count : known.lanes.top + known.lanes.left ≤ known.args.top + 8 = it.1 in
+    let given_room : known.args.top + 7 ≤ 126 = known.requires in
+    let size : length known.lanes.stack ≡ 126 = known.ranges-lanes.stack-length in
+    let room : known.lanes.top < known.args.top + 7 = omega in
+    let inside : known.lanes.top < length known.lanes.stack = omega in
+    let one : IsOneOf known.args.child.now known.element-child-2.value =
+        one_of known.args.child.now known.lowest-j.result known.lowest-j.ensures.value known.element-child-2.is in
+    elim known.if-t-nearest.branch [
+      | inl way ↦
+          rw (way.stack-is, way.at-is, next)
+            (pushed_one known.lanes.at known.element-child-2.value it.0 room inside it.0.next one, omega, it.2, it.3)
+      | inr way ↦
+          rw (way.stack-is, way.at-is, next)
+            (pushed_one known.element-child-2.value known.lanes.at it.0 room inside one it.0.next, omega, it.2, it.3)
+    ]
+
+-- ---- The walks
+
+pub tree-impl-Tree-closest-walk-preserved {𝓁} : tree-impl-Tree-closest-walk-preserved-goal {𝓁}
+tree-impl-Tree-closest-walk-preserved known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    ((went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).0,
+      known.walk.invariant.1)
+
+pub tree-impl-Tree-closest-walk-smaller {𝓁} : tree-impl-Tree-closest-walk-smaller-goal {𝓁}
+tree-impl-Tree-closest-walk-smaller known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).1
+
+pub tree-impl-Tree-closest-walk-smaller-2 {𝓁} : tree-impl-Tree-closest-walk-smaller-2-goal {𝓁}
+tree-impl-Tree-closest-walk-smaller-2 known =
+    let left : known.drop_far-top.result ≤ known.walk.top = known.drop_far-top.ensures.value in
+    let some_left : ¬ (known.drop_far-top.result ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.drop_far-top.result - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant.0 omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+pub tree-impl-Tree-blocked-walk-preserved {𝓁} : tree-impl-Tree-blocked-walk-preserved-goal {𝓁}
+tree-impl-Tree-blocked-walk-preserved known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant known.descend-at.ensures.value).0
+
+pub tree-impl-Tree-blocked-walk-smaller {𝓁} : tree-impl-Tree-blocked-walk-smaller-goal {𝓁}
+tree-impl-Tree-blocked-walk-smaller known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant known.descend-at.ensures.value).1
+
+pub tree-impl-Tree-blocked-walk-smaller-2 {𝓁} : tree-impl-Tree-blocked-walk-smaller-2-goal {𝓁}
+tree-impl-Tree-blocked-walk-smaller-2 known =
+    let some_left : ¬ (known.walk.top ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.walk.top - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+-- ---- The walk through the tree over things
+
+pub upper-impl-Upper-closest-walk-preserved {𝓁} : upper-impl-Upper-closest-walk-preserved-goal {𝓁}
+upper-impl-Upper-closest-walk-preserved generics known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    ((went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).0,
+      known.walk.invariant.1, known.walk.invariant.2)
+
+pub upper-impl-Upper-closest-walk-smaller {𝓁} : upper-impl-Upper-closest-walk-smaller-goal {𝓁}
+upper-impl-Upper-closest-walk-smaller generics known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).1
+
+pub upper-impl-Upper-closest-walk-smaller-2 {𝓁} : upper-impl-Upper-closest-walk-smaller-2-goal {𝓁}
+upper-impl-Upper-closest-walk-smaller-2 generics known =
+    let left : known.drop_far-top.result ≤ known.walk.top = known.drop_far-top.ensures.value in
+    let some_left : ¬ (known.drop_far-top.result ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.drop_far-top.result - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant.0 omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+pub upper-impl-Upper-blocked-walk-preserved {𝓁} : upper-impl-Upper-blocked-walk-preserved-goal {𝓁}
+upper-impl-Upper-blocked-walk-preserved generics known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    ((went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).0,
+      known.walk.invariant.1)
+
+pub upper-impl-Upper-blocked-walk-smaller {𝓁} : upper-impl-Upper-blocked-walk-smaller-goal {𝓁}
+upper-impl-Upper-blocked-walk-smaller generics known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).1
+
+pub upper-impl-Upper-blocked-walk-smaller-2 {𝓁} : upper-impl-Upper-blocked-walk-smaller-2-goal {𝓁}
+upper-impl-Upper-blocked-walk-smaller-2 generics known =
+    let some_left : ¬ (known.walk.top ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.walk.top - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant.0 omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+-- ---- The seal
+
+pub tree-ranks-nodes-init {𝓁} : tree-ranks-nodes-init-goal {𝓁}
+tree-ranks-nodes-init known =
+    let all : known.len-i.result ≡ length known.args.nodes.now = known.len-i.ensures.value in
+    let size : length known.vec!from_zero-rank.result ≡ known.vec!len.result = known.vec!from_zero-rank.ensures.len in
+    let same : known.vec!len.result ≡ length known.args.nodes.now = known.vec!len.ensures.value in
+    (omega, omega, λ j from below. absurd (omega only (from, below, all, size, same)),
+      λ j node from found. absurd (omega only (from, listed known.args.nodes.now j found, all)))
+
+pub tree-ranks-nodes-preserved {𝓁} : tree-ranks-nodes-preserved-goal {𝓁}
+tree-ranks-nodes-preserved known =
+    let it = known.nodes.invariant in
+    let most = known.lanes.most in
+    let before : 0 < known.nodes.i = known.nodes-test.is in
+    let next : known.nodes.i ≡ known.i.result + 1 = omega (known.i.is) in
+    let written : known.borrow-deref_mut.new ≡ set known.nodes.rank known.i.result (most + 1) =
+        sym known.deref_mut.ensures.after ∙ known.end-value
+        ∙ ap (λ all. set all known.i.result (most + 1)) known.deref_mut.ensures.before in
+    let whole : 8 ≤ known.lanes.k = known.lanes-test.is in
+    let done = one_more {nodes = known.args.nodes.now} it.1 (omega (it.0)) known.if-most.is (rw next at it.2)
+          (rw next at it.3) (λ k node small found. known.lanes.invariant.1 k node omega found) in
+    rw written (omega (it.0), done.0, done.1, done.2)
+
+pub tree-impl-Tree-seal-invariant_of-result {𝓁} : tree-impl-Tree-seal-invariant_of-result-goal {𝓁}
+tree-impl-Tree-seal-invariant_of-result known =
+    let it = rw (known.deref-3.ensures.value, known.len-3.ensures.value, known.len-4.ensures.value)
+          at known.ranks-rank.ensures.value known.in_ok-rank.field-0 known.in_ok-rank.is in
+    let tris_end : length known.args.tris ≤ known.tris.i = omega (known.tris-test.is, known.len.ensures.value) in
+    let balls_end : length known.args.balls ≤ known.balls.i = omega (known.balls-test.is, known.len-2.ensures.value) in
+    record {
+      ranked = it.0;
+      woven = it.1;
+      tris_known = λ i pack found. known.tris.invariant.1 i pack (omega (listed known.args.tris i found)) found;
+      balls_known = λ i pack found. known.balls.invariant.1 i pack (omega (listed known.args.balls i found)) found;
+      rooted = elim known.if-root-ne4294967295.branch [
+        | inl way ↦
+            let own = (checked way.rank_of.ensures.value way.in_ok-rank_of.is).0 in
+            inr (rw (way.deref-then-root-ne4294967295.ensures.value, way.len-then-root-ne4294967295.ensures.value,
+              way.len-then-root-ne4294967295-2.ensures.value) at own)
+        | inr way ↦ inl way.if-root-ne4294967295.is
+      ];
+    }
+
+-- ---- The same of the tree over things
+
+pub upper-impl-Upper-seal-invariant_of-result {𝓁} : upper-impl-Upper-seal-invariant_of-result-goal {𝓁}
+upper-impl-Upper-seal-invariant_of-result known =
+    let it = rw (known.deref-2.ensures.value, known.len-2.ensures.value)
+          at known.ranks-rank.ensures.value known.in_ok-rank.field-0 known.in_ok-rank.is in
+    record {
+      ranked = it.0;
+      woven = it.1;
+      modelled = λ i spot found. known.spots.invariant.1 i spot
+        (omega (listed known.args.spots i found, known.spots-test.is, known.len.ensures.value)) found;
+      rooted = elim known.if-root-ne4294967295.branch [
+        | inl way ↦
+            let own = (checked way.rank_of.ensures.value way.in_ok-rank_of.is).0 in
+            inr (rw (way.deref-then-root-ne4294967295.ensures.value, way.len-then-root-ne4294967295.ensures.value)
+              at own)
+        | inr way ↦ inl way.if-root-ne4294967295.is
+      ];
+    }
+
+-- ---- Light in sixteen bits
+
+pub half-pack_size-returns-clause-finite {𝓁} : half-pack_size-returns-clause-finite-goal {𝓁}
+half-pack_size-returns-clause-finite known =
+    let below : known.args.size < 947912704 = known.if-size-ge947912704.is in
+    let power : known.power.result ≡ known.args.size / 8388608 = known.power.is in
+    omega (few_left (known.args.size % 8388608 + 8388608) (125 - known.power.result) omega omega)
+
+pub half-unpack-returns-then-size-ge1024-clause-stands {𝓁} : half-unpack-returns-then-size-ge1024-clause-stands-goal {𝓁}
+half-unpack-returns-then-size-ge1024-clause-stands known =
+    let within : known.args.half < 65536 = known.ranges.half in
+    let sign : known.sign.result ≡ known.args.half / 32768 * 2147483648 % 4294967296 = known.sign.is in
+    let size : known.size.result ≡ known.args.half % 32768 = known.size.is in
+    let large : 1024 ≤ known.size.result = known.if-size-ge1024.is in
+    let bits = known.sign.result + known.size.result * 2 ^ 13 % 2 ^ 32 + 939524096 in
+    let is : bits_of known.from_bits.result ≡ bits =
+        ap bits_of known.from_bits.ensures.value ∙ back_to_bits bits omega in
+    rw is record {
+      sign = omega;
+      large = λ _. omega;
+      nought = λ none. absurd omega;
+      small = λ _ few. absurd omega;
+    }
+
+pub half-unpack-overflow_sub-up {𝓁} : half-unpack-overflow_sub-up-goal {𝓁}
+half-unpack-overflow_sub-up known =
+    omega ((placed known.size.result known.leading_zeros.result _ known.if-size-eq0.is known.if-size-ge1024.is
+      known.leading_zeros.ensures.value refl).0)
+
+pub half-unpack-overflow_add-result-2 {𝓁} : half-unpack-overflow_add-result-2-goal {𝓁}
+half-unpack-overflow_add-result-2 known =
+    let it = placed known.size.result known.leading_zeros.result known.up.result known.if-size-eq0.is
+          known.if-size-ge1024.is known.leading_zeros.ensures.value known.up.is in
+    let within : known.args.half < 65536 = known.ranges.half in
+    let sign : known.sign.result ≡ known.args.half / 32768 * 2147483648 % 4294967296 = known.sign.is in
+    omega
+
+pub half-unpack-overflow_add-result-3 {𝓁} : half-unpack-overflow_add-result-3-goal {𝓁}
+half-unpack-overflow_add-result-3 known =
+    let it = placed known.size.result known.leading_zeros.result known.up.result known.if-size-eq0.is
+          known.if-size-ge1024.is known.leading_zeros.ensures.value known.up.is in
+    let within : known.args.half < 65536 = known.ranges.half in
+    let sign : known.sign.result ≡ known.args.half / 32768 * 2147483648 % 4294967296 = known.sign.is in
+    omega
+
+pub half-unpack-returns-clause-stands {𝓁} : half-unpack-returns-clause-stands-goal {𝓁}
+half-unpack-returns-clause-stands known =
+    let up = known.up.result in
+    let it = placed known.size.result known.leading_zeros.result up known.if-size-eq0.is
+          known.if-size-ge1024.is known.leading_zeros.ensures.value known.up.is in
+    let within : known.args.half < 65536 = known.ranges.half in
+    let sign : known.sign.result ≡ known.args.half / 32768 * 2147483648 % 4294967296 = known.sign.is in
+    let size : known.size.result ≡ known.args.half % 32768 = known.size.is in
+    let less : known.size.result < 1024 = known.if-size-ge1024.is in
+    let bits = known.sign.result + known.size.result * 2 ^ up % 2 ^ 32 + (125 - up) * 2 ^ 23 % 2 ^ 32 in
+    let is : bits_of known.from_bits-2.result ≡ bits =
+        ap bits_of known.from_bits-2.ensures.value ∙ back_to_bits bits omega in
+    rw is record {
+      sign = omega;
+      large = λ much. absurd omega;
+      nought = λ none. absurd omega;
+      small = λ _ _. rw (← size) (up, (it.1.0, it.1.1, it.1.2, it.1.3, omega));
+    }
+
+pub half-unpack-returns-then-size-ge1024-clause-finite {𝓁} : half-unpack-returns-then-size-ge1024-clause-finite-goal {𝓁}
+half-unpack-returns-then-size-ge1024-clause-finite known =
+    never_endless known.args.half _ (half-unpack-returns-then-size-ge1024-clause-stands known)
+
+pub half-unpack-returns-clause-finite {𝓁} : half-unpack-returns-clause-finite-goal {𝓁}
+half-unpack-returns-clause-finite known = never_endless known.args.half _ (half-unpack-returns-clause-stands known)
+
+pub half-again-returns {𝓁} : half-again-returns-goal {𝓁}
+half-again-returns known finite =
+    known.pack.ensures.is ∙ same_again known.args.half _ finite known.unpack.ensures.stands
+
+-- ---- The cylinder
+
+pub drum-impl-Drum-seal-pins-init {𝓁} : drum-impl-Drum-seal-pins-init-goal {𝓁}
+drum-impl-Drum-seal-pins-init known =
+    let zeros = known.vec!from_zero-last.ensures.elements in
+    (omega, record {
+      firsts = known.vec!from_zero-first.ensures.len;
+      lasts = known.vec!from_zero-last.ensures.len;
+      there = λ p a before. absurd omega;
+      ordered = λ p q a b _ before. absurd omega;
+      rested = λ p q a b _ before. absurd omega;
+      round = λ p q a b before. absurd omega;
+      since = λ p a before. absurd omega;
+      asked = λ k some_time. absurd (omega (rw zeros at some_time, noughts known.args.teeth k));
+    })
+
+pub drum-impl-Drum-seal-overflow_add-before {𝓁} : drum-impl-Drum-seal-overflow_add-before-goal {𝓁}
+drum-impl-Drum-seal-overflow_add-before known =
+    let last : get_or known.pins.last known.k.result 0 ≡ known.element-value-2.value =
+        read known.pins.last known.k.result (rw known.deref-before.ensures.value at known.element-value-2.is) in
+    let that = known.pins.invariant.1.asked known.k.result (omega (last, known.if-before-ne0.is)) in
+    omega (that, last, known.ranges-pins.now, known.ranges.rest)
+
+pub drum-impl-Drum-seal-overflow_add-start {𝓁} : drum-impl-Drum-seal-overflow_add-start-goal {𝓁}
+drum-impl-Drum-seal-overflow_add-start known = elim known.if-before-eq0.branch [
+  | inl way ↦ omega (way.start-is, known.time.is, known.ranges-at.at, known.ranges.turn)
+  | inr way ↦
+      let last : get_or known.pins.last known.k.result 0 ≡ known.element-value-2.value =
+          read known.pins.last known.k.result (rw known.deref-before.ensures.value at known.element-value-2.is) in
+      let first : get_or known.pins.first known.k.result 0 ≡ way.element-value-3.value =
+          read known.pins.first known.k.result (rw way.deref-start.ensures.value at way.element-value-3.is) in
+      let that = known.pins.invariant.1.asked known.k.result (omega (last, way.if-before-eq0.is)) in
+      omega (that, last, first, way.start-is, known.ranges-pins.now, known.ranges.turn)
+]
+
+pub drum-impl-Drum-seal-pins-preserved {𝓁} : drum-impl-Drum-seal-pins-preserved-goal {𝓁}
+drum-impl-Drum-seal-pins-preserved known =
+    let k = known.k.result in
+    let pin = known.element-value.value in
+    let tooth : k ≡ pin.tooth = known.k.is in
+    let start = known.if-before-eq0.start in
+    let own = rw known.deref-at.ensures.value at known.element-value.is in
+    let last : get_or known.pins.last k 0 ≡ known.element-value-2.value =
+        read known.pins.last k (rw known.deref-before.ensures.value at known.element-value-2.is) in
+    let asked : 0 < get_or known.pins.last k 0
+          → (get_or known.pins.last k 0 + known.args.rest ≤ pin.at + 1) × (start ≡ get_or known.pins.first k 0) =
+        λ some_time.
+          (elim known.not-then-before-ne0.branch [
+            | inl way ↦ absurd (omega (way.if-before-ne0.is, last))
+            | inr way ↦ omega (way.if-time-before.is, known.time.is, last)
+          ], elim known.if-before-eq0.branch [
+            | inl way ↦ absurd (omega (way.if-before-eq0.is, last))
+            | inr way ↦
+                way.start-is ∙ sym (read known.pins.first k
+                  (rw way.deref-start.ensures.value at way.element-value-3.is))
+          ]) in
+    let new : get_or known.pins.last k 0 ≡ 0 → start ≡ pin.at + 1 =
+        λ none. elim known.if-before-eq0.branch [
+          | inl way ↦ way.start-is ∙ known.time.is
+          | inr way ↦ absurd (omega (way.if-before-eq0.is, last))
+        ] in
+    let firsts : known.borrow-deref_mut.new ≡ set known.pins.first k start =
+        sym known.deref_mut.ensures.after ∙ known.end-value
+        ∙ ap (λ all. set all k start) known.deref_mut.ensures.before in
+    let lasts : known.borrow-deref_mut-2.new ≡ set known.pins.last k (pin.at + 1) =
+        sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+        ∙ ap (λ all. set all k known.time.result) known.deref_mut-2.ensures.before
+        ∙ ap (λ time. set known.pins.last k time) known.time.is in
+    let done = one_more_pin known.pins.invariant.1 own known.if-at-now.is known.if-at-turn.is
+          (rw tooth at known.if-k-teeth.is) (rw tooth at asked) (rw tooth at new)
+          (omega (known.if-time-start.is, known.time.is)) in
+    rw (firsts, lasts, tooth, known.i.is) (omega (known.pins-test.is, known.len.ensures.value), done)
+
+pub drum-impl-Drum-seal-invariant_of-result {𝓁} : drum-impl-Drum-seal-invariant_of-result-goal {𝓁}
+drum-impl-Drum-seal-invariant_of-result known =
+    let it = known.pins.invariant.1 in
+    let all : length known.args.pins ≤ known.pins.i = omega (known.pins-test.is, known.len.ensures.value) in
+    record {
+      there = λ i a at_i.
+        let that = it.there i a (omega (listed known.args.pins i at_i)) at_i in (that.0, that.1);
+      ordered = λ i j a b less at_i at_j.
+        it.ordered i j a b less (omega (listed known.args.pins j at_j)) at_i at_j;
+      rested = λ i j a b less at_i at_j.
+        it.rested i j a b less (omega (listed known.args.pins j at_j)) at_i at_j;
+      round = λ i j a b at_i at_j.
+        it.round i j a b (omega (listed known.args.pins i at_i)) (omega (listed known.args.pins j at_j)) at_i at_j;
+    }
+
+-- ---- Tiles
+
+pub film-impl-Grid-tile-returns-clause-first {𝓁} : film-impl-Grid-tile-returns-clause-first-goal {𝓁}
+film-impl-Grid-tile-returns-clause-first known it is =
+    let size = known.ranges.self-invariant.size in
+    let there = known.if-i-tiles.is in
+    let all = known.tiles.ensures.value in
+    let one = known.across.ensures.value in
+    let two = known.across-2.ensures.value in
+    let made = tile_is {w = known.args.self.w} {h = known.args.self.h} {i = known.args.i} omega
+          (omega only (there, all)) (rw one at known.min.ensures.value) (rw two at known.min-2.ensures.value) in
+    same_tile (rw (one, two) made) is
+
+-- ---- Light
+
+pub optics-fresnel-returns-clause-shares {𝓁} : optics-fresnel-returns-clause-shares-goal {𝓁}
+optics-fresnel-returns-clause-shares known =
+    let back = known.share_of-back.ensures.value in
+    (back, refl, less_a_share known.share_of-back.result back)
+
+-- ---- Dice
+
+pub dice-unit_of-returns {𝓁} : dice-unit_of-returns-goal {𝓁}
+dice-unit_of-returns known = thrown (known.args.x / 2 ^ 8) omega
+
+-- ---- Numbers written down in little room
+
+pub small-differ-numbers-preserved {𝓁} : small-differ-numbers-preserved-goal {𝓁}
+small-differ-numbers-preserved known =
+    let inv = known.numbers.invariant in
+    let i = known.numbers.i in
+    let next : known.i.result ≡ i + 1 = known.i.is in
+    let new = known.push.ensures.value in
+    (omega,
+      rw new (one_longer known.numbers.zs known.fold.result i inv.1) ∙ sym next,
+      λ j below. differ_on known.args.at.now known.numbers.zs known.borrow-push.new i known.args.near known.args.wide
+        known.element-at.value known.foretold-p.result known.fold.result inv.1 inv.2
+        (read known.args.at.now i known.element-at.is) known.foretold-p.ensures.value known.fold.ensures.value new j omega)
+
+pub small-gather-numbers-preserved {𝓁} : small-gather-numbers-preserved-goal {𝓁}
+small-gather-numbers-preserved known =
+    let inv = known.numbers.invariant in
+    let lent : known.deref.result.now ≡ known.numbers.at = known.deref.ensures.value in
+    let i = known.numbers.i in
+    let next : known.i.result ≡ i + 1 = known.i.is in
+    let new = known.push.ensures.value in
+    (omega,
+      rw new (one_longer known.numbers.at known.unfold.result i inv.1) ∙ sym next,
+      λ full short all. rw next (gather_on known.numbers.at known.args.zs.now full known.borrow-push.new i
+        known.args.near known.args.wide known.element-zs.value known.foretold-p.result known.unfold.result
+        omega inv.1 short all (inv.2 full short all) (read known.args.zs.now i known.element-zs.is)
+        (known.foretold-p.ensures.value ∙ ap (λ (x : List ℕ). foretold x i known.args.near known.args.wide) lent)
+        known.foretold-p.range known.unfold.ensures.value new))
+
+pub small-gather-returns {𝓁} : small-gather-returns-goal {𝓁}
+small-gather-returns known = λ full short all.
+    let inv = known.numbers.invariant in
+    all_same known.numbers.at full known.numbers.i inv.1 omega (inv.2 full short all)
+
+pub small-plain-returns-clause-few {𝓁} : small-plain-returns-clause-few-goal {𝓁}
+small-plain-returns-clause-few known =
+    let above = known.leading_zeros.ensures.value.above_one omega in
+    omega (above, few_digits (known.m.result + 1) omega omega)
+
+pub small-put-bytes-init {𝓁} : small-put-bytes-init-goal {𝓁}
+small-put-bytes-init known =
+    let given = known.requires in
+    let held = known.args.held in
+    let count = known.args.count in
+    let v = known.args.v in
+    let n = known.args.n in
+    let all : known.held.result ≡ held + v * 2 ^ count =
+        known.held.is ∙ ap (λ (x : ℕ). held + x) (shifted v n count given.2 omega) in
+    (rw (all, known.count.is) (fits held count v n given.1 given.2),
+      λ after. rw (all, known.count.is) (joined known.args.out.old held count v n after))
+
+pub small-put-bytes-preserved {𝓁} : small-put-bytes-preserved-goal {𝓁}
+small-put-bytes-preserved known =
+    let inv = known.bytes.invariant in
+    let held = known.bytes.held in
+    let count = known.bytes.count in
+    (rw (known.held-2.is, known.count-2.is) (shrunk held count inv.0 known.bytes-test.is),
+      λ after. rw (known.push.ensures.value, known.held-2.is, known.count-2.is)
+        (inv.1 after ∙ pushed known.bytes.out held count after known.bytes-test.is))
+
+pub small-write-numbers-init {𝓁} : small-write-numbers-init-goal {𝓁}
+small-write-numbers-init known =
+    (omega, omega, omega,
+      let whole_list : length known.args.zs.now - 0 ≡ length known.args.zs.now = omega in
+      rw (known.with_capacity-out.ensures.value, whole_list) (at_start _))
+
+pub small-write-numbers-preserved {𝓁} : small-write-numbers-preserved-goal {𝓁}
+small-write-numbers-preserved known =
+    let inv = known.numbers.invariant in
+    let zs = known.args.zs.now in
+    let i = known.numbers.i in
+    let z = known.z.result in
+    let k = known.plain-k.result in
+    let q = known.q.result in
+    let there : get_or zs i 0 ≡ z = read zs i known.element-zs.is ∙ sym known.z.is in
+    let less : i < length zs = omega in
+    let digits = known.plain-k.ensures.is in
+    elim known.if-q-lt20.branch [
+      | inl way ↦
+          let one = way.put-held.ensures.value in
+          let two = way.put-held-then-q-lt20.ensures.value in
+          rw (way.out-is, way.held-is, way.count-is, known.i.is)
+            (omega, two.few, two.within,
+              written zs known.args.near known.args.wide known.args.on i z k less there digits inv.3 (λ after. wrote_few k z q _ _ after known.q.is way.if-q-lt20.is (one_bit q omega) (low_part z k known.z.range)
+                one two))
+      | inr way ↦
+          let one = way.put-held-else-q-lt20.ensures.value in
+          let two = way.put-held-else-q-lt20-2.ensures.value in
+          rw (way.out-is, way.held-is, way.count-is, known.i.is)
+            (omega, two.few, two.within,
+              written zs known.args.near known.args.wide known.args.on i z k less there digits inv.3 (λ after. wrote_full k z _ after omega (one_bit 20 omega) one two))
+    ]
+
+pub small-write-returns {𝓁} : small-write-returns-goal {𝓁}
+small-write-returns known =
+    let inv = known.numbers.invariant in
+    let zs = known.args.zs.now in
+    rw known.push.ensures.value
+      (sym (at_last zs known.numbers.out known.args.near known.args.wide known.args.on (length zs) known.numbers.i
+        known.numbers.held known.numbers.count omega) ∙ inv.3)
+
+pub small-fill-overflow_add-held {𝓁} : small-fill-overflow_add-held-goal {𝓁}
+small-fill-overflow_add-held known =
+    let inv = known.bytes.invariant in
+    let word = in_a_word known.bytes.held known.bytes.count known.element-raw.value inv.1 known.ranges-raw.value
+          known.bytes-test.is in
+    omega (word.0, word.1)
+
+pub small-fill-bytes-preserved {𝓁} : small-fill-bytes-preserved-goal {𝓁}
+small-fill-bytes-preserved known =
+    let inv = known.bytes.invariant in
+    let raw = known.args.raw.now in
+    let next = known.bytes.next in
+    let held = known.bytes.held in
+    let count = known.bytes.count in
+    elim known.if-next-len.branch [
+      | inl way ↦
+          let byte = way.element-raw.value in
+          let word = in_a_word held count byte inv.1 way.ranges-raw.value known.bytes-test.is in
+          let there : next < length raw = omega in
+          rw (way.held-is, way.held.is, word.0, way.next-is, way.next.is, known.count.is)
+            (omega, fits held count byte 8 inv.1 way.ranges-raw.value, omega,
+              inv.3 ∙ one_byte raw next held count byte
+                (first_byte raw next byte there (read raw next way.element-raw.is)))
+      | inr way ↦
+          rw (way.held-is, way.next-is, known.count.is)
+            (inv.0, wider held count inv.1, omega,
+              inv.3 ∙ no_byte raw next held count (past_the_end raw next omega))
+    ]
+
+-- What the bytes say at the place where the reader is.
+word_there : (raw zs full : List ℕ) (len near wide on i next held count next' held' count' k : ℕ)
+    → i < len → AreSame i zs full → k ≡ plain zs i near wide on
+    → unread raw next held count ≡ stream full near wide on (len - i) i
+    → unread raw next held count ≡ unread raw next' held' count'
+    → unread raw next' held' count'
+      ≡ tell k (get_or full i 0) (stream full near wide on (len - (i + 1)) (i + 1))
+word_there raw zs full len near wide on i next held count next' held' count' k less same digits is filled =
+    let after = stream full near wide on (len - (i + 1)) (i + 1) in
+    sym filled ∙ is ∙ stream_next full near wide on len i less
+      ∙ ap (λ (x : ℕ). tell x (get_or full i 0) after) (sym (digits ∙ plain_same i near wide on zs full same))
+
+pub small-read-returns-then-q-gt20 {𝓁} : small-read-returns-then-q-gt20-goal {𝓁}
+small-read-returns-then-q-gt20 known = λ full short long told.
+    let inv = known.numbers.invariant in
+    let lent : known.deref.result.now ≡ known.numbers.zs = known.deref.ensures.value in
+    let digits_lent = ap (λ (x : List ℕ). plain x known.numbers.i known.args.near known.args.wide known.args.on) lent in
+    let own = inv.5 full short long told in
+    let filled = known.fill-next.ensures.value in
+    let word = word_there known.args.raw.now known.numbers.zs full known.args.len known.args.near known.args.wide
+          known.args.on known.numbers.i known.numbers.next known.numbers.held known.numbers.count
+          known.fill-next.result.0 known.fill-next.result.1 known.fill-next.result.2 known.plain-k.result
+          omega own.0 (known.plain-k.ensures.is ∙ digits_lent) own.1 filled.same in
+    elim (first_part known.fill-next.result.1 known.fill-next.result.2 _ known.trailing_zeros-q.result
+        known.plain-k.result (get_or full known.numbers.i 0) _ known.trailing_zeros-q.ensures.value filled.enough word) [
+      | inl (_, few, _) ↦ absurd (omega (few, known.if-q-gt20.is))
+      | inr (full_one, _) ↦ absurd (omega (full_one, known.if-q-gt20.is))
+    ]
+
+pub small-read-numbers-preserved {𝓁} : small-read-numbers-preserved-goal {𝓁}
+small-read-numbers-preserved known =
+    let inv = known.numbers.invariant in
+    let lent : known.deref.result.now ≡ known.numbers.zs = known.deref.ensures.value in
+    let digits_lent = ap (λ (x : List ℕ). plain x known.numbers.i known.args.near known.args.wide known.args.on) lent in
+    let filled = known.fill-next.ensures.value in
+    let i = known.numbers.i in
+    let zs = known.numbers.zs in
+    let next = known.fill-next.result.0 in
+    let held = known.fill-next.result.1 in
+    let count = known.fill-next.result.2 in
+    let t = known.trailing_zeros-q.result in
+    let k = known.plain-k.result in
+    let n = known.if-q-lt20.n in
+    let top = known.if-q-lt20-2.top in
+    let few : k ≤ 16 = known.plain-k.ensures.few in
+    let enough : 48 < count = filled.enough in
+    let short_word : t ≤ 20 = known.if-q-gt20.is in
+    let ways : ((t < 20) × (n ≡ k) × (top ≡ t * 2 ^ k % 2 ^ 64)) ⊎ ((20 ≤ t) × (n ≡ 16) × (top ≡ 0)) =
+        elim known.if-q-lt20.branch [
+          | inl one ↦ elim known.if-q-lt20-2.branch [
+            | inl two ↦ inl (one.if-q-lt20.is, one.n-is, two.top-is ∙ two.top.is)
+            | inr two ↦ absurd (omega (one.if-q-lt20.is, two.if-q-lt20-2.is))
+          ]
+          | inr one ↦ elim known.if-q-lt20-2.branch [
+            | inl two ↦ absurd (omega (one.if-q-lt20.is, two.if-q-lt20-2.is))
+            | inr two ↦ inr (one.if-q-lt20.is, one.n-is, two.top-is)
+          ]
+        ] in
+    let digits : n ≤ 16 = elim ways [
+          | inl (_, is, _) ↦ omega (is, few)
+          | inr (_, is, _) ↦ omega (is)
+        ] in
+    let low = held / 2 ^ (t + 1) in
+    let above_is : known.above.result ≡ low / 2 ^ n = known.above.is ∙ ap (λ (x : ℕ). x / 2 ^ n) known.held.is in
+    let count_is : known.count-2.result ≡ count - (t + 1) - n =
+        known.count-2.is ∙ ap (λ (x : ℕ). x - n) known.count.is in
+    let new = known.push.ensures.value in
+    rw (above_is, count_is, known.i.is) (
+      omega,
+      rw new (one_longer zs _ i inv.1),
+      filled.there,
+      lower low (count - (t + 1)) n (lower held count (t + 1) filled.within omega) omega,
+      omega (filled.most),
+      λ full short long told.
+        let own = inv.5 full short long told in
+        let word = word_there known.args.raw.now zs full known.args.len known.args.near known.args.wide known.args.on i
+              known.numbers.next known.numbers.held known.numbers.count next held count k
+              omega own.0 (known.plain-k.ensures.is ∙ digits_lent) own.1 filled.same in
+        let number = one_number held count _ t k (get_or full i 0) _ n top known.trailing_zeros-q.ensures.value enough few
+              (short i) known.fill-next.range-field-1 word ways in
+        let read_it : known.wrapping_add-z.result % 65536 ≡ get_or full i 0 =
+            ap (λ (x : ℕ). x % 65536) known.wrapping_add-z.ensures.value
+              ∙ (rw (known.above.is, known.held.is) number.0) in
+        (rw new (same_so_far i _ zs full inv.1 own.0 read_it), number.1))
+
+pub small-read-returns {𝓁} : small-read-returns-goal {𝓁}
+small-read-returns known = λ full short long told.
+    let inv = known.numbers.invariant in
+    ap some (all_same known.numbers.zs full known.numbers.i inv.1 omega (inv.5 full short long told).0)

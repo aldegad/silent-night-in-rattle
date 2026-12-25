@@ -1,0 +1,92 @@
+-- Numbers written down in little room.
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The number `back` places before place `i`, or nought if there is none.
+abbrev pub before : (list : List ℕ) (i back : ℕ) → ℕ
+before list i back = cond (leb 1 back) (cond (leb back i) (get_or list (i - back) 0) 0) 0
+
+abbrev pub between : (low high corner : ℕ) → ℕ
+between low high corner = cond (leb high corner) low (cond (leb corner low) high (low + (high - corner)))
+
+abbrev pub foretell : (left up corner : ℕ) → ℕ
+foretell left up corner = cond (ltb left up) (between left up corner) (between up left corner)
+
+-- What the ones before place `i` foretell of the number there.
+abbrev pub foretold : (at : List ℕ) (i near wide : ℕ) → ℕ
+foretold at i near wide =
+    foretell (before at i near) (before at i wide) (cond (leb near i) (before at (i - near) wide) 0)
+
+-- How far `x` is from `p`, going round at 65,536: twice that if it's above, and twice that less one if it's below.
+abbrev pub folded : (x p : ℕ) → ℕ
+folded x p =
+    cond (ltb ((x + 65536 - p) % 65536) 32768) ((x + 65536 - p) % 65536 * 2)
+      ((65535 - (x + 65536 - p) % 65536) * 2 + 1)
+
+abbrev pub unfolded : (z p : ℕ) → ℕ
+unfolded z p = (p + cond (leb (z % 2) 0) (z / 2) (65535 - z / 2)) % 65536
+
+-- All of them are numbers of sixteen bits.
+abbrev pub AreShort : (list : List ℕ) → Type 0
+AreShort list = (i : ℕ) → get_or list i 0 < 65536
+
+-- The first `i` of both are the same.
+abbrev pub AreSame : (i : ℕ) (one other : List ℕ) → Type 0
+AreSame i one other = (j : ℕ) → j < i → get_or one j 0 ≡ get_or other j 0
+
+abbrev pub AreFolded : (at : List ℕ) (near wide : ℕ) (zs : List ℕ) → Type 0
+AreFolded at near wide zs =
+    (length zs ≡ length at)
+    × ((i : ℕ) → i < length at → get_or zs i 0 ≡ folded (get_or at i 0) (foretold at i near wide))
+
+-- How many low digits of the number at place `i` are written plainly.
+abbrev pub plain : (zs : List ℕ) (i near wide on : ℕ) → ℕ
+plain zs i near wide on = log2 ((before zs i near + before zs i near + before zs i wide + before zs i on) / 4 + 1)
+
+-- A number's word, with all that comes after it on top: a nought for each 2^k in it, a one, and what remains in `k`
+-- digits. If those are twenty noughts or more: twenty, a one, and the number itself in sixteen digits.
+unfoldable pub tell : (k z after : ℕ) → ℕ
+tell k z after =
+    cond (ltb (z / 2 ^ k) 20) (2 ^ (z / 2 ^ k) + 2 ^ (z / 2 ^ k + 1) * (z % 2 ^ k + 2 ^ k * after))
+      (2 ^ 20 + 2 ^ 21 * (z + 2 ^ 16 * after))
+
+-- The words of the last `left` numbers, from place `i` on.
+unfoldable pub stream : (zs : List ℕ) (near wide on left i : ℕ) → ℕ
+stream zs near wide on zero i = 0
+stream zs near wide on (suc left) i =
+    tell (plain zs i near wide on) (get_or zs i 0) (stream zs near wide on left (suc i))
+
+-- All bytes as one number, the first ones lowest.
+unfoldable pub value : List ℕ → ℕ
+value [] = 0
+value (byte ∷ bytes) = byte + 256 * value bytes
+
+-- The bytes so far, what is held, and what will come after that.
+abbrev pub whole : (out : List ℕ) (held count after : ℕ) → ℕ
+whole out held count after = value out + 256 ^ length out * (held + 2 ^ count * after)
+
+pub record IsPut (out : List ℕ) (held count v n : ℕ) (out' : List ℕ) (held' count' : ℕ) : Type 0 where
+  pub few : count' < 8
+  pub within : held' < 2 ^ count'
+  pub same : (after : ℕ) → whole out held count (v + 2 ^ n * after) ≡ whole out' held' count' after
+
+-- What is still to be read: what is held, and the bytes from `next` on.
+abbrev pub unread : (raw : List ℕ) (next held count : ℕ) → ℕ
+unread raw next held count = held + 2 ^ count * value (drop next raw)
+
+pub record IsFilled (raw : List ℕ) (next held count next' held' count' : ℕ) : Type 0 where
+  pub there : next' ≤ length raw
+  pub within : held' < 2 ^ count'
+  pub enough : 48 < count'
+  pub most : count' ≤ 56
+  pub same : unread raw next held count ≡ unread raw next' held' count'
+
+-- The bytes tell just these numbers.
+abbrev pub Tells : (raw at : List ℕ) (near wide : ℕ) → Type 0
+Tells raw at near wide =
+    (zs : List ℕ) × (AreFolded at near wide zs × (value raw ≡ stream zs near wide (wide - near) (length at) 0))

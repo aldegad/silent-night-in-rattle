@@ -1,0 +1,203 @@
+//! Haze that lies in the valley, the glow of every lamp in it, and the beam of a headlight.
+
+use crate::{Air, Shot, Veil};
+use craft::Lamp;
+use maths::{fbm, lerp, sat, step, V3};
+use post::rows_of;
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+/// A cone of light in the haze.
+#[derive(Clone, Copy, Debug)]
+pub struct Beam {
+    pub at: V3,
+    pub way: V3,
+    /// The cosine of the cone's half angle, how far it reaches, and its strength one unit off.
+    pub cos: f32,
+    pub reach: f32,
+    pub glow: V3,
+}
+
+/// Eight lamps, as the glow about them needs them.
+struct Eight {
+    x: f32x8,
+    y: f32x8,
+    z: f32x8,
+    r2: f32x8,
+    glow: [f32x8; 3],
+}
+
+fn eights(lamps: &[Lamp], eye: V3) -> Vec<Eight> {
+    let mut all: Vec<(V3, f32, V3)> = Vec::new();
+    for l in lamps {
+        let from = l.at - eye;
+        if from.length2() > 1.0e4 || l.glow.most() <= 1e-9 {
+            continue;
+        }
+        // What it sends any one way, taken as if it sent as much every way, and of a cone its share of all ways.
+        let cone = if l.beam.0 < -1.5 { 1.0 } else { 0.5 * (1.0 - l.beam.1) };
+        let much = l.glow * if l.r > 0.0 { maths::PI * l.r * l.r * cone } else { l.area() * 0.25 };
+        if much.most() / from.length2().max(1e-6) > 1e-7 {
+            all.push((from, l.r.max(1e-4), much));
+        }
+    }
+    let mut out = Vec::with_capacity(all.len() / 8 + 1);
+    for lot in all.chunks(8) {
+        let f = |g: fn(&(V3, f32, V3)) -> f32, rest: f32| {
+            let mut a = [rest; 8];
+            for (o, l) in a.iter_mut().zip(lot) {
+                *o = g(l);
+            }
+            f32x8::from_array(a)
+        };
+        out.push(Eight {
+            x: f(|l| l.0.x, 1.0e3),
+            y: f(|l| l.0.y, 1.0e3),
+            z: f(|l| l.0.z, 1.0e3),
+            r2: f(|l| l.1 * l.1 * 1.6, 1.0),
+            glow: [f(|l| l.2.x, 0.0), f(|l| l.2.y, 0.0), f(|l| l.2.z, 0.0)],
+        });
+    }
+    out
+}
+
+/// The arc tangent, to within a two-hundredth.
+#[inline(always)]
+fn atan(x: f32x8) -> f32x8 {
+    let one = f32x8::splat(1.0);
+    let a = x.abs();
+    let big = a.simd_gt(one);
+    let z = big.select(one / a, a);
+    let r = z / (one + f32x8::splat(0.28) * z * z);
+    let r = big.select(f32x8::splat(1.570_796_4) - r, r);
+    x.simd_lt(f32x8::splat(0.0)).select(-r, r)
+}
+
+/// The light that the haze scatters towards the eye from all lamps, on the way to `far`: for each lamp the integral of
+/// one over the squared distance, which is an angle over the least distance.
+#[inline]
+fn glow(all: &[Eight], d: V3, far: f32) -> V3 {
+    let (dx, dy, dz, far) = (f32x8::splat(d.x), f32x8::splat(d.y), f32x8::splat(d.z), f32x8::splat(far.min(60.0)));
+    let mut sum = [f32x8::splat(0.0); 3];
+    for l in all {
+        let b = l.x * dx + l.y * dy + l.z * dz;
+        let h2 = (l.x * l.x + l.y * l.y + l.z * l.z - b * b).simd_max(l.r2);
+        let k = f32x8::splat(1.0) / h2.sqrt();
+        let a = (atan((far - b) * k) + atan(b * k)) * k;
+        for c in 0..3 {
+            sum[c] += l.glow[c] * a;
+        }
+    }
+    maths::v3(sum[0].reduce_sum(), sum[1].reduce_sum(), sum[2].reduce_sum())
+}
+
+/// How much haze a ray passes before `far`: it thins with height.
+#[inline]
+fn passed(air: &Air, eye: V3, d: V3, far: f32) -> f32 {
+    let far = far.min(26.0);
+    let k = 1.0 / air.thin.max(1e-3);
+    let low = (-(eye.y - air.floor) * k).max(-4.0).min(4.0);
+    let slope = d.y * k * far;
+    let mean = if slope.abs() < 1e-3 { 1.0 - 0.5 * slope } else { (1.0 - (-slope).max(-30.0).min(30.0).exp()) / slope };
+    air.haze * low.exp() * mean * far
+}
+
+/// How much of a beam's light vapour throws towards the eye. `cos` is that of the bend: haze throws light on ahead, so
+/// that a beam that comes towards the eye is the brightest, and one that is seen from behind is faint.
+pub fn onward(cos: f32) -> f32 {
+    let g = 0.32f32;
+    0.40 * (1.0 - g * g) / (1.0 + g * g - 2.0 * g * cos).powf(1.5)
+}
+
+/// The light of a beam that comes to the eye along a ray, and `odd` shifts the steps so that they don't show.
+fn along(b: &Beam, eye: V3, d: V3, far: f32, odd: f32, time: f32) -> V3 {
+    // The part of the ray that is near enough.
+    let from = eye - b.at;
+    let m = from.dot(d);
+    let h2 = from.length2() - m * m;
+    let half = (b.reach * b.reach - h2).max(0.0).sqrt();
+    let (mut t0, mut t1) = ((-m - half).max(0.0), (-m + half).min(far));
+    // The part inside the cone: where (p.w)^2 = cos^2 |p|^2, with p.w above nought.
+    let (dw, ow, c2) = (d.dot(b.way), from.dot(b.way), b.cos * b.cos);
+    let (qa, qb, qc) = (dw * dw - c2, dw * ow - c2 * m, ow * ow - c2 * from.length2());
+    let disc = qb * qb - qa * qc;
+    let inside = |t: f32| {
+        let p = from + d * t;
+        p.dot(b.way) > b.cos * p.length()
+    };
+    if disc > 0.0 && qa.abs() > 1e-9 {
+        let r = disc.sqrt();
+        let (x, y) = ((-qb - r) / qa, (-qb + r) / qa);
+        let (x, y) = (x.min(y), x.max(y));
+        if inside((x + y) * 0.5) {
+            t0 = t0.max(x);
+            t1 = t1.min(y);
+        } else if inside(y + 1.0) || inside(y + 0.01) {
+            t0 = t0.max(y);
+        } else {
+            t1 = t1.min(x);
+        }
+    } else if !inside(0.0) {
+        return V3::ZERO;
+    }
+    if t1 <= t0 {
+        return V3::ZERO;
+    }
+    let n = 20usize;
+    let dt = (t1 - t0) / n as f32;
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let p = from + d * (t0 + (i as f32 + odd) * dt);
+        let r2 = p.length2().max(1e-6);
+        let r = r2.sqrt();
+        let c = p.dot(b.way) / r;
+        // Bright along the middle, and dark towards the rim.
+        let k = sat((c - b.cos) / (1.0 - b.cos));
+        let drift = p * 5.0 + V3::all(time * 0.5);
+        let thick = 0.75 + 0.55 * fbm(drift, 2);
+        let phase = onward(-(d.dot(p) / r));
+        sum += k * k * thick * phase / (r2 + 0.0016) * step(b.reach, b.reach * 0.4, r);
+    }
+    b.glow * (sum * dt)
+}
+
+pub fn veil(shot: &Shot, air: &Air, lamps: &[Lamp]) -> Vec<Veil> {
+    if air.haze <= 0.0 && air.mist <= 0.0 && air.beams.is_empty() {
+        return vec![Veil::NONE; shot.width * shot.height];
+    }
+    let c = shot.camera();
+    let all = if air.mist > 0.0 { eights(lamps, c.eye) } else { Vec::new() };
+    let time = shot.frame as f32 / 30.0;
+    let w = shot.width;
+    rows_of(Veil::NONE, w, shot.height, shot.threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let (d, _, _) = shot.way(c, x, y);
+            let far = shot.far[y * w + x];
+            if air.haze > 0.0 {
+                let t = (-passed(air, c.eye, d, far)).exp();
+                let to = sat(d.dot(air.moon));
+                let own = air.sky * 1.0 + air.moonlight * (0.020 + 0.10 * to.powi(4) + 0.35 * to.powi(40));
+                // The sky's own light has come through the haze already.
+                let k = (1.0 - t) * if far > crate::fleck::SKY { 0.5 } else { 1.0 };
+                *o = Veil { through: 1.0 - k, own: own * k };
+            }
+            if air.mist > 0.0 {
+                o.own += glow(&all, d, far) * air.mist;
+            }
+            for b in &air.beams {
+                // Interleaved gradient noise, the same in every picture.
+                let odd = (52.982_918 * ((0.067_110_56 * x as f32 + 0.005_837_15 * y as f32) % 1.0)) % 1.0;
+                o.own += along(b, c.eye, d, far, odd, time);
+            }
+        }
+    })
+}
+
+/// How brightly a beam lights a spot, without what stands in its way.
+pub fn lights(b: &Beam, p: V3) -> f32 {
+    let q = p - b.at;
+    let r2 = q.length2().max(1e-6);
+    let c = q.dot(b.way) / r2.sqrt();
+    let k = sat((c - b.cos) / (1.0 - b.cos));
+    lerp(0.0, 1.0, k * k) / (r2 + 0.01)
+}

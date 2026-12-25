@@ -1,0 +1,88 @@
+//! A thin lens.
+
+use maths::{hash2, sat, turn, unit_of, v3, Frame, V3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub eye: V3,
+    /// Right, up, and the way that it looks.
+    pub f: Frame,
+    /// Half the height of the picture, one unit ahead.
+    pub tall: f32,
+    pub aspect: f32,
+    /// How far ahead things are sharp, and the radius of the lens.
+    pub focus: f32,
+    pub lens: f32,
+}
+
+/// How far the lens's barrel cuts into the opening at the corners of the picture, which makes discs there into eyes.
+const BARREL: f32 = 0.30;
+
+impl Camera {
+    /// `angle` is the picture's height in degrees, and `roll` leans the lens to its right.
+    pub fn new(eye: V3, to: V3, roll: f32, angle: f32, aspect: f32, focus: f32, lens: f32) -> Camera {
+        let ahead = (to - eye).unit();
+        let up = if ahead.y.abs() > 0.9995 { v3(0.0, 0.0, -ahead.y.signum()) } else { V3::UP };
+        let right = ahead.cross(up).unit();
+        let over = right.cross(ahead);
+        let (s, c) = (roll.sin(), roll.cos());
+        let f = Frame { s: right * c - over * s, t: over * c + right * s, n: ahead };
+        Camera { eye, f, tall: (angle.to_radians() * 0.5).tan(), aspect, focus, lens }
+    }
+
+    /// The point in the plane of focus that a place in the picture shows. The place goes from -1 to 1 each way.
+    #[inline(always)]
+    pub fn sharp(&self, x: f32, y: f32) -> V3 {
+        v3(x * self.tall * self.aspect * self.focus, y * self.tall * self.focus, self.focus)
+    }
+
+    /// The share of the light that a spot on the lens lets through towards a place in the picture: none if the barrel
+    /// is in its way. `edge` is how soft the barrel's edge is.
+    #[inline(always)]
+    pub fn barrel(&self, x: f32, y: f32, ux: f32, uy: f32, edge: f32) -> f32 {
+        let (cx, cy) = (-BARREL * x * self.aspect * 0.56 * self.lens, -BARREL * y * 0.56 * self.lens);
+        let rho = ((ux - cx) * (ux - cx) + (uy - cy) * (uy - cy)).sqrt();
+        sat((self.lens - rho) / edge + 0.5)
+    }
+
+    #[inline]
+    pub fn ray(&self, x: f32, y: f32, u: (f32, f32)) -> (V3, V3) {
+        let mut u = u;
+        let mut from = V3::ZERO;
+        for k in 0..12u32 {
+            let (s, c) = turn(u.0);
+            let r = self.lens * u.1.sqrt();
+            from = v3(r * c, r * s, 0.0);
+            if self.barrel(x, y, from.x, from.y, 1e-9) > 0.5 {
+                break;
+            }
+            // Behind the barrel: another spot, by a hash of this one.
+            let h = hash2((u.0 * 8_388_608.0) as u32, (u.1 * 8_388_608.0) as u32 ^ k);
+            u = (unit_of(h), unit_of(hash2(h, 0x51ed)));
+        }
+        (self.eye + self.f.out(from), self.f.out(self.sharp(x, y) - from).unit())
+    }
+
+    /// Where a point of the scene is, seen from the lens: to the right, up, and ahead.
+    #[inline(always)]
+    pub fn view(&self, p: V3) -> V3 {
+        self.f.local(p - self.eye)
+    }
+
+    /// The pixel that shows a point, by its middle, if the point is ahead. `(0.5, 0.5)` is the middle of the first.
+    #[inline(always)]
+    pub fn pixel(&self, p: V3, w: usize, h: usize) -> Option<(f32, f32)> {
+        let v = self.view(p);
+        if v.z <= 1e-6 {
+            return None;
+        }
+        let k = 1.0 / (v.z * self.tall);
+        Some(((v.x * k / self.aspect + 1.0) * 0.5 * w as f32, (1.0 - v.y * k) * 0.5 * h as f32))
+    }
+
+    /// How many pixels wide a point is blurred that lies `far` ahead, in a picture of `height` pixels.
+    #[inline]
+    pub fn blur(&self, far: f32, height: usize) -> f32 {
+        2.0 * self.lens * (1.0 / self.focus - 1.0 / far.max(1e-6)).abs() * height as f32 / (2.0 * self.tall)
+    }
+}

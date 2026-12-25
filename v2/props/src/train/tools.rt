@@ -1,0 +1,682 @@
+//! The smith's shop: what the train and its railway are put together from. Edges are broken, as on all real things, and
+//! the broad faces keep their own normals, so that a narrow bevel catches the light as a round one would.
+
+use crate::cabin::{pillow, Spot};
+pub use craft::kinds::{role, BERRY, BOARD, BRASS, BULB, CLOTH, COPPER, EMBER, FELT, GLASS, GOLD, GRAVEL, ICICLE, IRON, LAMP, LEATHER, LOG_END, NEEDLE, PAINT, PANE, PAPER, RAIL, RIBBON, RUBY, SLEEPER, SNOW, STEEL};
+use craft::mesh::{smooth_path, Mesh, Stuff, CAPPED, PIPE, SHEET};
+use craft::Lamp;
+use maths::{lerp, noise3, sat, step, v3, Dice, Frame, Pose, PI, TAU, V3};
+
+/// Kinds of stuff that only the railway has. `look` knows them by the same numbers.
+/// Enamel on which no snow lies by itself, as it may turn: the colour is `tag & 15`, and `tag >> 4` how far the road
+/// has got to it.
+pub const ENAMEL: u16 = 80;
+/// Bright steel in a film of oil. An odd tag is drawn along z, an even one along x.
+pub const OILED: u16 = 81;
+/// A carriage's window, by its lamp.
+pub const SALOON: u16 = 82;
+/// Lumps of coal, with snow on what looks up.
+pub const COALS: u16 = 83;
+/// Dressed stone in courses. The first and second number are measured along and up it.
+pub const ASHLAR: u16 = 84;
+/// Snow that has been blown and pressed hard.
+pub const CRUST: u16 = 85;
+/// Metal that is polished every morning: 0 is brass, and 1 copper.
+pub const SHINE: u16 = 86;
+
+pub const X: V3 = v3(1.0, 0.0, 0.0);
+pub const Y: V3 = v3(0.0, 1.0, 0.0);
+pub const Z: V3 = v3(0.0, 0.0, 1.0);
+
+/// Directions as they are.
+pub const FLAT: Frame = Frame { s: X, t: Y, n: Z };
+
+/// About z, with x and y as they are.
+pub const AHEAD: Frame = FLAT;
+/// Outlines in the plane of z and y.
+pub const SIDE: Frame = Frame { s: Z, t: Y, n: v3(-1.0, 0.0, 0.0) };
+/// Plates and rods that lie along z and are thick along x.
+pub const ROD: Frame = Frame { s: Y, t: Z, n: X };
+
+pub const fn stuff(kind: u16, tag: u16) -> Stuff {
+    Stuff { kind, tag }
+}
+
+/// The colours of the train: its enamels as they leave the shop, and as the road has them.
+pub const GREEN: Stuff = stuff(ENAMEL, 2);
+pub const RED: Stuff = stuff(ENAMEL, 1 + 16);
+pub const BLACK: Stuff = stuff(ENAMEL, 16);
+pub const LINING: Stuff = stuff(ENAMEL, 3);
+pub const LEAF: Stuff = stuff(ENAMEL, 7);
+/// Black that the fire has dulled.
+pub const SOOT: Stuff = stuff(IRON, 0);
+pub const BRIGHT: Stuff = stuff(SHINE, 0);
+pub const PIPES: Stuff = stuff(SHINE, 1);
+pub const BUSH: Stuff = stuff(BRASS, 1);
+/// Steel drawn along z, turned about x, and turned about z.
+pub const LONG: Stuff = stuff(OILED, 1);
+pub const TURNED: Stuff = stuff(OILED, 2);
+pub const ROUND: Stuff = stuff(OILED, 3);
+
+/// The frame that looks along `n`, with `up` as near to its `t` as can be.
+pub fn facing(n: V3, up: V3) -> Frame {
+    let n = n.unit();
+    let s = up.cross(n);
+    let s = if s.length2() < 1e-9 { Frame::about(n).s } else { s.unit() };
+    Frame { s, t: n.cross(s), n }
+}
+
+pub fn spot(at: V3, n: V3, up: V3) -> Spot {
+    Spot { at, f: facing(n, up) }
+}
+
+/// Cuts the corners of a line of points `(x, y, round)`: each is replaced by a bend that starts `round` before it.
+pub fn bend(points: &[(f32, f32, f32)], closed: bool, steps: usize) -> Vec<(f32, f32)> {
+    let n = points.len();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (x, y, r) = points[i];
+        if r <= 0.0 || (!closed && (i == 0 || i + 1 == n)) {
+            out.push((x, y));
+            continue;
+        }
+        let (a, b) = (points[(i + n - 1) % n], points[(i + 1) % n]);
+        let (la, lb) = (((a.0 - x) * (a.0 - x) + (a.1 - y) * (a.1 - y)).sqrt(), ((b.0 - x) * (b.0 - x) + (b.1 - y) * (b.1 - y)).sqrt());
+        let r = r.min(la * 0.49).min(lb * 0.49);
+        let p = (x + (a.0 - x) * r / la.max(1e-9), y + (a.1 - y) * r / la.max(1e-9));
+        let q = (x + (b.0 - x) * r / lb.max(1e-9), y + (b.1 - y) * r / lb.max(1e-9));
+        for k in 0..=steps {
+            let t = k as f32 / steps as f32;
+            let (u, w) = (1.0 - t, t);
+            out.push((u * u * p.0 + 2.0 * u * w * x + w * w * q.0, u * u * p.1 + 2.0 * u * w * y + w * w * q.1));
+        }
+    }
+    out
+}
+
+/// A strip of cells through rows of points that are given one by one, with normals weighed by the faces' size.
+/// `row(j, i)` for `j` up to `nv` and `i` up to `nu`.
+pub fn grid(m: &mut Mesh, nu: usize, nv: usize, around: bool, stuff: Stuff, point: impl Fn(usize, usize) -> V3) {
+    let seams = if around { PIPE } else { SHEET };
+    m.sheet(nu, nv, seams, stuff, |u, v| point((v * nv as f32 + 0.5) as usize, (u * nu as f32 + 0.5) as usize));
+}
+
+/// Turned on a lathe about the way `f.n` through `at`: the profile's points are `(along, radius, round)`.
+pub fn lathe(m: &mut Mesh, at: V3, f: &Frame, profile: &[(f32, f32, f32)], sides: usize, stuff: Stuff) {
+    let line = bend(profile, false, 3);
+    grid(m, sides, line.len() - 1, true, stuff, |j, i| {
+        let a = i as f32 / sides as f32 * TAU;
+        let (along, r) = line[j];
+        at + f.n * along + (f.s * a.cos() + f.t * a.sin()) * r
+    });
+}
+
+/// A round rod from one point to another with broken edges.
+pub fn rod(m: &mut Mesh, a: V3, b: V3, r: f32, sides: usize, stuff: Stuff) {
+    let d = b - a;
+    let long = d.length();
+    let e = r * 0.35;
+    lathe(m, a, &Frame::about(d * (1.0 / long.max(1e-9))), &[(0.0, 0.0, 0.0), (0.0, r, e), (long, r, e), (long, 0.0, 0.0)], sides, stuff);
+}
+
+/// A pipe through points that bends smoothly.
+pub fn tube(m: &mut Mesh, points: &[V3], per: usize, r: f32, sides: usize, stuff: Stuff) {
+    m.pipe(&smooth_path(points, per), sides, CAPPED, stuff, |_, _| r);
+}
+
+/// A box with broken edges, of four and forty triangles.
+pub fn brick(m: &mut Mesh, at: V3, f: &Frame, half: V3, bevel: f32, stuff: Stuff) {
+    warped(m, at, f, half, bevel, stuff, |p| p);
+}
+
+/// The same, with its points moved by `g`.
+pub fn warped(m: &mut Mesh, at: V3, f: &Frame, half: V3, bevel: f32, stuff: Stuff, g: impl Fn(V3) -> V3) {
+    let b = bevel.min(half.least() * 0.95);
+    let first = m.at.len() as u32;
+    let sign = |k: u32, axis: u32| if k >> axis & 1 == 0 { -1.0f32 } else { 1.0 };
+    for k in 0..8u32 {
+        for axis in 0..3u32 {
+            let cut = |a: u32, h: f32| sign(k, a) * if a == axis { h } else { h - b };
+            let q = v3(cut(0, half.x), cut(1, half.y), cut(2, half.z));
+            let n = match axis {
+                0 => X,
+                1 => Y,
+                _ => Z,
+            } * sign(k, axis);
+            let (u, v) = (q.part((axis as usize + 1) % 3), q.part((axis as usize + 2) % 3));
+            m.vertex(at + f.out(g(q)), f.out(n), u, v);
+        }
+    }
+    let id = |k: u32, axis: u32| first + k * 3 + axis;
+    let mut quad = |a: u32, b: u32, c: u32, d: u32| {
+        m.face(a, b, c, stuff);
+        m.face(a, c, d, stuff);
+    };
+    for axis in 0..3u32 {
+        let (p, q) = (1u32 << ((axis + 1) % 3), 1u32 << ((axis + 2) % 3));
+        let a = 1u32 << axis;
+        for side in 0..2u32 {
+            let k = side * a;
+            quad(id(k, axis), id(k | p, axis), id(k | p | q, axis), id(k | q, axis));
+        }
+        let (e, g) = ((axis + 1) % 3, (axis + 2) % 3);
+        for k in [0, p, q, p | q] {
+            quad(id(k, e), id(k | a, e), id(k | a, g), id(k, g));
+        }
+    }
+    for k in 0..8u32 {
+        m.face(id(k, 0), id(k, 1), id(k, 2), stuff);
+    }
+}
+
+/// A square bar from one point to another. `up` is the way that `tall` is measured.
+pub fn bar(m: &mut Mesh, a: V3, b: V3, up: V3, wide: f32, tall: f32, stuff: Stuff) {
+    let d = b - a;
+    let f = facing(d, up);
+    brick(m, (a + b) * 0.5, &f, v3(wide, tall, d.length() * 0.5), wide.min(tall) * 0.35, stuff);
+}
+
+/// Half a ball on a surface: a rivet's head.
+pub fn rivet(m: &mut Mesh, at: V3, n: V3, r: f32, stuff: Stuff) {
+    m.ball(at - n * (r * 0.42), r, stuff);
+}
+
+pub fn rivets(m: &mut Mesh, a: V3, b: V3, n: V3, count: usize, r: f32, stuff: Stuff) {
+    for i in 0..count {
+        rivet(m, a.lerp(b, i as f32 / (count.max(2) - 1) as f32), n, r, stuff);
+    }
+}
+
+/// A nut of six sides on its bolt, which stands out of it.
+pub fn nut(m: &mut Mesh, at: V3, n: V3, r: f32, turn: f32, stuff: Stuff) {
+    let f = Frame::about(n);
+    let tall = r * 1.05;
+    let ring = |a: f32| f.s * a.cos() + f.t * a.sin();
+    let c = m.vertex(at + n * tall, n, 0.0, 0.0);
+    for i in 0..6 {
+        let (a, b) = (turn + i as f32 / 6.0 * TAU, turn + (i + 1) as f32 / 6.0 * TAU);
+        let out = ring((a + b) * 0.5);
+        let (ra, rb) = (ring(a) * r, ring(b) * r);
+        let p = m.vertex(at + ra, out, 0.0, 0.0);
+        let q = m.vertex(at + rb, out, 0.0, 0.0);
+        let s = m.vertex(at + rb + n * (tall * 0.86), out, 0.0, 0.0);
+        let t = m.vertex(at + ra + n * (tall * 0.86), out, 0.0, 0.0);
+        let u = m.vertex(at + ra * 0.88 + n * tall, n, 0.0, 0.0);
+        let v = m.vertex(at + rb * 0.88 + n * tall, n, 0.0, 0.0);
+        for t in [[p, q, s], [p, s, t], [t, s, v], [t, v, u], [c, u, v]] {
+            m.face(t[0], t[1], t[2], stuff);
+        }
+    }
+    m.ball(at + n * (tall * 0.98), r * 0.46, stuff);
+}
+
+/// Twice the area of the triangle, more than nothing if its corners run against the clock.
+fn turnings(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Cuts a polygon, whose points run against the clock, into triangles, ear by ear. `ring` names its corners, and two of
+/// them may be at one place, where a cut leads to a hole.
+fn ears(points: &[(f32, f32)], ring: &[usize]) -> Vec<[usize; 3]> {
+    let mut left: Vec<usize> = ring.to_vec();
+    let mut out = Vec::new();
+    let same = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).abs() + (p.1 - q.1).abs() < 1e-9;
+    while left.len() > 3 {
+        let n = left.len();
+        let mut best = (0usize, -1.0f32);
+        for i in 0..n {
+            let (pa, pb, pc) = (points[left[(i + n - 1) % n]], points[left[i]], points[left[(i + 1) % n]]);
+            let area = turnings(pa, pb, pc);
+            if area <= 0.0 {
+                // A point on a straight line makes no ear of its own, but may go.
+                if area > -1e-14 && best.1 < 0.0 {
+                    best = (i, 0.0);
+                }
+                continue;
+            }
+            let free = left.iter().all(|k| {
+                let p = points[*k];
+                same(p, pa) || same(p, pb) || same(p, pc) || turnings(pa, pb, p) < 0.0 || turnings(pb, pc, p) < 0.0 || turnings(pc, pa, p) < 0.0
+            });
+            if free {
+                // The best ear is the roundest.
+                let side = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1);
+                let good = area / (side(pa, pb) + side(pb, pc) + side(pc, pa)).max(1e-20);
+                if good > best.1 {
+                    best = (i, good);
+                }
+            }
+        }
+        let i = best.0;
+        out.push([left[(i + n - 1) % n], left[i], left[(i + 1) % n]]);
+        left.remove(i);
+    }
+    if left.len() == 3 {
+        out.push([left[0], left[1], left[2]]);
+    }
+    out
+}
+
+/// A plate cut to an outline in its own plane, `half` thick to either side, with broken edges.
+pub fn plate(m: &mut Mesh, at: V3, f: &Frame, outline: &[(f32, f32)], half: f32, bevel: f32, stuff: Stuff) {
+    pierced(m, at, f, outline, &[], half, bevel, stuff);
+}
+
+/// The same with holes in it.
+pub fn pierced(m: &mut Mesh, at: V3, f: &Frame, outline: &[(f32, f32)], holes: &[Vec<(f32, f32)>], half: f32, bevel: f32, stuff: Stuff) {
+    let bevel = bevel.min(half * 0.9);
+    let p = |q: (f32, f32), z: f32| at + f.s * q.0 + f.t * q.1 + f.n * z;
+    // The points of all rims, moved in by the bevel, and the ring that goes round them all by way of cuts.
+    let mut inner: Vec<(f32, f32)> = Vec::new();
+    let mut ring: Vec<usize> = Vec::new();
+    for h in 0..=holes.len() {
+        let mut line: Vec<(f32, f32)> = if h == 0 { outline.to_vec() } else { holes[h - 1].clone() };
+        let n = line.len();
+        let area: f32 = (0..n).map(|i| line[i].0 * line[(i + 1) % n].1 - line[(i + 1) % n].0 * line[i].1).sum();
+        // The rim runs against the clock and holes with it, so that the plate is always on the left.
+        if (area < 0.0) == (h == 0) {
+            line.reverse();
+        }
+        let first = inner.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b, c) = (line[(i + n - 1) % n], line[i], line[(i + 1) % n]);
+            let way = |p: (f32, f32), q: (f32, f32)| {
+                let (x, y) = (q.0 - p.0, q.1 - p.1);
+                let l = (x * x + y * y).sqrt().max(1e-9);
+                (y / l, -x / l)
+            };
+            let (p, q) = (way(a, b), way(b, c));
+            let (x, y) = (p.0 + q.0, p.1 + q.1);
+            let l = (x * x + y * y).sqrt().max(1e-6);
+            let k = (2.0 / l).min(2.2);
+            out.push((x / l, y / l));
+            inner.push((b.0 - x / l * bevel * k, b.1 - y / l * bevel * k));
+        }
+        // The rim's side, with its corners sharp where the outline turns by much.
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (a, b) = (line[i], line[j]);
+            let (x, y) = (b.0 - a.0, b.1 - a.1);
+            let l = (x * x + y * y).sqrt();
+            if l < 1e-9 {
+                continue;
+            }
+            let flat = (y / l, -x / l);
+            let normal = |o: (f32, f32)| {
+                let k = if o.0 * flat.0 + o.1 * flat.1 > 0.92 { o } else { flat };
+                f.s * k.0 + f.t * k.1
+            };
+            let (na, nb) = (normal(out[i]), normal(out[j]));
+            let z = half - bevel;
+            let (ia, ib) = (inner[first + i], inner[first + j]);
+            let v = [
+                m.vertex(p(ia, half), f.n, 0.0, 0.0),
+                m.vertex(p(ib, half), f.n, 0.0, 0.0),
+                m.vertex(p(a, z), na, 0.0, 0.0),
+                m.vertex(p(b, z), nb, 0.0, 0.0),
+                m.vertex(p(a, -z), na, 0.0, 0.0),
+                m.vertex(p(b, -z), nb, 0.0, 0.0),
+                m.vertex(p(ia, -half), -f.n, 0.0, 0.0),
+                m.vertex(p(ib, -half), -f.n, 0.0, 0.0),
+            ];
+            for k in [0usize, 2, 4] {
+                m.face(v[k], v[k + 2], v[k + 3], stuff);
+                m.face(v[k], v[k + 3], v[k + 1], stuff);
+            }
+        }
+        if h == 0 {
+            ring = (0..n).collect();
+        } else {
+            // A cut to the hole from the nearest corner.
+            let mut best = (0usize, 0usize, f32::MAX);
+            for (i, a) in ring.iter().enumerate() {
+                for b in first..first + n {
+                    let (x, y) = (inner[*a].0 - inner[b].0, inner[*a].1 - inner[b].1);
+                    if x * x + y * y < best.2 {
+                        best = (i, b, x * x + y * y);
+                    }
+                }
+            }
+            let mut next: Vec<usize> = ring[..=best.0].to_vec();
+            next.extend((0..=n).map(|k| first + (best.1 - first + k) % n));
+            next.extend_from_slice(&ring[best.0..]);
+            ring = next;
+        }
+    }
+    let cut = ears(&inner, &ring);
+    for side in [1.0f32, -1.0] {
+        let first = m.at.len() as u32;
+        for q in &inner {
+            m.vertex(p(*q, side * half), f.n * side, q.0, q.1);
+        }
+        for t in &cut {
+            m.face(first + t[0] as u32, first + t[1] as u32, first + t[2] as u32, stuff);
+        }
+    }
+}
+
+/// The outline of a box with round corners about `(x, y)`.
+pub fn oblong(x: f32, y: f32, w: f32, h: f32, round: f32, steps: usize) -> Vec<(f32, f32)> {
+    bend(&[(x - w, y - h, round), (x + w, y - h, round), (x + w, y + h, round), (x - w, y + h, round)], true, steps)
+}
+
+/// The outline about two circles, from the one at `(0, 0)` to the other at `(0, far)`: a link, or an arm.
+pub fn link(ra: f32, rb: f32, far: f32, steps: usize) -> Vec<(f32, f32)> {
+    // Where a line touches both.
+    let lean = ((ra - rb) / far).asin();
+    let mut out = Vec::new();
+    for k in 0..=steps {
+        let a = lerp(PI - lean, TAU + lean, k as f32 / steps as f32);
+        out.push((ra * a.cos(), ra * a.sin()));
+    }
+    for k in 0..=steps {
+        let a = lerp(lean, PI - lean, k as f32 / steps as f32);
+        out.push((rb * a.cos(), far + rb * a.sin()));
+    }
+    out
+}
+
+/// A painted line on a flat face: a band `wide` to either side of the points, just off the surface.
+pub fn line(m: &mut Mesh, s: &Spot, points: &[(f32, f32)], closed: bool, wide: f32, stuff: Stuff) {
+    let n = points.len();
+    let first = m.at.len() as u32;
+    for i in 0..n {
+        let a = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { points[0] };
+        let c = if i + 1 < n { points[i + 1] } else if closed { points[0] } else { points[n - 1] };
+        let b = points[i];
+        let way = |p: (f32, f32), q: (f32, f32)| {
+            let (x, y) = (q.0 - p.0, q.1 - p.1);
+            let l = (x * x + y * y).sqrt();
+            if l < 1e-9 { (0.0, 0.0) } else { (y / l, -x / l) }
+        };
+        let (p, q) = (way(a, b), way(b, c));
+        let (x, y) = (p.0 + q.0, p.1 + q.1);
+        let l = (x * x + y * y).sqrt().max(1e-6);
+        let k = (if p == (0.0, 0.0) || q == (0.0, 0.0) { 1.0 / l } else { 2.0 / (l * l) }).min(2.4);
+        let (x, y) = (x * k * wide, y * k * wide);
+        m.vertex(s.p(b.0 + x, b.1 + y, 0.0), s.f.n, 0.0, 0.0);
+        m.vertex(s.p(b.0 - x, b.1 - y, 0.0), s.f.n, 0.0, 0.0);
+    }
+    let count = if closed { n } else { n - 1 };
+    for i in 0..count as u32 {
+        let j = (i + 1) % n as u32;
+        let (a, b, c, d) = (first + i * 2, first + i * 2 + 1, first + j * 2, first + j * 2 + 1);
+        m.face(a, b, d, stuff);
+        m.face(a, d, c, stuff);
+    }
+}
+
+/// Raised letters on a face, `size` tall and `wide` to either side of their strokes, about the spot's middle.
+pub fn words(m: &mut Mesh, s: &Spot, text: &str, size: f32, wide: f32, tall: f32, stuff: Stuff) -> f32 {
+    let (strokes, long) = letters::set(text, size, 0.22);
+    let (x0, y0) = (-long * 0.5, -size * 0.5);
+    let mut run: Vec<(f32, f32)> = Vec::new();
+    let mut runs = Vec::new();
+    for k in &strokes {
+        let (a, b) = ((x0 + k[0], y0 + k[1]), (x0 + k[2], y0 + k[3]));
+        if let Some(e) = run.last() {
+            // Where it turns back sharply a stroke starts anew, so that it keeps its width into the corner.
+            let sharp = run.len() > 1 && {
+                let o = run[run.len() - 2];
+                let ((x, y), (p, q)) = ((e.0 - o.0, e.1 - o.1), (b.0 - a.0, b.1 - a.1));
+                x * p + y * q < 0.25 * ((x * x + y * y) * (p * p + q * q)).sqrt()
+            };
+            if (e.0 - a.0).abs() + (e.1 - a.1).abs() > 1e-6 || sharp {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        if run.is_empty() {
+            run.push(a);
+        }
+        run.push(b);
+    }
+    runs.push(run);
+    for r in &runs {
+        ridge(m, s, r, wide, tall, stuff);
+    }
+    long
+}
+
+/// A flat ridge along points on a face: a stroke of a cast letter, or a beading.
+pub fn ridge(m: &mut Mesh, s: &Spot, points: &[(f32, f32)], wide: f32, tall: f32, stuff: Stuff) {
+    let n = points.len();
+    if n < 2 {
+        return;
+    }
+    let closed = n > 3 && (points[0].0 - points[n - 1].0).abs() + (points[0].1 - points[n - 1].1).abs() < 1e-6;
+    let first = m.at.len() as u32;
+    for i in 0..n {
+        let a = if i > 0 { points[i - 1] } else if closed { points[n - 2] } else { points[0] };
+        let c = if i + 1 < n { points[i + 1] } else if closed { points[1] } else { points[n - 1] };
+        let b = points[i];
+        let way = |p: (f32, f32), q: (f32, f32)| {
+            let (x, y) = (q.0 - p.0, q.1 - p.1);
+            let l = (x * x + y * y).sqrt();
+            if l < 1e-9 { (0.0, 0.0) } else { (y / l, -x / l) }
+        };
+        let (p, q) = (way(a, b), way(b, c));
+        let (x, y) = (p.0 + q.0, p.1 + q.1);
+        let l = (x * x + y * y).sqrt().max(1e-6);
+        let ends = p == (0.0, 0.0) || q == (0.0, 0.0);
+        let k = if ends { 1.0 / l } else { 2.0 / (l * l) }.min(1.9);
+        // An open end goes on for the width of the stroke.
+        let past = if !ends { (0.0, 0.0) } else if i == 0 { (q.1 * wide, -q.0 * wide) } else { (-p.1 * wide, p.0 * wide) };
+        let (x, y) = (x * k, y * k);
+        let b = (b.0 + past.0, b.1 + past.1);
+        let side = (s.f.s * x + s.f.t * y).unit();
+        let put = |m: &mut Mesh, w: f32, h: f32, n: V3| m.vertex(s.p(b.0 + x * w, b.1 + y * w, h), n, 0.0, 0.0);
+        put(m, wide * 1.05, 0.0, side);
+        put(m, wide, tall * 0.72, side);
+        put(m, wide * 0.72, tall, s.f.n);
+        put(m, -wide * 0.72, tall, s.f.n);
+        put(m, -wide, tall * 0.72, -side);
+        put(m, -wide * 1.05, 0.0, -side);
+    }
+    for i in 0..n as u32 - 1 {
+        for k in 0..5u32 {
+            let a = first + i * 6 + k;
+            m.face(a, a + 6, a + 7, stuff);
+            m.face(a, a + 7, a + 1, stuff);
+        }
+    }
+    if !closed {
+        for a in [first, first + (n as u32 - 1) * 6] {
+            for t in [[0, 1, 4], [0, 4, 5], [1, 2, 3], [1, 3, 4]] {
+                m.face(a + t[0], a + t[1], a + t[2], stuff);
+            }
+        }
+    }
+}
+
+/// An icicle that hangs from `at` along `d`.
+pub fn icicle(m: &mut Mesh, at: V3, d: V3, long: f32, seed: f32) {
+    let path: Vec<V3> = (0..=7).map(|i| at + d * (long * (i as f32 / 7.0).powf(0.85)) + v3(0.02 * noise3(v3(seed, i as f32 * 0.5, 0.0)), 0.0, 0.02 * noise3(v3(seed, i as f32 * 0.5, 4.0))) * long).collect();
+    let r = 0.0007 + long * 0.052;
+    m.pipe(&path, 8, CAPPED, stuff(ICICLE, 0), |v, _| {
+        r * (1.0 - v).powf(0.75) * (1.0 + 0.20 * noise3(v3(v * 7.0, seed, 0.0))) * (0.5 + 0.5 * step(0.0, 0.1, v))
+    });
+}
+
+/// Icicles along a line, long and short as they grow.
+pub fn fringe(m: &mut Mesh, a: V3, b: V3, count: usize, long: f32, dice: &mut Dice) {
+    for i in 0..count {
+        let t = (i as f32 + dice.unit()) / count as f32;
+        let k = dice.unit();
+        let l = long * (0.16 + 0.84 * k * k * k) * (0.55 + 0.45 * noise3(v3(t * 5.0 + a.x * 31.0, a.z * 17.0, 2.0)).abs() * 2.0).min(1.2);
+        icicle(m, a.lerp(b, t), v3(dice.off(0.03), -1.0, dice.off(0.03)).unit(), l, dice.unit() * 50.0);
+    }
+}
+
+/// A broken stone or a piece of coal: twenty flat faces.
+pub fn nugget(m: &mut Mesh, at: V3, half: V3, dice: &mut Dice, stuff: Stuff) {
+    let g = 1.618_034f32;
+    let mut c = Vec::with_capacity(12);
+    let twist = Frame::about(v3(dice.off(1.0), dice.off(1.0), dice.off(1.0) + 0.001).unit());
+    for (x, y, z) in [
+        (-1.0, g, 0.0), (1.0, g, 0.0), (-1.0, -g, 0.0), (1.0, -g, 0.0), (0.0, -1.0, g), (0.0, 1.0, g),
+        (0.0, -1.0, -g), (0.0, 1.0, -g), (g, 0.0, -1.0), (g, 0.0, 1.0), (-g, 0.0, -1.0), (-g, 0.0, 1.0),
+    ] {
+        let d = v3(x, y, z) * (0.5257 * dice.between(0.72, 1.12));
+        let q = twist.out(d);
+        c.push(at + v3(q.x * half.x, q.y * half.y, q.z * half.z));
+    }
+    for t in [
+        [0usize, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ] {
+        let n = (c[t[1]] - c[t[0]]).cross(c[t[2]] - c[t[0]]).unit();
+        let v = [m.vertex(c[t[0]], n, 0.0, 0.0), m.vertex(c[t[1]], n, 0.0, 0.0), m.vertex(c[t[2]], n, 0.0, 0.0)];
+        m.face(v[0], v[1], v[2], stuff);
+    }
+}
+
+/// Snow that lies along a ledge: `lie(u, v)` is the ledge itself, with `u` along and `v` across, and `up` the way that
+/// it piles. It thins out to the edges, and `wind` draws it out along `u`.
+pub fn blanket(m: &mut Mesh, nu: usize, nv: usize, thick: f32, seed: f32, wind: f32, size: f32, up: V3, lie: impl Fn(f32, f32) -> V3) {
+    m.sheet(nu, nv, SHEET, stuff(SNOW, 2), |u, v| {
+        let p = lie(u, v);
+        let (eu, ev) = ((2.0 * u - 1.0).abs(), (2.0 * v - 1.0).abs());
+        let edge = (1.0 - ev.powf(5.0)).max(0.0).sqrt() * (1.0 - eu.powf(40.0)).max(0.0).sqrt();
+        let q = v3(p.x * size, p.y * size, p.z * size / wind) + V3::all(seed);
+        let k = 1.0 + 0.45 * noise3(q) + 0.20 * noise3(q * 2.7) + 0.08 * noise3(q * 6.1);
+        p + up * (thick * edge * k.max(0.05) - 0.0006)
+    });
+}
+
+/// How much of a thing shows at `x` of a stretch from `a` to `b`, with soft ends `e` long.
+pub fn within(x: f32, a: f32, b: f32, e: f32) -> f32 {
+    sat((x - a) / e) * sat((b - x) / e)
+}
+
+/// A square bar bent along points `(z, y)`, from `x0` to `x1`, that reaches from `low` to `high` off the line.
+pub fn strip(m: &mut Mesh, path: &[(f32, f32)], x0: f32, x1: f32, low: f32, high: f32, bevel: f32, stuff: Stuff) {
+    let n = path.len();
+    let normal = |i: usize| -> (f32, f32) {
+        let (a, b) = (path[if i == 0 { 0 } else { i - 1 }], path[(i + 1).min(n - 1)]);
+        let (z, y) = (b.0 - a.0, b.1 - a.1);
+        let l = (z * z + y * y).sqrt().max(1e-9);
+        let k = if z < 0.0 { -1.0 } else { 1.0 };
+        (-y / l * k, z / l * k)
+    };
+    let b = bevel;
+    let ring = [(x0 + b, low), (x1 - b, low), (x1, low + b), (x1, high - b), (x1 - b, high), (x0 + b, high), (x0, high - b), (x0, low + b)];
+    grid(m, 8, n - 1, true, stuff, |j, i| {
+        let (x, off) = ring[i % 8];
+        let (nz, ny) = normal(j);
+        v3(x, path[j].1 + ny * off, path[j].0 + nz * off)
+    });
+}
+
+/// A lantern with a bull's eye, about its middle, shining along `n`.
+pub fn lantern(m: &mut Mesh, l: &mut Vec<Lamp>, at: V3, n: V3, r: f32, glow: V3, role: u16, body: Stuff) {
+    let up = facing(Y, n);
+    lathe(m, at, &up, &[(-r * 1.55, 0.0, 0.0), (-r * 1.55, r * 1.12, r * 0.1), (-r * 1.30, r * 1.12, r * 0.1), (-r * 1.25, r, 0.0), (r * 1.05, r, r * 0.1), (r * 1.10, r * 1.16, r * 0.1), (r * 1.30, r * 1.10, r * 0.2), (r * 1.62, r * 0.42, r * 0.1), (r * 1.95, r * 0.40, 0.0), (r * 2.0, r * 0.58, r * 0.05), (r * 2.15, r * 0.50, r * 0.1), (r * 2.2, 0.0, 0.0)], 24, body);
+    let f = facing(n, Y);
+    lathe(m, at, &f, &[(r * 0.70, r * 0.62, 0.0), (r * 1.28, r * 0.62, r * 0.06), (r * 1.28, r * 0.76, r * 0.06), (r * 0.80, r * 0.78, 0.0)], 24, BRIGHT);
+    let eye = at + n * (r * 0.72);
+    m.ball(eye, r * 0.60, stuff(LAMP, l.len() as u16));
+    l.push(Lamp::ball(eye, r * 0.60, glow, 0.0, role));
+    // The handle.
+    let s = f.s;
+    tube(m, &[at + s * (r * 0.95) + Y * (r * 1.2), at + s * (r * 0.90) + Y * (r * 2.5), at + Y * (r * 3.0), at - s * (r * 0.90) + Y * (r * 2.5), at - s * (r * 0.95) + Y * (r * 1.2)], 5, r * 0.07, 6, body);
+}
+
+/// Snow on a roof: `lie(u, v)` is the roof and the way that is out from it there. It ends in a round lip all about.
+pub fn quilt(m: &mut Mesh, nu: usize, nv: usize, thick: f32, seed: f32, lie: impl Fn(f32, f32) -> (V3, V3)) {
+    // Rows lie closer at the lips, where the snow rounds off.
+    let ease = |t: f32| -> f32 { t - 0.115 * (t * TAU).sin() };
+    m.sheet(nu, nv, craft::SHEET, stuff(SNOW, 2), |u, v| {
+        let (u, v) = (ease(u), ease(v));
+        let (p, n) = lie(u, v);
+        let (eu, ev) = ((2.0 * u - 1.0).abs(), (2.0 * v - 1.0).abs());
+        let lip = |e: f32, k: f32| (1.0 - e.powf(k)).max(0.0).sqrt();
+        let edge = lip(eu, 18.0) * lip(ev, 22.0);
+        let q = p * 22.0 + V3::all(seed);
+        let k = 1.0 + 0.30 * noise3(q) + 0.13 * noise3(q * 2.9) + 0.05 * noise3(q * 7.3);
+        p + n * (thick * edge * k) + V3::UP * (0.10 * thick * edge * k)
+    });
+}
+
+/// A pair of buffers whose faces stand at `z`, at the end of a vehicle that looks along `way`.
+pub fn buffers(m: &mut Mesh, z: f32, way: f32, stock: Stuff) {
+    let f = facing(Z * way, Y);
+    for hand in [-1.0f32, 1.0] {
+        let at = v3(hand * 0.0640, 0.0880, z);
+        brick(m, at - f.n * 0.0288, &f, v3(0.0125, 0.0125, 0.0014), 0.0006, stock);
+        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            nut(m, at + v3(x * 0.0102, y * 0.0102, 0.0) - f.n * 0.0275, f.n, 0.0017, x * y, stock);
+        }
+        lathe(m, at, &f, &[(-0.0290, 0.0105, 0.0), (-0.0265, 0.0100, 0.001), (-0.0240, 0.0084, 0.001), (-0.0110, 0.0076, 0.0), (-0.0106, 0.0086, 0.0004), (-0.0086, 0.0086, 0.0005), (-0.0084, 0.0050, 0.0)], 32, stock);
+        lathe(m, at, &f, &[(-0.0100, 0.0050, 0.0), (-0.0045, 0.0050, 0.0005), (-0.0042, 0.0158, 0.0004), (-0.0024, 0.0163, 0.0008), (-0.0008, 0.0140, 0.003), (0.0, 0.0060, 0.004), (0.0, 0.0, 0.0)], 48, stuff(SHINE, 2));
+        pillow(m, &Spot { at: at + Y * 0.0100 - f.n * 0.0180, f: FLAT }, V3::ZERO, v3(0.0066, 0.0032, 0.0085), hand * 3.0 + z);
+    }
+}
+
+/// A beam with buffers, a hook, and half of the hoses that join it to the next vehicle. If `tied`, a screw and its
+/// shackles reach over to the hook on the other side.
+pub fn end(m: &mut Mesh, z: f32, way: f32, beam: Stuff, tied: bool) {
+    let f = facing(Z * way, Y);
+    let p = |x: f32, y: f32, out: f32| v3(x, y, z + way * out);
+    brick(m, p(0.0, 0.0870, -0.0325), &FLAT, v3(0.0930, 0.0150, 0.0025), 0.0007, beam);
+    buffers(m, z, way, BLACK);
+    brick(m, p(0.0, 0.0880, -0.0240), &f, v3(0.0017, 0.0044, 0.0090), 0.0006, ROUND);
+    brick(m, p(0.0, 0.0905, -0.0135), &f, v3(0.0017, 0.0062, 0.0022), 0.0008, ROUND);
+    if tied {
+        for x in [-0.0036f32, 0.0036] {
+            tube(m, &[p(x * 0.6, 0.0885, -0.0165), p(x, 0.0800, -0.0080), p(x, 0.0790, -0.0020), p(x, 0.0790, 0.0020), p(x, 0.0800, 0.0080), p(x * 0.6, 0.0885, 0.0165)], 5, 0.0011, 8, ROUND);
+        }
+        rod(m, p(0.0, 0.0790, -0.0080), p(0.0, 0.0790, 0.0080), 0.0021, 10, ROUND);
+        m.ball(p(0.0, 0.0700, 0.0), 0.0026, SOOT);
+        rod(m, p(0.0, 0.0700, 0.0), p(0.0, 0.0790, 0.0), 0.0008, 8, SOOT);
+    }
+    for hand in [-1.0f32, 1.0] {
+        let x = hand * 0.0190;
+        tube(m, &[p(x, 0.0920, -0.0310), p(x, 0.0940, -0.0220), p(x, 0.0860, -0.0140), p(x, 0.0690, -0.0070), p(x, 0.0620, 0.0004)], 6, 0.0021, 10, stuff(LEATHER, 0));
+    }
+}
+
+/// Where a mesh ends now, for `shift`.
+pub fn mark(m: &Mesh) -> (usize, usize) {
+    (m.at.len(), m.balls.len())
+}
+
+/// Moves all that was made since `from` to where `pose` says.
+pub fn shift(m: &mut Mesh, from: (usize, usize), pose: &Pose) {
+    for k in from.0..m.at.len() {
+        m.at[k] = pose.point(m.at[k]);
+        m.n[k] = pose.way(m.n[k]);
+    }
+    for b in &mut m.balls[from.1..] {
+        b.at = pose.point(b.at);
+        b.r *= pose.size;
+    }
+}
+
+/// Snow that lies along the top of a rail of radius `r`, broken here and there.
+pub fn dusted(m: &mut Mesh, a: V3, b: V3, r: f32, seed: f32) {
+    let long = (b - a).length();
+    let n = ((long / 0.0035) as usize).max(6);
+    let side = (b - a).cross(Y).unit();
+    m.sheet(8, n, CAPPED, stuff(SNOW, 2), |u, v| {
+        let p = a.lerp(b, v);
+        let q = p * 60.0 + V3::all(seed);
+        let much = step(-0.42, 0.10, noise3(q * 0.55)) * (1.0 + 0.5 * noise3(q * 1.6)) * (1.0 - (2.0 * v - 1.0).abs().powf(14.0));
+        let (s, c) = (u * TAU).sin_cos();
+        p + Y * (r * 0.35 + r * much * (0.60 + 0.95 * s) * 0.9) + side * (r * 1.05 * c * much.max(0.02).sqrt())
+    });
+}
+
+/// A leaf spring that bends down at its ends, about its middle, `half` long to either side along z.
+pub fn spring(m: &mut Mesh, at: V3, half: f32, leaves: usize, stuff: Stuff) {
+    for k in 0..leaves {
+        let h = half * (1.0 - k as f32 * 0.80 / leaves as f32);
+        let y = -(k as f32) * 0.0013;
+        let path: Vec<V3> = (0..=8).map(|i| { let t = i as f32 / 4.0 - 1.0; at + v3(0.0, y + 0.0075 * (h * t / half) * (h * t / half), h * t) }).collect();
+        grid(m, 4, 8, true, stuff, |j, i| {
+            let (x, y) = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)][i % 4];
+            path[j] + v3(x * 0.0030, y * 0.00055, 0.0)
+        });
+    }
+    brick(m, at + Y * (-0.0006 * leaves as f32), &FLAT, v3(0.0038, 0.0008 * leaves as f32 + 0.0012, 0.0036), 0.0005, stuff);
+}

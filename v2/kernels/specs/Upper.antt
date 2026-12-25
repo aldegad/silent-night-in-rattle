@@ -1,0 +1,23 @@
+-- What a set of things has to be for no ray to be led astray.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.kernels.specs.Tree use NOTHING
+from Rattle.kernels.types use tree-Tree as Tree, upper-Spot as Spot
+from native.List use get_elem?
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Each thing's model is one of `models`.
+abbrev pub AreAllModelled : (models : ℕ) (spots : List Spot) → Type 0
+AreAllModelled models spots = (i : ℕ) (spot : Spot) → get_elem? spots i ≡ some spot → spot.model < models
+
+-- A thing that is there, whose model is there, which has a triangle or a ball of that number.
+abbrev pub IsThere {ℓ} : {M : Type ℓ} (shown : M → Tree) (models : List M) (spots : List Spot) (place id : ℕ) → Type ℓ
+IsThere {M} shown models spots place id =
+    (spot : Spot) × (model : M)
+    × ((get_elem? spots place ≡ some spot) × (get_elem? models spot.model ≡ some model) × (id < (shown model).count))
+
+abbrev pub IsMet {ℓ} : {M : Type ℓ} (shown : M → Tree) (models : List M) (spots : List Spot) (place id : ℕ) → Type ℓ
+IsMet shown models spots place id = (place ≡ NOTHING) ⊎ IsThere shown models spots place id

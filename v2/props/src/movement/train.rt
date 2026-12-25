@@ -1,0 +1,282 @@
+//! What turns about x, and the screw with its fly: the cylinder and its pins, the wheels and pinions.
+
+use crate::movement::*;
+use crate::movement::shape::{circle, cut, cut2, involute, lathe, window, Bench, Skins, P2 as Spot};
+use craft::mesh::{Mesh, Stuff};
+use maths::{sat, v3, TAU, V3};
+use story::chime::plucks;
+
+const X: V3 = v3(1.0, 0.0, 0.0);
+
+/// A wheel's skins: ground in circles, with polished edges.
+fn gold(finish: u16) -> Skins {
+    Skins { face: metal(GILT, finish), side: metal(GILT, SATIN), edge: metal(GILT, POLISHED) }
+}
+
+fn steel(finish: u16) -> Skins {
+    Skins { face: metal(STEEL, finish), side: metal(STEEL, POLISHED), edge: metal(STEEL, POLISHED) }
+}
+
+/// A spoked wheel across x with its middle at x = `at`: a rim, spokes, a hub and its collar, and a hole for the arbor.
+fn wheel(m: &mut Mesh, at: f32, thick: f32, teeth: usize, module: f32, rim: f32, hub: f32, spokes: usize, spoke: f32) {
+    let outer = involute(teeth, module);
+    let inner = teeth as f32 * module * 0.5 - 1.22 * module - rim;
+    let mut holes = Vec::new();
+    for k in 0..spokes {
+        let a = k as f32 / spokes as f32 * TAU;
+        holes.push(window(hub, inner, a, a + TAU / spokes as f32, spoke, (spoke * 0.55).min(0.08)));
+    }
+    let s = Bench::standing(at);
+    cut2(m, &s, &outer, &holes, -thick * 0.5, thick * 0.5, (0.0032, 0.014), gold(CIRCLES));
+}
+
+/// A collar that holds a wheel on its arbor, on the side that `way` points to.
+fn collar(m: &mut Mesh, x: f32, way: f32, r: f32, high: f32, stuff: Stuff) {
+    let b = r * 0.12;
+    lathe(m, v3(x, 0.0, 0.0), X * way, &[(r, 0.0), (r, high - b), (r - b, high), (0.0, high)], 72, stuff);
+}
+
+/// An arbor along x with a pivot at either end, round at its tip.
+fn arbor(m: &mut Mesh, from: f32, to: f32, r: f32, pivot: f32) {
+    let l = to - from;
+    let p = 0.20;
+    let tip = |i: usize| {
+        let a = i as f32 / 6.0 * TAU * 0.25;
+        (pivot * a.sin(), pivot * 0.45 * (1.0 - a.cos()))
+    };
+    let mut o: Vec<Spot> = (0..=6).map(tip).collect();
+    o.extend([(pivot, p), (r * 0.9, p), (r, p + r * 0.1), (r, l - p - r * 0.1), (r * 0.9, l - p), (pivot, l - p)]);
+    o.extend((0..=6).rev().map(|i| (tip(i).0, l - tip(i).1)));
+    lathe(m, v3(from, 0.0, 0.0), X, &o, 48, metal(STEEL, POLISHED));
+}
+
+/// A pinion: long leaves cut from the arbor's own steel.
+fn pinion(m: &mut Mesh, at: f32, wide: f32, teeth: usize, module: f32) {
+    let s = Bench::standing(at);
+    cut(m, &s, &involute(teeth, module), &[], -wide * 0.5, wide * 0.5, 0.0032, steel(CIRCLES));
+}
+
+/// The cylinder, a pin for every note of the tune, its great wheel, and the wheel at its other end that the spring
+/// drives from under the bedplate.
+pub fn cylinder() -> Mesh {
+    let mut m = Mesh::new();
+    // The tube, with a line scribed between the tracks of the teeth.
+    let mut p: Vec<Spot> = vec![(R - 0.045, 0.0), (R - 0.010, 0.022), (R, 0.060)];
+    for i in 0..=45usize {
+        let x = HALF + (i as f32 - 22.5) * GAP;
+        p.push((R, x - 0.0075));
+        p.push((R - 0.0065, x - 0.002));
+        p.push((R - 0.0065, x + 0.002));
+        p.push((R, x + 0.0075));
+    }
+    p.push((R, 2.0 * HALF - 0.060));
+    p.push((R - 0.010, 2.0 * HALF - 0.022));
+    p.push((R - 0.045, 2.0 * HALF));
+    lathe(&mut m, v3(-HALF, 0.0, 0.0), X, &p, 288, metal(GILT, LATHE_X));
+    // Its ends: a step, a ground face, and a boss.
+    for way in [-1.0f32, 1.0] {
+        let at = v3(HALF * way, 0.0, 0.0);
+        let face = [(R - 0.045, 0.0), (R - 0.075, 0.006), (R - 0.085, -0.030), (0.52, -0.030), (0.50, 0.0)];
+        lathe(&mut m, at, X * way, &face, 192, metal(GILT, CIRCLES));
+        lathe(&mut m, at, X * way, &[(0.50, 0.0), (0.485, 0.012), (0.34, 0.012), (0.32, 0.035), (0.30, 0.045), (0.0, 0.045)], 128, metal(GILT, POLISHED));
+    }
+    for n in plucks() {
+        pin(&mut m, tooth_x(n.tooth as usize), pin_angle(n.at));
+    }
+    arbor(&mut m, -4.575, 5.075, 0.15, 0.062);
+    // The great wheel.
+    wheel(&mut m, X1, 0.12, Z1, M1, 0.20, 0.40, 6, 0.17);
+    collar(&mut m, X1 + 0.06, 1.0, 0.27, 0.06, metal(STEEL, POLISHED));
+    collar(&mut m, X1 - 0.06, -1.0, 0.27, 0.10, metal(GILT, SATIN));
+    for k in 0..6 {
+        let a = (k as f32 + 0.5) / 6.0 * TAU;
+        crate::movement::frame::screw_head(&mut m, v3(X1 + 0.06, 0.335 * a.cos(), 0.335 * a.sin()), X, 0.042, a * 3.1);
+    }
+    // The wheel at the other end.
+    wheel(&mut m, -4.06, 0.11, 64, 0.042, 0.16, 0.36, 5, 0.17);
+    collar(&mut m, -4.06 - 0.055, -1.0, 0.24, 0.06, metal(STEEL, POLISHED));
+    collar(&mut m, -4.06 + 0.055, 1.0, 0.24, 0.12, metal(GILT, SATIN));
+    m
+}
+
+/// A pin of steel, set in the cylinder at `x` and an angle over the level in front.
+fn pin(m: &mut Mesh, x: f32, a: f32) {
+    let out = v3(0.0, a.sin(), a.cos());
+    let from = R - 0.02;
+    let l = PIN - from;
+    let r = PIN_R;
+    let p = [(r, 0.0), (r, l - 0.0065), (r - 0.0020, l - 0.0020), (r - 0.0065, l), (0.0, l)];
+    lathe(m, v3(x, 0.0, 0.0) + out * from, out, &p, 14, metal(STEEL, POLISHED));
+    // The hole that it is set in, with a burr about it.
+    lathe(m, v3(x, 0.0, 0.0) + out * (R - 0.002), out, &[(r + 0.010, 0.0), (r + 0.006, 0.0038), (r, 0.0042)], 14, metal(GILT, POLISHED));
+}
+
+/// The second arbor, about its own axis: a pinion that the great wheel drives, and a wheel.
+pub fn second() -> Mesh {
+    let mut m = Mesh::new();
+    arbor(&mut m, 4.02, 5.072, 0.085, 0.040);
+    pinion(&mut m, X1, 0.24, P2, M1);
+    wheel(&mut m, X2, 0.10, Z2, M2, 0.165, 0.30, 5, 0.125);
+    collar(&mut m, X2 + 0.05, 1.0, 0.20, 0.05, metal(STEEL, POLISHED));
+    collar(&mut m, X2 - 0.05, -1.0, 0.20, 0.05, metal(GILT, SATIN));
+    m
+}
+
+/// The third arbor with its pinion. The last wheel is on it, in front of the bridge.
+pub fn third() -> Mesh {
+    let mut m = Mesh::new();
+    arbor(&mut m, 4.02, 5.42, 0.080, 0.045);
+    pinion(&mut m, X2, 0.24, P3, M2);
+    m
+}
+
+/// How far the teeth of the last wheel lean, for the screw's threads: turns of the wheel to one length along x.
+pub fn lean() -> f32 {
+    let lead = STARTS as f32 * TAU * R3 / Z3 as f32;
+    (lead / (TAU * SCREW)) / R3
+}
+
+/// The last wheel, about its own middle.
+pub fn last() -> Mesh {
+    let mut m = Mesh::new();
+    let outer = involute(Z3, M3);
+    let inner = R3 - 1.22 * M3 - 0.125;
+    let mut holes = Vec::new();
+    let spokes = 6;
+    for k in 0..spokes {
+        let a = k as f32 / spokes as f32 * TAU;
+        holes.push(window(0.235, inner, a, a + TAU / spokes as f32, 0.092, 0.05));
+    }
+    let first = m.at.len();
+    cut2(&mut m, &Bench::standing(0.0), &outer, &holes, -0.06, 0.06, (0.0030, 0.013), gold(CIRCLES));
+    // Its teeth lean with the threads. The spokes are cut upright.
+    let k = lean();
+    for i in first..m.at.len() {
+        let p = m.at[i];
+        let r = (p.y * p.y + p.z * p.z).sqrt();
+        let a = p.x * k * sat((r - inner - 0.02) / 0.08);
+        m.at[i] = p.spin(X, a);
+        m.n[i] = m.n[i].spin(X, a);
+    }
+    // A weight at its foot, held by two screws, and a screw on the spoke across from it. They stand where the balance
+    // weight and the crank's pin of the engine's wheel do, in the same measure, when that takes over from this one.
+    let (r0, wide) = (inner + 0.014, 0.86f32);
+    let mut o: Vec<Spot> = (0..=40)
+        .map(|i| {
+            let a = TAU * 0.5 - wide + 2.0 * wide * i as f32 / 40.0;
+            (r0 * a.cos(), r0 * a.sin())
+        })
+        .collect();
+    let (ey, ez) = (r0 * wide.cos(), r0 * wide.sin());
+    for i in 1..16 {
+        let t = 2.0 * i as f32 / 16.0 - 1.0;
+        o.push((-ey + 0.020 * (1.0 - t * t), ez * t));
+    }
+    let k = Skins { face: metal(GILT, CIRCLES), side: metal(GILT, POLISHED), edge: metal(GILT, POLISHED) };
+    cut(&mut m, &Bench::standing(0.0), &o, &[], -0.050, 0.088, 0.012, k);
+    for a in [-0.42f32, 0.42] {
+        let a = a + TAU * 0.5;
+        crate::movement::frame::screw_head(&mut m, v3(0.087, 0.715 * a.cos(), 0.715 * a.sin()), X, 0.045, a * 2.0);
+    }
+    let pin = 0.414 * (R3 + M3);
+    cut(&mut m, &Bench::standing(0.0), &circle(pin, 0.0, 0.112, 72), &[], -0.0605, 0.0605, 0.010, gold(SATIN));
+    let ring = [(0.092, 0.0), (0.092, 0.014), (0.084, 0.022), (0.066, 0.022)];
+    lathe(&mut m, v3(0.060, pin, 0.0), X, &ring, 64, metal(GILT, POLISHED));
+    crate::movement::frame::screw_head(&mut m, v3(0.062, pin, 0.0), X, 0.066, 0.9);
+    // Its hub: a boss of steel, polished black, with a ring about it.
+    lathe(&mut m, v3(0.06, 0.0, 0.0), X, &[(0.172, 0.0), (0.172, 0.030), (0.160, 0.042), (0.128, 0.042), (0.120, 0.036)], 96, metal(GILT, POLISHED));
+    lathe(&mut m, v3(0.06, 0.0, 0.0), X, &[(0.120, 0.036), (0.118, 0.062), (0.104, 0.076), (0.050, 0.080), (0.0, 0.080)], 96, metal(STEEL, POLISHED));
+    lathe(&mut m, v3(-0.06, 0.0, 0.0), -X, &[(0.150, 0.0), (0.150, 0.040), (0.140, 0.05), (0.0, 0.05)], 72, metal(STEEL, POLISHED));
+    m
+}
+
+/// How far the screw's surface is from its axis at a height and an angle, before it is turned.
+pub fn thread(y: f32, angle: f32) -> f32 {
+    let pitch = TAU * R3 / Z3 as f32;
+    let (root, tip) = (SCREW - 1.12 * M3, SCREW + 0.92 * M3);
+    // How far this spot is from the middle of a thread, in pitches.
+    let k = (y - 0.5 * pitch - pitch * STARTS as f32 * angle / TAU) / pitch;
+    let k = (k - (k + 0.5).floor()).abs();
+    // Twenty degrees to either side of a crest that is a fifth of a pitch wide.
+    let side = (tip - root) * 20.0f32.to_radians().tan() / pitch;
+    let edge = 0.25 - (tip - SCREW) * 20.0f32.to_radians().tan() / pitch;
+    let x = sat((edge + side - k) / side);
+    let x = x * x * (3.0 - 2.0 * x) * 0.35 + x * 0.65;
+    let run = sat((THREADS - y.abs()) / 0.05);
+    root + (tip - root) * x * run
+}
+
+/// Half the length of the threads.
+const THREADS: f32 = 0.46;
+
+/// The endless screw and the fly, about their axis: nought is the height of the last wheel's middle.
+pub fn fly() -> Mesh {
+    let mut m = Mesh::new();
+    let bright = metal(STEEL, POLISHED);
+    let up = V3::UP;
+    // The arbor, from the pivot in the lower arm to the one in the upper.
+    let low = FLY_LOW;
+    let high = FLY_HIGH;
+    let l = high - low;
+    lathe(
+        &mut m,
+        v3(0.0, low, 0.0),
+        up,
+        &[(0.0, 0.0), (0.020, 0.004), (0.026, 0.012), (0.026, 0.13), (0.062, 0.13), (0.070, 0.138), (0.070, l - 0.138), (0.062, l - 0.13), (0.026, l - 0.13), (0.026, l - 0.012), (0.020, l - 0.004), (0.0, l)],
+        48,
+        bright,
+    );
+    // The threads.
+    let rows = 420;
+    let sides = 72;
+    let shape = |u: f32, v: f32| -> V3 {
+        let (y, a) = ((v * 2.0 - 1.0) * THREADS, u * TAU);
+        let r = thread(y, a);
+        v3(r * a.sin(), y, r * a.cos())
+    };
+    m.sheet(sides, rows, craft::mesh::PIPE, metal(STEEL, POLISHED), shape);
+    for way in [-1.0f32, 1.0] {
+        lathe(&mut m, v3(0.0, way * THREADS, 0.0), up * way, &[(thread(way * THREADS, 0.0), 0.0), (0.066, 0.02)], 48, bright);
+    }
+    // The fly: a hub and two thin vanes with a hole in each, a little aslant.
+    let mid = FLY_MID;
+    let tall = FLY_TALL;
+    lathe(
+        &mut m,
+        v3(0.0, mid - tall * 0.5 - 0.02, 0.0),
+        up,
+        &[(0.070, 0.0), (0.105, 0.012), (0.112, 0.024), (0.112, tall + 0.016), (0.105, tall + 0.028), (0.070, tall + 0.04)],
+        64,
+        metal(GILT, POLISHED),
+    );
+    let (r0, r1, t) = (0.095f32, FLY_WIDE, 0.011f32);
+    let mut o: Vec<Spot> = vec![(r0, -tall * 0.5 + 0.05)];
+    let c = 0.12;
+    let corner = |o: &mut Vec<Spot>, x: f32, y: f32, from: f32| {
+        for i in 0..=8 {
+            let a = (from + i as f32 / 8.0 * 0.25) * TAU;
+            o.push((x + c * a.cos(), y + c * a.sin()));
+        }
+    };
+    o.push((r0 + 0.10, -tall * 0.5));
+    corner(&mut o, r1 - c, -tall * 0.5 + c, 0.75);
+    corner(&mut o, r1 - c, tall * 0.5 - c, 0.0);
+    o.push((r0 + 0.10, tall * 0.5));
+    o.push((r0, tall * 0.5 - 0.05));
+    let hole = circle(r1 - 0.17, 0.0, 0.062, 36);
+    for way in [1.0f32, -1.0] {
+        let a = v3(0.0, 0.0, way).spin(up, 0.0);
+        let s = Bench { at: v3(0.0, mid, 0.0), a, b: up, c: a.cross(up) };
+        let k = Skins { face: metal(GILT, SATIN), side: metal(GILT, POLISHED), edge: metal(GILT, POLISHED) };
+        cut(&mut m, &s, &o, &[hole.clone()], -t, t, 0.004, k);
+    }
+    m
+}
+
+/// The fly's arbor from its lower to its upper pivot, and the middle, height and reach of its vanes, all from the
+/// height of the last wheel's middle.
+pub const FLY_LOW: f32 = -0.72;
+pub const FLY_HIGH: f32 = 1.78;
+pub const FLY_MID: f32 = 1.22;
+pub const FLY_TALL: f32 = 0.62;
+pub const FLY_WIDE: f32 = 0.47;

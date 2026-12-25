@@ -1,0 +1,44 @@
+-- Numbers between 0 and 1, and what rounding leaves there.
+
+from Prim.Native.Nat use ℕ
+from Rattle.kernels.specs.Floats use IsShare, one, zero
+from RattleFloats.Ieee use Float, binary32, le, sub
+from RattleFloats.Proofs.Bounds use finite_between, true_of_T, val_mono
+from RattleFloats.Proofs.FloatOps use InRange, le_iff, sub_val
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Proofs.Rounding use fl_mono, fl_nonneg
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from RattleFloats.Value use HasVal, IsFinite, fl, largest, val
+from reals.Rational.Rat use nat, neg, ℚ, 𝟘, 𝟙, ◌-◌, ◌≤◌
+from reals.Rational.RatLaws use nat_mono
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub zero_is : val zero ≡ 𝟘
+unfolding val
+zero_is = refl
+
+pub one_is : val one ≡ nat 1
+unfolding val
+one_is = refl
+
+big : nat 1 ≤ largest binary32
+big = nat_mono 1 _ omega
+
+pub less_a_share : (x : Float) → IsShare x → IsShare (sub binary32 one x)
+less_a_share x (low, high) =
+    let finite : IsFinite x = finite_between zero one x tt tt low high in
+    let from : 𝟘 ≤ val x = subst (λ z. z ≤ val x) zero_is (val_mono zero x tt finite low) in
+    let until : val x ≤ nat 1 = subst (λ z. val x ≤ z) one_is (val_mono x one finite tt high) in
+    let above : 𝟘 ≤ val one - val x = lin (until & one_is) (reify atom) unfold follows in tt in
+    let below : val one - val x ≤ nat 1 = lin (from & one_is) (reify atom) unfold follows in tt in
+    let range : InRange binary32 (val one - val x) =
+        (lin (above & below & big) (reify atom) unfold follows in tt,
+          lin (below & big) (reify atom) unfold follows in tt) in
+    let (made, is) = sub_val binary32 one x tt finite range in
+    let not_below : 𝟘 ≤ fl binary32 (val one - val x) = fl_nonneg binary32 _ above in
+    let not_above : fl binary32 (val one - val x) ≤ nat 1 =
+        subst (λ z. fl binary32 (val one - val x) ≤ z) (fl-nat binary32 1 omega) (fl_mono binary32 _ _ below) in
+    (true_of_T _ ((le_iff zero (sub binary32 one x) tt made).1
+        (lin (not_below & is & zero_is) (reify atom) unfold follows in tt)),
+      true_of_T _ ((le_iff (sub binary32 one x) one made tt).1
+        (lin (not_above & is & one_is) (reify atom) unfold follows in tt)))

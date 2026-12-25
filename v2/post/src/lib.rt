@@ -1,0 +1,52 @@
+//! The darkroom: takes the noise out of a picture, lets the bright parts glow, and maps light to a screen's colours.
+#![dialect(Rust)]
+
+pub mod bloom;
+pub mod half;
+pub mod png;
+pub mod quiet;
+pub mod small;
+pub mod tone;
+pub mod video;
+
+use maths::V3;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Each colour over another.
+pub fn over(a: V3, b: V3) -> V3 {
+    maths::v3(a.x / b.x, a.y / b.y, a.z / b.z)
+}
+
+/// Fills a picture row by row, with the rows shared out among threads.
+pub fn by_rows(width: usize, height: usize, threads: usize, f: impl Fn(usize, &mut [V3]) + Sync) -> Vec<V3> {
+    rows_of(V3::ZERO, width, height, threads, f)
+}
+
+/// The same for anything that a pixel may hold.
+pub fn rows_of<T: Copy + Send>(nothing: T, width: usize, height: usize, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) -> Vec<T>
+where
+    T: Sync,
+{
+    let out = Mutex::new(vec![nothing; width * height]);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let first = next.fetch_add(8, Ordering::Relaxed);
+                if first >= height {
+                    break;
+                }
+                let last = (first + 8).min(height);
+                let mut rows = vec![nothing; (last - first) * width];
+                for y in first..last {
+                    let at = (y - first) * width;
+                    f(y, &mut rows[at..at + width]);
+                }
+                let mut out = out.lock().unwrap();
+                out[first * width..last * width].copy_from_slice(&rows);
+            });
+        }
+    });
+    out.into_inner().unwrap()
+}

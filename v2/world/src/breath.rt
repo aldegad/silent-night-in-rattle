@@ -1,0 +1,267 @@
+//! What hangs in the air and moves there: the engine's smoke and steam, the smoke of the village's chimneys, sparks, and
+//! the powder that the first strokes of the bell shake loose.
+//!
+//! Nothing here is carried on from one picture to the next. Every puff and every spark is told by the moment in which it
+//! was born and by its age, so that any picture can be made by itself.
+
+use crate::cast;
+use crate::land;
+use crate::shots;
+use crate::valley::Valley;
+use air::{fleck, Air, Beam, Fleck, Puff};
+use craft::Lamp;
+use maths::{hash2, hash3, lerp, noise3, sat, step, unit_of, v3, V3};
+use props::{town, train};
+use story::{place, when, BRAKE, STOP, TURNS};
+
+const WIND: V3 = v3(0.040, 0.0, 0.022);
+
+/// The second in which the driving wheels have turned `n` times.
+fn turned(n: f32) -> f32 {
+    let x = n / TURNS;
+    if x <= BRAKE {
+        return when(x);
+    }
+    let c = (x - BRAKE).min(STOP * 0.5);
+    when(BRAKE + STOP * (1.0 - (1.0 - 2.0 * c / STOP).max(0.0).sqrt()))
+}
+
+fn dice(a: u32, b: u32, k: u32) -> f32 {
+    unit_of(hash3(a, b, k))
+}
+
+/// The engine: a puff from the chimney with each of the four beats of a turn, steam from the cylinders as it leaves the
+/// dark, and a wisp or two once it stands.
+fn engine(set: &Valley, t: f32, near: &[Lamp], air: &mut Air) {
+    let x = place(t);
+    if !(shots::WHEELS..20.0).contains(&x) {
+        return;
+    }
+    let rail = |s: f32| set.rail(s);
+    let now = story::turns(t) * 4.0;
+    let first = (now - 22.0).floor().max(48.0) as i32;
+    for k in first..=now as i32 {
+        let born = turned(k as f32 / 4.0);
+        let age = t - born;
+        if !(0.0..4.6).contains(&age) {
+            continue;
+        }
+        let front = cast::front(born);
+        if front < 0.10 {
+            continue;
+        }
+        let (from, up) = train::chimney(front, &rail);
+        let (_, way) = rail(front);
+        let speed = (cast::front(born + 0.02) - cast::front(born - 0.02)) / 0.04;
+        for j in 0..3u32 {
+            let u = |i: u32| dice(k as u32, j, i);
+            let late = age - j as f32 * 0.055;
+            if late <= 0.0 {
+                continue;
+            }
+            // It leaves fast, is held up by the air at once, and then drifts and spreads.
+            let rise = 0.30 * (1.0 - (-late * 3.4).exp()) + 0.050 * late;
+            let along = speed * 0.20 * (1.0 - (-late * 5.0).exp());
+            let stray = v3(u(0) - 0.5, 0.5 * (u(1) - 0.5), u(2) - 0.5) * (0.030 + 0.060 * late);
+            let at = from + up * rise + way * along + WIND * late + stray;
+            let r = 0.022 + 0.085 * (late * 0.75).sqrt() * (0.8 + 0.4 * u(3));
+            // The first of it is thin, so that the engine is seen as it comes out.
+            let dense = 2.6 * (-late * 0.62).exp() * step(0.0, 0.05, late) * step(4.6, 3.2, late) * lerp(0.35, 1.0, step(0.4, 1.7, front));
+            let seed = v3(u(4), u(5), u(6)) * 60.0;
+            let warm = fleck::shine(at, near) * 0.9 + v3(1.0, 0.36, 0.08) * (0.05 * (-late * 7.0).exp());
+            air.puffs.push(Puff { at, r, dense, seed, roll: (u(7) - 0.5) * 1.6 * late, warm });
+        }
+    }
+    // White steam at the wheels, as the engine comes out of the hill and again as it stops.
+    let blow = step(6.12, 6.55, x) * step(7.7, 6.8, x) + step(12.95, 13.2, x) * step(15.2, 14.0, x);
+    if blow > 0.0 {
+        let beat = (t * 26.0) as i32;
+        for k in beat - 34..=beat {
+            let born = k as f32 / 26.0;
+            let age = t - born;
+            let front = cast::front(born);
+            for (j, (from, way)) in train::cocks(front, &rail).into_iter().enumerate() {
+                let u = |i: u32| dice(k as u32, 40 + j as u32, i);
+                if age <= 0.0 || u(9) > 0.8 {
+                    continue;
+                }
+                let out = 0.21 * (1.0 - (-age * 4.2).exp());
+                let at = from + way * out + V3::UP * (0.075 * age) + WIND * age + v3(u(0) - 0.5, u(1) - 0.5, u(2) - 0.5) * (0.06 * age);
+                let r = 0.010 + 0.075 * age.sqrt() * (0.7 + 0.6 * u(3));
+                let dense = 1.10 * blow.min(1.0) * (-age * 2.3).exp() * step(0.0, 0.03, age);
+                let warm = fleck::shine(at, near) * 0.9;
+                air.puffs.push(Puff { at, r, dense, seed: v3(u(4), u(5), u(6)) * 60.0, roll: (u(7) - 0.5) * 2.0 * age, warm });
+            }
+        }
+    }
+    // What the tunnel held of it bursts out with the engine.
+    let burst = t - when(story::TUNNEL as f32) + 0.30;
+    if (0.0..5.5).contains(&burst) {
+        let (mouth, way) = rail(0.0);
+        for k in 0..34u32 {
+            let u = |i: u32| dice(k, 70, i);
+            let age = burst - 0.9 * u(8);
+            if age <= 0.0 {
+                continue;
+            }
+            let side = V3::UP.cross(way).unit();
+            let out = (0.22 + 0.70 * u(0)) * (1.0 - (-age * 2.2).exp());
+            // It goes to the far side of the track, or it would hide the engine.
+            let aside = side * (0.15 + (0.08 + 0.45 * out) * u(1));
+            let at = mouth + way * out + aside + V3::UP * (0.05 + 0.26 * u(2) + (0.10 + 0.10 * u(3)) * age) + WIND * age;
+            let r = (0.055 + 0.10 * u(4)) * (0.6 + 0.75 * age.sqrt());
+            let dense = 1.5 * (-age * 0.85).exp() * step(0.0, 0.12, age) * step(5.5, 3.5, burst);
+            let warm = fleck::shine(at, near) * 0.9;
+            air.puffs.push(Puff { at, r, dense, seed: v3(u(5), u(6), u(7)) * 60.0, roll: (u(9) - 0.5) * age, warm });
+        }
+    }
+    if x < 14.0 {
+        let (at, way) = train::headlight(cast::front(t), &rail);
+        air.beams.push(Beam { at, way, cos: 0.984, reach: 4.0, glow: v3(1.0, 0.80, 0.52) * 0.55 });
+    }
+}
+
+/// Red sparks from the ash pan and the chimney, in the dark of the tunnel and as the engine leaves it.
+fn sparks(set: &Valley, t: f32, open: f32, air: &mut Air) {
+    let x = place(t);
+    if !(shots::WHEELS..8.5).contains(&x) {
+        return;
+    }
+    let rail = |s: f32| set.rail(s);
+    let beat = (t * 170.0) as i32;
+    for k in beat - 170..=beat {
+        let u = |i: u32| unit_of(hash2(k as u32, 800 + i));
+        let born = (k as f32 + u(0)) / 170.0;
+        let life = 0.25 + 0.75 * u(1) * u(1);
+        let front = cast::front(born);
+        // They come in gusts, one with each beat of the engine.
+        let beats = story::turns(born) * 4.0;
+        if u(2) > 0.18 + 0.82 * (-(beats - beats.floor()) * 5.0).exp() {
+            continue;
+        }
+        let (p, way) = rail(front - lerp(0.60, 0.74, u(3)));
+        let side = V3::UP.cross(way).unit() * if u(4) < 0.5 { -1.0 } else { 1.0 };
+        let from = p + side * (0.045 + 0.025 * u(5)) + V3::UP * 0.030;
+        let go = way * (0.20 - 0.55 * u(6)) + side * (0.10 + 0.55 * u(7)) + V3::UP * (0.10 + 0.55 * u(8));
+        let at = |t: f32| -> Option<V3> {
+            let a = t - born;
+            if !(0.0..life).contains(&a) {
+                return None;
+            }
+            // Thrown, falling, and leaping once from the ground.
+            let mut q = from + go * a;
+            let floor = p.y + 0.002;
+            let fall = 0.9 * a * a;
+            q.y -= fall;
+            if q.y < floor {
+                q.y = floor + (floor - q.y) * 0.35;
+            }
+            Some(q)
+        };
+        let (Some(a), Some(b)) = (at(t), at(t + open).or_else(|| at(t))) else {
+            continue;
+        };
+        let old = (t - born) / life;
+        let heat = v3(1.0, 0.42 * (1.0 - old) + 0.10, 0.10 * (1.0 - old)) * (26.0 * (1.0 - old) * (1.0 - old));
+        air.flecks.push(Fleck { at: a, to: b, r: 0.0007 + 0.0006 * u(9), light: heat, hides: 0.0, since: 0.0 });
+    }
+}
+
+/// The village's chimneys.
+fn chimneys(set: &Valley, t: f32, eye: V3, ahead: V3, near: &[Lamp], air: &mut Air) {
+    let x = place(t);
+    if x < shots::STATION {
+        return;
+    }
+    let mut houses: Vec<(f32, u32, V3)> = Vec::new();
+    for (i, h) in land::houses().into_iter().enumerate() {
+        if h.kind == 0 {
+            continue;
+        }
+        let pose = maths::Pose::turned(h.at, h.turn);
+        let top = set.at(pose.point(town::smoke(h.kind as usize - 1)));
+        let to = top - eye;
+        let far = to.length();
+        if far > 5.0 || to.dot(ahead) < 0.30 * far {
+            continue;
+        }
+        houses.push((far, i as u32, top));
+    }
+    houses.push((0.0, 99, set.at(land::HOME + props::home::SMOKE)));
+    houses.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, i, top) in houses.into_iter().take(12) {
+        // One puff after another, each for six seconds, and so close that they make one column.
+        let pace = 0.2;
+        let shift = unit_of(hash2(i, 51)) * pace;
+        let last = ((t - shift) / pace).floor() as i32;
+        for k in last - 30..=last {
+            let u = |j: u32| dice(k as u32, 200 + i, j);
+            let age = t - shift - k as f32 * pace;
+            let up = 0.085 * age * (1.0 - 0.045 * age);
+            let sway = v3(noise3(v3(t * 0.10, i as f32, 0.0)), 0.0, noise3(v3(t * 0.10, i as f32, 9.0))) * (0.010 * age);
+            let at = top + V3::UP * up + (WIND * 0.7) * age + sway + v3(u(0) - 0.5, 0.0, u(1) - 0.5) * (0.006 * age);
+            let r = 0.013 + 0.0125 * age;
+            let dense = 0.24 * step(0.0, 0.3, age) * step(5.9, 2.0, age);
+            let warm = fleck::shine(at, near) * 0.8;
+            air.puffs.push(Puff { at, r, dense, seed: v3(u(2), u(3), u(4)) * 60.0, roll: (u(5) - 0.5) * 0.8 * age, warm });
+        }
+    }
+}
+
+/// The first strokes shake the powder from the tower, the roofs and the great tree: a ring of it runs out over the
+/// square, and glittering dust comes down after it.
+fn shaken(set: &Valley, t: f32, near: &[Lamp], air: &mut Air) {
+    let x = place(t);
+    for (n, stroke) in story::STROKES.iter().take(3).enumerate() {
+        let age = t - when(*stroke);
+        if !(0.0..4.2).contains(&age) || x > shots::PAWS + 1.5 {
+            continue;
+        }
+        let much = [1.0f32, 0.55, 0.35][n];
+        let heart = set.at(land::CHURCH + town::TOWER + v3(0.0, town::PIN - 0.10, 0.0));
+        let wide = 2.3 * (1.0 - (-age * 1.35).exp());
+        for k in 0..46u32 {
+            let u = |j: u32| dice(k, 300 + n as u32, j);
+            let a = (k as f32 + u(0)) / 46.0 * maths::TAU;
+            let r = wide * (0.93 + 0.14 * u(1));
+            let at = heart + v3(a.sin() * r, 0.05 * (u(2) - 0.5) * wide - 0.16 * age * age * 0.4, a.cos() * r);
+            let size = 0.045 + 0.125 * wide;
+            let dense = 0.42 * much * (-age * 1.25).exp() * step(0.0, 0.10, age);
+            let warm = fleck::shine(at, near) * 0.9;
+            air.puffs.push(Puff { at, r: size, dense, seed: v3(u(3), u(4), u(5)) * 60.0, roll: 0.5 * age * (u(6) - 0.5), warm });
+        }
+        for k in 0..2600u32 {
+            let u = |j: u32| dice(k, 310 + n as u32, j);
+            // Off the tree, and off the tower.
+            let (foot, top, reach) = if k % 3 == 0 { (land::CHURCH + town::TOWER, 1.75, 0.26) } else { (V3::ZERO, 1.85, 0.62) };
+            let y = top * u(0);
+            let r = if k % 3 == 0 { reach } else { reach * (1.0 - y / top) + 0.05 } * (0.75 + 0.5 * u(1));
+            let a = u(2) * maths::TAU;
+            let at = |s: f32| {
+                let s = s.max(0.0);
+                let out = r + (0.10 + 0.25 * u(3)) * (1.0 - (-s * 3.0).exp());
+                let fall = 0.10 * s + 0.16 * s * s / (1.0 + 0.8 * s);
+                set.at(foot + v3(a.sin() * out, y - fall, a.cos() * out)) + WIND * s
+            };
+            let late = age - 0.35 * u(4) * (1.0 - y / top);
+            if late <= 0.0 {
+                continue;
+            }
+            let p = at(late);
+            if p.y < set.at(V3::ZERO).y {
+                continue;
+            }
+            let glint = 0.35 + 1.9 * step(0.80, 1.0, noise3(v3(t * 5.0, k as f32 * 3.7, 1.0)).abs() * 1.6);
+            let light = (v3(0.05, 0.065, 0.09) + fleck::shine(p, near)) * glint;
+            let fade = sat((4.2 - age) * 0.8) * much.sqrt();
+            air.flecks.push(Fleck { at: p, to: at(late + 1.0 / 60.0), r: (0.0006 + 0.0010 * u(5) * u(5)) * fade, light, hides: 1.0, since: 0.0 });
+        }
+    }
+}
+
+pub fn breathe(set: &Valley, t: f32, eye: V3, ahead: V3, near: &[Lamp], air: &mut Air) {
+    engine(set, t, near, air);
+    sparks(set, t, 1.0 / 60.0, air);
+    chimneys(set, t, eye, ahead, near, air);
+    shaken(set, t, near, air);
+}

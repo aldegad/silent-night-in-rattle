@@ -1,0 +1,26 @@
+-- What the kernels promise.
+
+pub mod Drum
+pub mod Film
+pub mod Floats
+pub mod Half
+pub mod Small
+pub mod Sound
+pub mod Tree
+pub mod Upper
+pub mod Walk
+pub mod Window
+
+pub from Rattle.kernels.specs.Film use IsGrid, IsInside, IsPlace, IsTile, TILE, tiles_across
+pub from Rattle.kernels.specs.Floats use IsShare, IsSplit, IsUnit
+pub from Rattle.kernels.specs.Tree use
+    AreAllWoven, AreBallsKnown, AreKnown, AreRanked, AreTrisKnown, AreWoven, DEEPEST, IsChecked, IsKnown, IsOneOf, IsRanked, IsSealed, Leads, NOTHING, Pushes,
+    depth_of
+pub from Rattle.kernels.specs.Drum use AreOrdered, AreRested, AreRestedRound, AreThere
+pub from Rattle.kernels.specs.Upper use AreAllModelled, IsMet, IsThere
+pub from Rattle.kernels.specs.Window use IsSpan
+pub from Rattle.kernels.specs.Small use
+    AreFolded, AreShort, IsFilled, IsPut, Tells, before, between, folded, foretold, plain, stream, unfolded, value
+pub from Rattle.kernels.specs.Half use IsFinite, IsFiniteHalf, IsNear, StandsFor, bits_of, packed, packed_size
+pub from Rattle.kernels.specs.Sound use IsHeld, heard, rounded
+pub from RattleIeee.Float use is_nan

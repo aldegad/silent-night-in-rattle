@@ -1,0 +1,499 @@
+//! People with bows. Each has an instrument of their own, sits at a place of their own, and does the same thing as the
+//! others at not quite the same moment. What is written is a line of notes and how loud it is to be; what each hand
+//! makes of it is worked out here, and what comes of that is up to the string.
+
+use crate::body::{self, Wood};
+use crate::bow::{Cord, Gut, Hands};
+use crate::filter::Drift;
+use crate::fourier;
+use crate::{pitch, rise, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+/// The hands are looked at once in so many samples.
+const STEP: usize = 32;
+
+/// How the bow takes a note.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stroke {
+    /// With a bow of its own.
+    Drawn,
+    /// In the same bow as the note before.
+    Tied,
+    /// The finger glides there in the same bow, so that one hears it.
+    Glide,
+    /// With many quick short bows, each player as fast as they can.
+    Shiver,
+}
+
+/// A note of one voice, from when to when, and how much it stands out: nought is as the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    pub from: f64,
+    pub to: f64,
+    pub key: f64,
+    pub lean: f64,
+    pub stroke: Stroke,
+}
+
+/// A group that plays one line.
+#[derive(Clone, Copy)]
+pub struct Group {
+    pub players: usize,
+    /// The instrument: its size against a violin's, and its string.
+    pub size: f64,
+    pub dull: f64,
+    pub gut: Gut,
+    /// The bow in metres to a second, its place, and its weight as a share of what the string can bear, each when they
+    /// play as softly as they can and as loudly.
+    pub speed: [f64; 2],
+    pub place: [f64; 2],
+    pub share: [f64; 2],
+    /// How far the hand shakes, in cents, and how often.
+    pub shake: f64,
+    pub quick: f64,
+    /// Where they sit, in metres: from the middle to the right, and away from the listener. The first two are the front
+    /// desk's place, the last two the rear one's.
+    pub seats: [f64; 4],
+    pub manner: Manner,
+    pub seed: u64,
+}
+
+/// How they play.
+#[derive(Clone, Copy, Debug)]
+pub struct Manner {
+    /// How hard a new bow takes the string.
+    pub bite: f64,
+    /// How far they are apart from each other in time, and in pitch and shake.
+    pub apart: f64,
+    pub loose: f64,
+    /// How sharp the tone's edge is when they play as softly as they can, and as loudly.
+    pub edge: [f64; 2],
+    /// How uneven the rosin is, against what the string has.
+    pub rosin: f64,
+    /// How long the bow stands still where it turns, in seconds, and how late the hand begins to shake.
+    pub still: f64,
+    pub late: f64,
+}
+
+pub const MANNER: Manner = Manner { bite: 0.75, apart: 2.0, loose: 1.6, edge: [0.45, 1.12], rosin: 1.6, still: 0.012, late: 1.2 };
+
+/// What one player gave: where they sit, the first sample, and the sound.
+pub struct Given {
+    pub at: [f64; 2],
+    pub from: usize,
+    pub sound: Vec<f64>,
+}
+
+/// One stroke of the bow.
+#[derive(Clone, Copy)]
+struct Pull {
+    from: f64,
+    to: f64,
+    up: bool,
+    /// How long it takes to come to speed, and to come to rest.
+    comes: f64,
+    goes: f64,
+    shiver: bool,
+    /// How hard it takes the string.
+    bite: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Finger {
+    at: f64,
+    key: f64,
+    slide: f64,
+    lean: f64,
+    to: f64,
+    miss: f64,
+}
+
+fn between(p: [f64; 2], x: f64) -> f64 {
+    p[0] + (p[1] - p[0]) * x
+}
+
+/// From soft to loud in even steps for the ear.
+fn along(p: [f64; 2], x: f64) -> f64 {
+    p[0] * (p[1] / p[0]).powf(x)
+}
+
+/// What one player makes of a line without rests. `force` is how loud the group is to be from moment to moment: 0.2 is
+/// very soft, 1 is as loud as they can.
+fn hands(line: &[Held], g: &Group, dice: &mut Dice, force: &dyn Fn(f64) -> f64, wood: &[f64]) -> (usize, Vec<f64>) {
+    let speed = SPEED as f64;
+    let m = g.manner;
+    let habit = dice.off(0.009) as f64 * m.apart;
+    let mut fingers: Vec<Finger> = Vec::new();
+    let mut pulls: Vec<Pull> = Vec::new();
+    let mut up = dice.unit() < 0.5;
+    for (i, n) in line.iter().enumerate() {
+        // The louder it is, the more they are of one mind.
+        let as_one = 1.0 - 0.60 * rise(0.60, 0.95, force(n.from + 0.05));
+        let late = (if i == 0 { dice.between(-0.026, 0.040) } else { dice.off(0.014) + dice.off(0.014) } as f64 * m.apart + habit) * as_one;
+        let at = n.from + late;
+        let leap = if i == 0 { 0.0 } else { (n.key - line[i - 1].key).abs() };
+        let slide = match n.stroke {
+            Stroke::Glide => dice.between(0.085, 0.17) as f64,
+            _ if leap > 7.5 => 0.012,
+            Stroke::Tied => dice.between(0.012, 0.030) as f64 + 0.004 * leap,
+            _ => dice.between(0.014, 0.040) as f64,
+        };
+        fingers.push(Finger { at, key: n.key + (dice.off(0.06) + dice.off(0.06)) as f64 * m.loose, slide, lean: n.lean, to: n.to, miss: (dice.off(0.10) + dice.off(0.10)) as f64 * m.loose });
+        let shiver = n.stroke == Stroke::Shiver;
+        if i == 0 || n.stroke == Stroke::Drawn || shiver {
+            if let Some(p) = pulls.last_mut() {
+                // The same note again has to be told from the one before by the bow alone.
+                let again = if leap < 0.5 { 2.2 } else { 1.0 };
+                p.to = at - m.still * again * dice.between(0.3, 1.7) as f64;
+                p.goes = 0.030;
+            }
+            up = !up;
+            let soft = 1.0 - force(at).min(1.0);
+            let comes = if i == 0 { 0.045 + 0.13 * soft } else { 0.022 + 0.035 * soft } * dice.between(0.8, 1.3) as f64;
+            let bite = (0.25 + 1.1 * force(at).min(1.0)) * dice.between(0.5, 1.5) as f64 * m.bite;
+            pulls.push(Pull { from: at, to: n.to, up, comes, goes: 0.10, shiver, bite });
+        } else if let Some(p) = pulls.last_mut() {
+            p.to = n.to;
+        }
+        // No bow is long enough for a long loud note. They turn it when they must, and not together.
+        if !shiver {
+            loop {
+                let p = *pulls.last().unwrap();
+                let loud = force(p.from + 0.5).min(1.1);
+                let most = (3.6 - 2.1 * loud) * dice.between(0.85, 1.2) as f64;
+                if p.to - p.from < most * 1.35 {
+                    break;
+                }
+                let turn = p.from + most;
+                let k = pulls.len() - 1;
+                pulls[k].to = turn;
+                pulls[k].goes = 0.035;
+                up = !up;
+                pulls.push(Pull { from: turn, to: p.to, up, comes: 0.035, goes: p.goes, shiver: false, bite: 0.3 * m.bite });
+            }
+        }
+    }
+    let first = fingers[0].at.max(0.0);
+    let last = line[line.len() - 1].to + (dice.off(0.05) + dice.off(0.05)) as f64 * m.apart.min(2.0);
+    if let Some(p) = pulls.last_mut() {
+        p.to = last;
+        p.goes = 0.09 + 0.22 * dice.unit() as f64;
+    }
+    let mut cord = Cord::new(Gut { rough: g.gut.rough * m.rosin, ..g.gut }, dice.bits() as u64);
+    let own = dice.off(0.045) as f64 * m.loose;
+    let rate = g.quick * (1.0 + dice.off(0.17) as f64 * m.loose);
+    let deep = g.shake * (1.0 + dice.off(0.62) as f64 * m.loose.min(1.5));
+    let begins = dice.between(0.03, 0.30) as f64 * m.late;
+    let taste = dice.off(1.0) as f64;
+    let mut wander = Drift::new(dice.bits() as u64, 0.7);
+    let mut unsteady = Drift::new(dice.bits() as u64, 9.0);
+    let mut swell = Drift::new(dice.bits() as u64, 1.7);
+    let mut haste = Drift::new(dice.bits() as u64, 1.5);
+    let mut depth = Drift::new(dice.bits() as u64, 1.0);
+    let mut weight = Drift::new(dice.bits() as u64, 2.6);
+    let mut turn = dice.unit() as f64;
+    // Each player shivers at a pace of their own.
+    let shivers = dice.between(10.5, 14.5) as f64;
+    let mut beat = dice.unit() as f64;
+    let from = (first * speed) as usize;
+    let ends = ((last + 0.7) * speed) as usize;
+    let mut out = vec![0.0f64; ends.max(from) - from];
+    let (mut now, mut pull) = (0usize, 0usize);
+    let mut before: Option<Hands> = None;
+    let mut asked: Vec<f64> = Vec::new();
+    for (b, part) in out.chunks_mut(STEP).enumerate() {
+        let t = (from + b * STEP + STEP) as f64 / speed;
+        while now + 1 < fingers.len() && t >= fingers[now + 1].at - fingers[now + 1].slide * 0.6 {
+            now += 1;
+        }
+        while pull + 1 < pulls.len() && t >= pulls[pull + 1].from {
+            pull += 1;
+        }
+        let n = fingers[now];
+        let was = if now > 0 { fingers[now - 1] } else { Finger { key: n.key - 0.12, slide: 0.05, ..n } };
+        let start = n.at - n.slide * 0.6;
+        let moved = rise(0.0, n.slide, t - start);
+        // It lands a little off, and the ear brings it home.
+        let key = was.key + (n.key - was.key) * moved;
+        let home = n.miss * (-(t - n.at).max(0.0) / 0.16).exp() * moved;
+        let lean = was.lean + (n.lean - was.lean) * rise(0.0, 0.10, t - start);
+        let level = (force(t) + lean).max(0.02).min(1.25);
+        // The hand shakes once the finger is down, more when the music burns.
+        turn += (rate + 0.70 * haste.next(STEP) + 0.7 * (level - 0.6)) * STEP as f64 / speed;
+        let settled = rise(begins, begins + 0.30 * m.late, t - n.at);
+        let keeps = 0.45 / (m.late * m.late);
+        let held = if now == 0 { settled } else { keeps + (1.0 - keeps) * settled };
+        // It blooms in the middle of a long note, and before the last one ends the hand comes to rest.
+        let long = (n.to - n.at).max(0.05);
+        let u = ((t - n.at) / long).max(0.0).min(1.0);
+        let rests = if now + 1 == fingers.len() { 0.85 * rise(0.55, 1.0, u) } else { 0.0 };
+        let bloom = (1.0 + 0.40 * (long / 1.2).min(1.0) * ((u * TAU * 0.5).sin() - 0.6) - rests) * (1.0 + 0.42 * depth.next(STEP));
+        // The finger rolls back further than forth.
+        let shape = (turn * TAU).sin() + 0.14 * (turn * 2.0 * TAU + 0.7).sin() - 0.12;
+        let off = deep * held * bloom.max(0.0) * (0.35 + 0.80 * level) * shape + 3.4 * m.loose * wander.next(STEP) + 1.8 * m.loose * unsteady.next(STEP);
+        let f = pitch(key + home + own + off * 0.01);
+        // A long note swells to its middle and gives way to the next one.
+        let whole = (n.to - n.at).max(0.05);
+        let u = ((t - n.at) / whole).max(0.0).min(1.0);
+        let arch = 0.105 * (whole / 1.0).min(1.0) * ((u * TAU * 0.5).sin() - 0.55);
+        // Where it is loud, they lean into every new bow.
+        let accent = 0.13 * rise(0.60, 0.95, level) * (-(t - pulls[pull].from).max(0.0) / 0.24).exp();
+        let level = (level + arch * (1.0 + 0.8 * rise(0.6, 0.95, level)) + accent + 0.040 * m.loose * swell.next(STEP)).max(0.0);
+        let p = pulls[pull];
+        let mut go = rise(p.from, p.from + p.comes, t) * (1.0 - rise(p.to - p.goes, p.to, t));
+        let mut dir = if p.up { 1.0 } else { -1.0 };
+        let mut rest = 0.35 + 0.65 * go;
+        // The hair is laid on before it moves, and lets up once the string speaks.
+        let since = t - p.from;
+        let bite = p.bite * (1.0 - (-since.max(0.0) / 0.012).exp()) * (-since.max(0.0) / 0.055).exp();
+        if p.shiver {
+            beat += shivers * (1.0 + 0.06 * haste.next(0)) * STEP as f64 / speed;
+            let s = (beat * TAU * 0.5).sin();
+            dir = if s < 0.0 { -1.0 } else { 1.0 };
+            go *= s.abs().powf(0.55);
+            rest = 0.7;
+        }
+        let v = along(g.speed, level);
+        let place = between(g.place, level) * (1.0 + 0.10 * taste);
+        let share = between(g.share, level) * (1.0 + 0.10 * weight.next(STEP));
+        let gone = t > p.to && pull + 1 == pulls.len();
+        // While the finger glides the bow goes easy, so that the way is heard less than the goal.
+        if n.slide > 0.06 && now > 0 {
+            let x = (t - start) / n.slide;
+            go *= 1.0 - 0.45 * rise(-0.3, 0.4, x) * (1.0 - rise(0.7, 1.5, x));
+        }
+        let hand = Hands { f, speed: v * go * dir * (1.0 + 0.22 * bite), press: if gone { 0.0 } else { share * v * rest * (1.0 + bite) / (place * 0.48) }, place, edge: along(m.edge, level.min(1.1)) * (1.0 + 0.35 * bite) };
+        let last = before.unwrap_or(Hands { speed: 0.0, ..hand });
+        cord.go(&last, &hand, part);
+        before = Some(hand);
+        asked.push(if gone { 0.0 } else { hand.speed });
+    }
+    let mut out = fourier::through(&out, wood);
+    listens(&mut out, &asked);
+    (from, out)
+}
+
+/// A player hears what comes out. Where the box takes up a note of its own accord and booms, they give it less bow, and
+/// where one will not speak they give it a little more. `asked` is the speed of the bow at each step.
+fn listens(out: &mut [f64], asked: &[f64]) {
+    let k = (-(STEP as f64) / (0.060 * SPEED as f64)).exp();
+    let mut heard: Vec<f64> = out.chunks(STEP).take(asked.len()).map(|c| c.iter().map(|x| x * x).sum::<f64>() / STEP as f64).collect();
+    let mut given: Vec<f64> = asked.iter().map(|v| v * v).collect();
+    evened(&mut heard, k);
+    evened(&mut given, k);
+    let top = given.iter().fold(0.0f64, |a, b| a.max(*b));
+    let off: Vec<Option<f64>> = heard.iter().zip(&given).map(|(h, g)| if *g > 0.01 * top && *h > 0.0 { Some(4.342_944_819 * (h / g).ln()) } else { None }).collect();
+    let mut row: Vec<f64> = off.iter().filter_map(|x| *x).collect();
+    if row.len() < 20 {
+        return;
+    }
+    row.sort_by(|a, b| a.total_cmp(b));
+    let middle = row[row.len() / 2];
+    let mut now = 0.0f64;
+    let mut gain: Vec<f64> = off.iter().map(|x| {
+        if let Some(d) = x {
+            let d = d - middle;
+            now = if d > 1.5 { -0.85 * (d - 1.5) } else if d < -4.0 { (-0.5 * (d + 4.0)).min(4.0) } else { 0.0 };
+        }
+        now
+    }).collect();
+    evened(&mut gain, k);
+    let mut g = crate::db(gain[0]);
+    for (part, to) in out.chunks_mut(STEP).zip(gain.iter().chain(std::iter::repeat(&gain[gain.len() - 1]))) {
+        let to = crate::db(*to);
+        for (i, x) in part.iter_mut().enumerate() {
+            *x *= g + (to - g) * i as f64 / STEP as f64;
+        }
+        g = to;
+    }
+}
+
+/// Smooths a row from both ends, so that nothing comes late.
+fn evened(row: &mut [f64], k: f64) {
+    let mut z = row[0];
+    for x in row.iter_mut() {
+        z = *x + (z - *x) * k;
+        *x = z;
+    }
+    for x in row.iter_mut().rev() {
+        z = *x + (z - *x) * k;
+        *x = z;
+    }
+}
+
+/// Everything that a group makes of its line. After a rest they begin anew.
+pub fn play(line: &[Held], g: &Group, force: &dyn Fn(f64) -> f64) -> Vec<Given> {
+    some(line, g, force, 0, g.players)
+}
+
+/// What the players from `first` up to `last` make of it.
+pub fn some(line: &[Held], g: &Group, force: &dyn Fn(f64) -> f64, first: usize, last: usize) -> Vec<Given> {
+    let mut all = Vec::new();
+    for k in first..last.min(g.players) {
+        let mut dice = Dice::new(g.seed * 1009 + k as u64 * 31 + 7);
+        let wood = body::answer(&Wood { size: g.size * (1.0 + dice.off(0.030) as f64), dull: g.dull, seed: g.seed * 101 + k as u64 });
+        let row = if g.players > 1 { k as f64 / (g.players - 1) as f64 } else { 0.0 };
+        let at = [
+            g.seats[0] + (g.seats[2] - g.seats[0]) * row + dice.off(0.45) as f64,
+            g.seats[1] + (g.seats[3] - g.seats[1]) * row + dice.off(0.45) as f64,
+        ];
+        let mut sound: Vec<f64> = Vec::new();
+        let mut begin = 0usize;
+        let mut from = 0;
+        for i in 1..line.len() + 1 {
+            if i == line.len() || line[i].from > line[i - 1].to + 0.02 {
+                let (start, part) = hands(&line[from..i], g, &mut dice, force, &wood);
+                if sound.is_empty() {
+                    begin = start;
+                }
+                let need = start + part.len() - begin;
+                if sound.len() < need {
+                    sound.resize(need, 0.0);
+                }
+                for (o, x) in sound[start - begin..].iter_mut().zip(&part) {
+                    *o += x;
+                }
+                from = i;
+            }
+        }
+        all.push(Given { at, from: begin, sound });
+    }
+    all
+}
+
+const VIOLIN: Gut = Gut { bridge: 6_500.0, finger: 4_800.0, back: 0.990, rough: 0.12 };
+const VIOLA: Gut = Gut { bridge: 5_600.0, finger: 4_000.0, back: 0.990, rough: 0.12 };
+const CELLO: Gut = Gut { bridge: 4_600.0, finger: 3_400.0, back: 0.990, rough: 0.12 };
+const BASS: Gut = Gut { bridge: 3_600.0, finger: 2_600.0, back: 0.990, rough: 0.14 };
+
+pub fn violins(players: usize, second: bool) -> Group {
+    Group {
+        players,
+        size: 1.0,
+        dull: 0.0,
+        gut: VIOLIN,
+        speed: [0.055, 0.70],
+        place: [0.135, 0.085],
+        share: [0.34, 0.46],
+        shake: if second { 28.0 } else { 31.0 },
+        quick: 5.7,
+        seats: if second { [-1.6, 3.2, -4.4, 7.0] } else { [-2.6, 1.4, -6.8, 5.2] },
+        manner: MANNER,
+        seed: if second { 12 } else { 11 },
+    }
+}
+
+pub fn violas(players: usize) -> Group {
+    Group {
+        players,
+        size: 1.24,
+        dull: 1.0,
+        gut: VIOLA,
+        speed: [0.055, 0.66],
+        place: [0.130, 0.085],
+        share: [0.36, 0.48],
+        shake: 26.0,
+        quick: 5.4,
+        seats: [1.2, 3.0, 3.8, 6.8],
+        manner: MANNER,
+        seed: 13,
+    }
+}
+
+pub fn cellos(players: usize) -> Group {
+    Group {
+        players,
+        size: 2.45,
+        dull: 3.6,
+        gut: CELLO,
+        speed: [0.050, 0.55],
+        place: [0.125, 0.080],
+        share: [0.38, 0.52],
+        shake: 25.0,
+        quick: 5.3,
+        seats: [2.6, 1.4, 6.2, 5.0],
+        manner: MANNER,
+        seed: 14,
+    }
+}
+
+/// One cello, near the front, with a tone that carries.
+pub fn soloist() -> Group {
+    Group {
+        dull: 2.4,
+        shake: 24.0,
+        quick: 5.5,
+        seats: [0.9, 1.6, 0.9, 1.6],
+        manner: Manner { bite: 0.7, apart: 0.8, loose: 0.8, edge: [0.60, 1.35], rosin: 1.8, still: 0.010, late: 1.0 },
+        seed: 77,
+        ..cellos(1)
+    }
+}
+
+pub fn basses(players: usize) -> Group {
+    Group {
+        players,
+        size: 4.1,
+        dull: 4.5,
+        gut: BASS,
+        speed: [0.050, 0.45],
+        place: [0.120, 0.080],
+        share: [0.42, 0.55],
+        shake: 13.0,
+        quick: 4.8,
+        seats: [5.6, 6.2, 8.6, 7.8],
+        manner: MANNER,
+        seed: 15,
+    }
+}
+
+/// The same people without their bows: each plucks with a finger, and nobody quite together.
+pub fn pluck(line: &[Held], g: &Group, force: &dyn Fn(f64) -> f64) -> Vec<Given> {
+    let speed = SPEED as f64;
+    let mut all = Vec::new();
+    if line.is_empty() {
+        return all;
+    }
+    let begin = ((line[0].from - 0.08).max(0.0) * speed) as usize;
+    let ends = ((line[line.len() - 1].from + 1.8) * speed) as usize;
+    // They go by the first desk, and that is no clock: now it pulls a little and now it waits, and never plucks twice alike.
+    let mut desk = Dice::new(g.seed * 77 + 5);
+    let led: Vec<(f64, f64)> = line.iter().map(|_| ((desk.off(0.010) + desk.off(0.010)) as f64 + 0.004, desk.off(0.10) as f64)).collect();
+    for k in 0..g.players {
+        let mut dice = Dice::new(g.seed * 1021 + k as u64 * 43 + 9);
+        let wood = body::answer(&Wood { size: g.size * (1.0 + dice.off(0.030) as f64), dull: g.dull * 0.6, seed: g.seed * 101 + k as u64 });
+        let row = if g.players > 1 { k as f64 / (g.players - 1) as f64 } else { 0.0 };
+        let at = [g.seats[0] + (g.seats[2] - g.seats[0]) * row, g.seats[1] + (g.seats[3] - g.seats[1]) * row];
+        let mut sound = vec![0.0f64; ends - begin];
+        for (n, lead) in line.iter().zip(&led) {
+            let when = n.from + lead.0 + (dice.off(0.012) + dice.off(0.012)) as f64;
+            let level = (force(n.from) + n.lean + lead.1 + dice.off(0.09) as f64).max(0.05).min(1.1);
+            let f = pitch(n.key + dice.off(0.06) as f64);
+            let long = (0.75 * (200.0 / f).powf(0.35)).min(1.5);
+            let bright = dice.between(0.75, 1.35) as f64;
+            let gut = Gut { bridge: g.gut.bridge * 1.1 * bright, finger: g.gut.finger * 0.62 * bright, ..g.gut };
+            // What is left after each end, so that it falls by 60 decibels in `long`.
+            let ring = (-6.9 / (long * f * 2.0)).exp();
+            let raw = crate::bow::pluck(gut, f, dice.between(0.13, 0.27) as f64, 0.000_85 - 0.000_45 * level, ring, long * 1.1, dice.bits() as u64);
+            let first = ((when - 0.010) * speed) as usize;
+            let e = crate::db(-26.0 + 26.0 * level);
+            for (i, x) in raw.iter().enumerate() {
+                if first + i >= begin && first + i - begin < sound.len() {
+                    sound[first + i - begin] += x * e;
+                }
+            }
+            // The skin of the fingertip leaves the string with a small rough noise.
+            let mut skin = crate::filter::Hiss::new(dice.bits() as u64);
+            let slip = first + (0.010 * speed) as usize;
+            for i in 0..(0.012 * speed) as usize {
+                if slip + i >= begin && slip + i - begin < sound.len() {
+                    let t = i as f64 / speed;
+                    sound[slip + i - begin] += skin.next() * (-t / 0.002_2).exp() * (1.0 - (-t / 0.000_25).exp()) * 0.16 * e * bright;
+                }
+            }
+        }
+        all.push(Given { at, from: begin, sound: fourier::through(&sound, &wood) });
+    }
+    all
+}
