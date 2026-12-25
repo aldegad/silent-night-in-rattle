@@ -1,0 +1,85 @@
+//! The glow that a lens spreads about bright things: the light above a knee, halved in size again and again, and laid
+//! back at every size.
+
+use crate::by_rows;
+use maths::{v3, V3};
+
+struct Level {
+    w: usize,
+    h: usize,
+    at: Vec<V3>,
+}
+
+fn pixel(l: &Level, x: i32, y: i32) -> V3 {
+    let x = x.max(0).min(l.w as i32 - 1) as usize;
+    let y = y.max(0).min(l.h as i32 - 1) as usize;
+    l.at[y * l.w + x]
+}
+
+/// Half the size, by a filter of four by four.
+fn smaller(l: &Level, threads: usize) -> Level {
+    let (w, h) = ((l.w / 2).max(1), (l.h / 2).max(1));
+    let k = [0.125f32, 0.375, 0.375, 0.125];
+    let at = by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let mut s = V3::ZERO;
+            for j in 0..4 {
+                for i in 0..4 {
+                    s += pixel(l, 2 * x as i32 + i as i32 - 1, 2 * y as i32 + j as i32 - 1) * (k[i] * k[j]);
+                }
+            }
+            *o = s;
+        }
+    });
+    Level { w, h, at }
+}
+
+/// A place in a level, by weights that make the squares of it vanish (a quadratic spline).
+fn smooth(l: &Level, x: f32, y: f32) -> V3 {
+    let (cx, cy) = ((x + 0.5).floor(), (y + 0.5).floor());
+    let weights = |t: f32| -> [f32; 3] { [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)] };
+    let (a, b) = (weights(x - cx), weights(y - cy));
+    let mut s = V3::ZERO;
+    for j in 0..3 {
+        for i in 0..3 {
+            s += pixel(l, cx as i32 + i as i32 - 1, cy as i32 + j as i32 - 1) * (a[i] * b[j]);
+        }
+    }
+    s
+}
+
+/// Lays the glow over a picture.
+pub fn bloom(picture: &[V3], w: usize, h: usize, threads: usize, knee: f32, strength: f32) -> Vec<V3> {
+    let mut bright = Vec::with_capacity(w * h);
+    for c in picture {
+        let m = c.most();
+        let over = (m - knee).max(0.0);
+        // Very bright points are held back, or one of them would fog the picture.
+        let k = if m > 0.0 { over / m * (1.0 / (1.0 + over * 0.035)) } else { 0.0 };
+        bright.push(*c * k);
+    }
+    let mut levels = vec![Level { w, h, at: bright }];
+    for _ in 0..7 {
+        let l = &levels[levels.len() - 1];
+        if l.w < 8 || l.h < 8 {
+            break;
+        }
+        let next = smaller(l, threads);
+        levels.push(next);
+    }
+    // Narrow glows keep their colour, and wide ones turn to gold.
+    let share = [0.0f32, 0.30, 0.26, 0.20, 0.14, 0.095, 0.060, 0.040];
+    let gold = v3(1.0, 0.80, 0.52);
+    by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let mut s = picture[y * w + x];
+            for (k, l) in levels.iter().enumerate().skip(1) {
+                let f = 1.0 / (1u32 << k) as f32;
+                let g = smooth(l, (x as f32 + 0.5) * f - 0.5, (y as f32 + 0.5) * f - 0.5);
+                let tint = V3::ONE.lerp(gold, (k as f32 / 7.0).min(1.0) * 0.7);
+                s += g * tint * (share[k] * strength);
+            }
+            *o = s;
+        }
+    })
+}

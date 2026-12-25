@@ -1,0 +1,152 @@
+//! The snow that swirls in the globe. The water turns slowly about the upright and rolls over itself, by the curl of
+//! a noise, which neither gathers nor thins, and the flakes ride on it as they sink.
+
+use crate::ground::lie;
+use crate::kinds::*;
+use crate::mesh::{Mesh, Stuff};
+use maths::{noise3, step, v3, Dice, Frame, PI, TAU, V3};
+
+pub const FLAKES: usize = 760;
+pub const MOTES: usize = 620;
+const WALL: f32 = 0.945;
+
+/// The noise whose curl moves the water, damped near the glass so that nothing flows through it.
+fn stream(p: V3, t: f32) -> V3 {
+    let k = 2.1;
+    let a = v3(
+        noise3(v3(p.x * k, p.y * k + 13.7, p.z * k + t * 0.10)),
+        noise3(v3(p.x * k + 31.4, p.y * k + t * 0.10, p.z * k)),
+        noise3(v3(p.x * k + t * 0.10, p.y * k, p.z * k + 57.9)),
+    );
+    let r = p.length() / WALL;
+    a * (0.085 * step(1.0, 0.62, r))
+}
+
+pub fn flow(p: V3, t: f32) -> V3 {
+    let e = 0.012;
+    let (dx, dy, dz) = (v3(e, 0.0, 0.0), v3(0.0, e, 0.0), v3(0.0, 0.0, e));
+    let (x0, x1) = (stream(p - dx, t), stream(p + dx, t));
+    let (y0, y1) = (stream(p - dy, t), stream(p + dy, t));
+    let (z0, z1) = (stream(p - dz, t), stream(p + dz, t));
+    let k = 1.0 / (2.0 * e);
+    let curl = v3(
+        (y1.z - y0.z) - (z1.y - z0.y),
+        (z1.x - z0.x) - (x1.z - x0.z),
+        (x1.y - x0.y) - (y1.x - y0.x),
+    ) * k;
+    // Shaken a while ago: it still turns, and slows.
+    let spin = 0.16 + 0.22 * (-t * 0.085).exp();
+    let r = (p.x * p.x + p.z * p.z).sqrt();
+    let swirl = v3(-p.z, 0.0, p.x) * (spin * step(1.02, 0.25, r / WALL));
+    curl + swirl
+}
+
+#[derive(Clone, Copy)]
+struct Drop {
+    at: V3,
+    /// Since when it falls. It grows in, so that none springs up at once.
+    born: f32,
+}
+
+fn high(dice: &mut Dice) -> V3 {
+    loop {
+        let p = v3(dice.off(0.85), dice.between(0.25, 0.92), dice.off(0.85));
+        if p.length() < WALL - 0.03 {
+            return p;
+        }
+    }
+}
+
+fn anywhere(dice: &mut Dice) -> V3 {
+    loop {
+        let p = v3(dice.off(0.93), dice.between(-0.42, 0.93), dice.off(0.93));
+        if p.length() < WALL - 0.02 && p.y > lie(p.x, p.z) + 0.02 {
+            return p;
+        }
+    }
+}
+
+/// Where all of them are after `t` seconds.
+fn ride(n: usize, seed: u64, sink: f32, t: f32) -> Vec<Drop> {
+    let mut out = Vec::with_capacity(n);
+    let dt = 1.0 / 24.0;
+    for i in 0..n {
+        let mut dice = Dice::new(seed + i as u64 * 7919);
+        let mut d = Drop { at: anywhere(&mut dice), born: -9.0 };
+        let fall = sink * dice.between(0.65, 1.35);
+        let steps = (t / dt).ceil() as usize;
+        for k in 0..steps {
+            let now = k as f32 * dt;
+            let h = dt.min(t - now);
+            let v = flow(d.at, now) - V3::UP * fall;
+            let mut p = d.at + v * h;
+            let l = p.length();
+            if l > WALL {
+                p = p * (WALL / l);
+            }
+            d.at = p;
+            if p.y < lie(p.x, p.z) + 0.004 {
+                d = Drop { at: high(&mut dice), born: now };
+            }
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// One arm of a crystal lies along `a`, and `b` is across it.
+fn arm(m: &mut Mesh, c: V3, a: V3, b: V3, n: V3, r: f32, shape: u32, stuff: Stuff) {
+    let mut blade = |from: V3, to: V3, w: f32| {
+        let d = (to - from).unit();
+        let s = d.cross(n).unit() * w;
+        let mid = from.lerp(to, 0.45);
+        let i0 = m.vertex(from, n, 0.0, 0.0);
+        let i1 = m.vertex(mid + s, (n + s.unit() * 0.5).unit(), 0.5, 1.0);
+        let i2 = m.vertex(to, n, 1.0, 0.0);
+        let i3 = m.vertex(mid - s, (n - s.unit() * 0.5).unit(), 0.5, 1.0);
+        m.face(i0, i1, i2, stuff);
+        m.face(i0, i2, i3, stuff);
+    };
+    blade(c, c + a * r, r * 0.075);
+    let twigs: &[(f32, f32)] = match shape {
+        0 => &[(0.38, 0.30), (0.62, 0.26)],
+        1 => &[(0.30, 0.22), (0.50, 0.32), (0.72, 0.20)],
+        _ => &[(0.52, 0.36)],
+    };
+    for (at, long) in twigs {
+        for hand in [-1.0f32, 1.0] {
+            let p = c + a * (r * at);
+            blade(p, p + (a * 0.5 + b * (0.866 * hand)) * (r * long), r * 0.055);
+        }
+    }
+}
+
+/// The flakes and the finer motes at `t` seconds, as a mesh of their own.
+pub fn snow(t: f32) -> Mesh {
+    let mut m = Mesh::new();
+    for (i, d) in ride(FLAKES, 900_001, 0.036, t).iter().enumerate() {
+        let mut dice = Dice::new(5_000_000 + i as u64 * 104_729);
+        let r = 0.0066 + 0.0100 * dice.unit().powf(2.4);
+        let grown = step(0.0, 0.8, t - d.born);
+        let axis = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)).unit();
+        let n = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)).unit();
+        let rate = dice.between(0.5, 2.2);
+        let n = n.spin(axis, rate * t);
+        let f = Frame::about(n);
+        let first = dice.unit() * TAU + 0.6 * t * dice.off(1.0);
+        let shape = dice.bits() % 3;
+        let stuff = Stuff { kind: FLAKE, tag: (dice.bits() & 1023) as u16 };
+        let r = r * grown.max(0.02);
+        for k in 0..6 {
+            let a = first + k as f32 * PI / 3.0;
+            let (s, c) = (a.sin(), a.cos());
+            arm(&mut m, d.at, f.s * c + f.t * s, f.t * c - f.s * s, n, r, shape, stuff);
+        }
+    }
+    for (i, d) in ride(MOTES, 77_000_003, 0.017, t).iter().enumerate() {
+        let mut dice = Dice::new(9_000_000 + i as u64 * 15_485_863);
+        let r = (0.0009 + 0.0011 * dice.unit()) * step(0.0, 0.8, t - d.born).max(0.05);
+        m.ball(d.at, r, Stuff { kind: DUST, tag: 0 });
+    }
+    m
+}

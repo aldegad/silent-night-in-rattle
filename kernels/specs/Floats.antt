@@ -1,0 +1,25 @@
+-- Numbers between 0 and 1.
+
+from RattleIeee.Arithmetic use sub
+from RattleIeee.Compare use le, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, fin
+from RattleIntegers.Integer use pos
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+abbrev pub zero : Float
+zero = fin false 0 (pos 0)
+
+abbrev pub one : Float
+one = fin false 1 (pos 0)
+
+-- No NaN is, since `le` is false on one.
+abbrev pub IsShare : Float → Type 0
+IsShare x = (le zero x ≡ true) × (le x one ≡ true)
+
+abbrev pub IsUnit : Float → Type 0
+IsUnit x = (le zero x ≡ true) × (lt x one ≡ true)
+
+abbrev pub IsSplit : (back through : Float) → Type 0
+IsSplit back through = IsShare back × (through ≡ sub binary32 one back) × IsShare through

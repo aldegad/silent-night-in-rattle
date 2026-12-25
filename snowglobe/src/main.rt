@@ -1,0 +1,239 @@
+//! SILENT NIGHT IN RATTLE: a snow globe on Christmas Eve, made and lit and filmed by this one program.
+#![dialect(Rust)]
+
+mod card;
+mod shots;
+
+use card::{Card, Facts};
+use maths::{step, v3, V3};
+use post::steady::{steady, Kept, REACH};
+use post::tone::Grade;
+use render::{expose, Camera, Film, Plan};
+use scene::Stage;
+use shots::{Pose, Way};
+use std::fs;
+use std::io::Write;
+use std::time::Instant;
+
+const GRADE: Grade = Grade { exposure: 1.0, vignette: 0.35, grain: 0.018, colour: 1.06 };
+/// The shutter is open for half of the time from one picture to the next.
+const OPEN: f32 = 0.5 / story::RATE as f32;
+/// How many times in that the lens and the snow are looked at.
+const POSES: usize = 32;
+const MOMENTS: usize = 16;
+const WIDE: f32 = 16.0 / 9.0;
+
+fn number(at: usize, otherwise: f32) -> f32 {
+    std::env::args().nth(at).and_then(|s| s.parse::<f32>().ok()).unwrap_or(otherwise)
+}
+
+fn word(at: usize) -> String {
+    std::env::args().nth(at).unwrap_or_default()
+}
+
+/// From light to screen colours: the lens's glow, the curve, and the grain.
+fn finish(light: &[V3], w: usize, h: usize, threads: usize, grade: &Grade, frame: u32) -> Vec<V3> {
+    let picture = post::bloom::bloom(light, w, h, threads, 1.0, 0.55);
+    post::tone::develop(&picture, w, h, threads, grade, frame)
+}
+
+/// The light of one picture on its own.
+fn alone(film: &Film, threads: usize) -> Vec<V3> {
+    let mut light = post::clean::clean(film, threads, 4, 3.0);
+    add_sharp(&mut light, film);
+    light
+}
+
+/// Adds what has no noise: the discs of far lights, and the flashes of the snow.
+fn add_sharp(light: &mut [V3], film: &Film) {
+    for (i, p) in light.iter_mut().enumerate() {
+        *p += film.discs[i] + film.spark[i];
+    }
+}
+
+fn plan(width: usize, mean: f32, threads: usize, frame: u32) -> Plan {
+    let base = if mean <= 12.0 { mean.max(1.0) as u32 } else { 8 + (mean as u32 - 8) / 8 };
+    Plan { width, height: width * 9 / 16, base, most: (mean * 8.0) as u32, mean, frame, threads, limit: 10.0 }
+}
+
+fn write(light: &[V3], w: usize, h: usize, out: &str, threads: usize, frame: u32) {
+    let rgb = post::tone::bytes(&finish(light, w, h, threads, &GRADE, frame), w, frame);
+    save(out, &post::png::png(&rgb, w, h));
+}
+
+/// Writes a file so that it is there whole or not at all.
+fn save(out: &str, bytes: &[u8]) {
+    let part = format!("{out}.part");
+    if let Err(e) = fs::write(&part, bytes).and_then(|_| fs::rename(&part, out)) {
+        eprintln!("{out}: {e}");
+    }
+}
+
+/// The lens and the snow over the time that the shutter is open.
+fn moments(way: &Way, stage: &mut Stage, t: f32, aspect: f32) -> Vec<Camera> {
+    let mut times = Vec::new();
+    for k in 0..MOMENTS {
+        times.push(t + OPEN * (k as f32 + 0.5) / MOMENTS as f32);
+    }
+    stage.at_times(&times);
+    (0..POSES).map(|k| way.pose(t + OPEN * (k as f32 + 0.5) / POSES as f32).camera(aspect)).collect()
+}
+
+/// Pictures from views given in a file, one to a line: a name, the time, the eye, what it looks at, angle, focus, lens.
+fn views() {
+    let (list, width, mean, dir, threads) = (word(2), number(3, 640.0) as usize, number(4, 16.0), word(5), number(6, 14.0) as usize);
+    let text = fs::read_to_string(&list).unwrap_or_default();
+    let mut stage = Stage::new(0.0);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 11 {
+            continue;
+        }
+        let n: Vec<f32> = parts[1..].iter().map(|s| s.parse::<f32>().unwrap_or(0.0)).collect();
+        let pose = Pose { eye: v3(n[1], n[2], n[3]), to: v3(n[4], n[5], n[6]), angle: n[7], focus: n[8], lens: n[9] };
+        let start = Instant::now();
+        stage.at_times(&[n[0]]);
+        let plan = plan(width, mean, threads, 0);
+        let begun = Instant::now();
+        let (film, rays) = expose(&stage, &[pose.camera(WIDE)], &plan);
+        let took = begun.elapsed().as_secs_f64();
+        write(&alone(&film, threads), film.width, film.height, &format!("{dir}/{}.png", parts[0]), threads, 0);
+        let noise = film.noise() as f64;
+        println!(
+            "{}: {took:.2} s of {:.2} s, {:.1} million rays, {:.1} million/s, noise {noise:.3}, cost {:.2}",
+            parts[0],
+            start.elapsed().as_secs_f64(),
+            rays as f64 * 1e-6,
+            rays as f64 * 1e-6 / took,
+            noise * noise * took
+        );
+    }
+}
+
+/// Pictures of the film from one to another, some left out for a quick look.
+fn reel() {
+    let (from, to, step) = (number(2, 0.0) as u32, number(3, 750.0) as u32, number(4, 5.0) as u32);
+    let (width, mean, dir, threads) = (number(5, 480.0) as usize, number(6, 8.0), word(7), number(8, 14.0) as usize);
+    let mut stage = Stage::new(0.0);
+    let way = Way::new(&stage.door);
+    let start = Instant::now();
+    let mut sum = 0u64;
+    let mut frame = from;
+    while frame < to {
+        let t = frame as f32 / story::RATE as f32;
+        let cameras = moments(&way, &mut stage, t, WIDE);
+        let (film, rays) = expose(&stage, &cameras, &plan(width, mean, threads, frame));
+        sum += rays;
+        write(&alone(&film, threads), film.width, film.height, &format!("{dir}/f{frame:04}.png"), threads, frame);
+        frame += step.max(1);
+    }
+    println!("{:.1} s, {:.1} million rays", start.elapsed().as_secs_f64(), sum as f64 * 1e-6);
+}
+
+fn light_at(dir: &str, frame: u32) -> String {
+    format!("{dir}/l{frame:04}.half")
+}
+
+/// The film's light, picture by picture, each mixed with those about it. It is kept on the disk as it is, to be
+/// developed later. Pictures that are there already are left alone, so that the work can be broken off and taken up.
+fn film() {
+    let (from, to) = (number(2, 0.0) as u32, number(3, story::FRAMES as f32) as u32);
+    let (width, mean, dir, threads) = (number(4, 1920.0) as usize, number(5, 64.0), word(6), number(7, 14.0) as usize);
+    let mut stage = Stage::new(0.0);
+    let way = Way::new(&stage.door);
+    let mut row: Vec<(u32, Kept)> = Vec::new();
+    let mut next = 0u32;
+    for frame in from..to.min(story::FRAMES) {
+        let out = light_at(&dir, frame);
+        if fs::metadata(&out).is_ok() {
+            continue;
+        }
+        let (first, last) = (frame.saturating_sub(REACH), (frame + REACH).min(story::FRAMES - 1));
+        row.retain(|(f, _)| *f >= first);
+        next = next.max(first);
+        while next <= last {
+            let begun = Instant::now();
+            let cameras = moments(&way, &mut stage, next as f32 / story::RATE as f32, WIDE);
+            let (film, rays) = expose(&stage, &cameras, &plan(width, mean, threads, next));
+            let noise = film.noise();
+            row.push((next, Kept::new(film, threads)));
+            println!("frame {next}: {rays} rays, {:.2} s, noise {noise:.2}", begun.elapsed().as_secs_f64());
+            next += 1;
+        }
+        let begun = Instant::now();
+        let at = row.iter().position(|(f, _)| *f == frame).unwrap_or(0);
+        let kept: Vec<&Kept> = row.iter().map(|(_, k)| k).collect();
+        let mut light = steady(&kept, at, threads, 5, 2.2);
+        add_sharp(&mut light, &kept[at].film);
+        save(&out, &post::half::pack(&light));
+        println!("light {frame}: {:.2} s", begun.elapsed().as_secs_f64());
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// The light of a frame with the fade at the beginning and the card at the end.
+fn told(dir: &str, frame: u32, card: &Card) -> Option<Vec<V3>> {
+    let bytes = fs::read(light_at(dir, frame)).ok()?;
+    let mut light = post::half::unpack(&bytes);
+    let t = frame as f32 / story::RATE as f32;
+    let up = step(-0.10, story::OPEN, t);
+    if up < 1.0 {
+        for p in light.iter_mut() {
+            *p = *p * (up * up);
+        }
+    }
+    card.lay(&mut light, t - story::CARD);
+    Some(light)
+}
+
+fn facts(rays: f32) -> Facts {
+    let size = std::env::current_exe().and_then(fs::metadata).map(|m| m.len()).unwrap_or(0);
+    Facts { size, rays: rays as u64 * 1_000_000 }
+}
+
+/// Develops the light: to a stream of video on the standard output, or to pictures in a folder.
+fn develop() {
+    let (from, to) = (number(2, 0.0) as u32, number(3, story::FRAMES as f32) as u32);
+    let (width, dir, rays, out, threads) = (number(4, 1920.0) as usize, word(5), number(6, 0.0), word(7), number(8, 14.0) as usize);
+    let height = width * 9 / 16;
+    let card = Card::new(width, height, &facts(rays));
+    let mut pipe = std::io::stdout();
+    if out == "-" {
+        let _ = pipe.write_all(&post::video::head(width, height, story::RATE));
+    }
+    for frame in from..to.min(story::FRAMES) {
+        let Some(light) = told(&dir, frame, &card) else {
+            eprintln!("frame {frame} is missing");
+            if out == "-" {
+                std::process::exit(1);
+            }
+            continue;
+        };
+        if out == "-" {
+            let picture = finish(&light, width, height, threads, &GRADE, frame);
+            if pipe.write_all(&post::video::frame(&picture, width, height, frame)).is_err() {
+                std::process::exit(1);
+            }
+        } else {
+            write(&light, width, height, &format!("{out}/f{frame:04}.png"), threads, frame);
+        }
+    }
+    eprintln!("{}", facts(rays).told());
+}
+
+fn main() {
+    match word(1).as_str() {
+        "views" => views(),
+        "reel" => reel(),
+        "film" => film(),
+        "develop" => develop(),
+        "sound" => save(&word(2), &music::wav(&music::film(number(3, 6.0) as usize))),
+        _ => println!(
+            "snowglobe views LIST WIDTH SAMPLES DIR [THREADS]\n\
+             snowglobe reel FROM TO STEP WIDTH SAMPLES DIR [THREADS]\n\
+             snowglobe film FROM TO WIDTH SAMPLES DIR [THREADS]\n\
+             snowglobe develop FROM TO WIDTH DIR MILLION_RAYS (OUT | -) [THREADS]\n\
+             snowglobe sound OUT [THREADS]"
+        ),
+    }
+}

@@ -1,0 +1,147 @@
+//! The card at the end: a few lines of light over the logs of the cabin, with the numbers of the film itself.
+
+use letters::Stroke;
+use maths::{sat, step, v3, V3};
+
+/// What the film knows about itself when it is developed.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts {
+    /// How large this program is, in bytes, and how many rays it asked for.
+    pub size: u64,
+    pub rays: u64,
+}
+
+/// How many of the program's parts have their contracts proved. `kernels/PROVED.md` lists them.
+const PROVED: u32 = 17;
+
+struct Line {
+    strokes: Vec<Stroke>,
+    /// Half the thickness of a stroke, in pixels.
+    half: f32,
+    colour: V3,
+    /// When it comes up, after the card.
+    after: f32,
+}
+
+pub struct Card {
+    lines: Vec<Line>,
+    w: usize,
+    h: usize,
+}
+
+/// A number in thousands, with commas.
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Card {
+    pub fn new(w: usize, h: usize, facts: &Facts) -> Card {
+        let k = h as f32 / 1080.0;
+        let mut lines = Vec::new();
+        // `y` is the line's foot, down from the top, and `size` the height of a capital, both in lines of 1080.
+        let mut put = |text: &str, size: f32, air: f32, y: f32, bold: f32, colour: V3, after: f32| {
+            let (strokes, wide) = letters::set(text, size * k, air);
+            let x0 = (w as f32 - wide) * 0.5;
+            let strokes = strokes.iter().map(|s| [x0 + s[0], y * k - s[1], x0 + s[2], y * k - s[3]]).collect();
+            lines.push(Line { strokes, half: size * k * bold, colour, after });
+        };
+        let gold = v3(1.0, 0.72, 0.36);
+        let pale = v3(1.0, 0.86, 0.66);
+        put("SILENT NIGHT IN RATTLE", 50.0, 0.42, 112.0, 0.050, gold * 1.75, 0.0);
+        put("100% Pure Rattle (.rt)  ·  0 External 3D Engines  ·  0 Downloaded Assets", 21.0, 0.27, 166.0, 0.056, pale * 0.80, 0.25);
+        let size = facts.size as f64 / 1e6;
+        let rays = facts.rays as f64 / 1e9;
+        let text = format!("{size:.2} MB Binary  ·  {rays:.0} Billion Rays Traced  ·  {PROVED} Verified Kernels  ·  Opus 5.6 Max");
+        put(&text, 21.0, 0.27, 205.0, 0.056, pale * 0.80, 0.40);
+        put("Merry Christmas 2026", 31.0, 0.30, 268.0, 0.052, gold * 1.45, 0.60);
+        Card { lines, w, h }
+    }
+
+    /// Lays the card over a picture, `age` seconds after it starts to come up.
+    pub fn lay(&self, picture: &mut [V3], age: f32) {
+        if age <= 0.0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        // The night grows darker about the window, most of all behind the words.
+        let dark = step(0.0, 1.1, age);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                let (a, b) = ((u - 0.503) / 0.235, (v - 0.60) / 0.37);
+                let window = step(1.45, 0.80, (a * a * a * a + b * b * b * b).sqrt().sqrt());
+                let top = step(0.36, 0.20, v);
+                let left = 0.62 - 0.36 * top;
+                let k = left + (1.0 - left) * window * (1.0 - top);
+                picture[y * w + x] *= 1.0 - dark * (1.0 - k);
+            }
+        }
+        for line in &self.lines {
+            let lit = step(line.after, line.after + 0.55, age);
+            if lit <= 0.0 {
+                continue;
+            }
+            let reach = line.half + 1.5;
+            let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+            for s in &line.strokes {
+                for (x, y) in [(s[0], s[1]), (s[2], s[3])] {
+                    lo = [lo[0].min(x), lo[1].min(y)];
+                    hi = [hi[0].max(x), hi[1].max(y)];
+                }
+            }
+            let x0 = (lo[0] - reach).max(0.0) as usize;
+            let y0 = (lo[1] - reach).max(0.0) as usize;
+            let x1 = ((hi[0] + reach).max(0.0) as usize + 1).min(w);
+            let y1 = ((hi[1] + reach).max(0.0) as usize + 1).min(h);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let wide = x1 - x0;
+            let mut ink = vec![0.0f32; wide * (y1 - y0)];
+            for s in &line.strokes {
+                let (ax, ay, bx, by) = (s[0], s[1], s[2], s[3]);
+                let (dx, dy) = (bx - ax, by - ay);
+                let l2 = (dx * dx + dy * dy).max(1e-9);
+                let fx = ((ax.min(bx) - reach).max(x0 as f32)) as usize;
+                let tx = ((ax.max(bx) + reach) as usize + 1).min(x1);
+                let fy = ((ay.min(by) - reach).max(y0 as f32)) as usize;
+                let ty = ((ay.max(by) + reach) as usize + 1).min(y1);
+                for y in fy..ty {
+                    for x in fx..tx {
+                        let (px, py) = (x as f32 + 0.5 - ax, y as f32 + 0.5 - ay);
+                        let t = sat((px * dx + py * dy) / l2);
+                        let (ex, ey) = (px - dx * t, py - dy * t);
+                        let c = sat(line.half - (ex * ex + ey * ey).sqrt() + 0.5);
+                        let i = (y - y0) * wide + x - x0;
+                        if c > ink[i] {
+                            ink[i] = c;
+                        }
+                    }
+                }
+            }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = ink[(y - y0) * wide + x - x0] * lit;
+                    if c > 0.0 {
+                        let p = &mut picture[y * w + x];
+                        *p = p.lerp(line.colour, c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Facts {
+    pub fn told(&self) -> String {
+        format!("{} bytes, {} rays", grouped(self.size), grouped(self.rays))
+    }
+}

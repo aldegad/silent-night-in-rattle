@@ -1,0 +1,12 @@
+-- What the kernels promise.
+
+pub mod Film
+pub mod Floats
+pub mod Tree
+pub mod Walk
+
+pub from Rattle.kernels.specs.Film use IsGrid, IsInside, IsPlace, IsTile, TILE, tiles_across
+pub from Rattle.kernels.specs.Floats use IsShare, IsSplit, IsUnit
+pub from Rattle.kernels.specs.Tree use
+    AreAllWoven, AreBallsKnown, AreKnown, AreRanked, AreTrisKnown, AreWoven, DEEPEST, IsChecked, IsKnown, IsOneOf, IsRanked, IsSealed, Leads, NOTHING, Pushes,
+    depth_of

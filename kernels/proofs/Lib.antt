@@ -1,0 +1,198 @@
+-- Why the kernels keep their promises.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Dice
+mod Lists
+mod Numbers
+mod Sealing
+mod Tiles
+mod Walk
+
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌/◌, ◌^◌
+from Rattle.kernels.crate.needs use dice-unit_of-returns-goal
+from Rattle.kernels.crate.needs use
+    film-impl-Grid-tile-returns-clause-first-goal, optics-fresnel-returns-clause-shares-goal,
+    tree-descend-lanes-init-goal, tree-descend-lanes-preserved-goal, tree-descend-returns-then-left-le1-goal,
+    tree-impl-Tree-blocked-walk-preserved-goal, tree-impl-Tree-blocked-walk-smaller-goal,
+    tree-impl-Tree-blocked-walk-smaller-2-goal,
+    tree-impl-Tree-closest-walk-preserved-goal, tree-impl-Tree-closest-walk-smaller-goal,
+    tree-impl-Tree-closest-walk-smaller-2-goal, tree-impl-Tree-seal-invariant_of-result-goal,
+    tree-impl-Tree-seal-nodes-init-goal, tree-impl-Tree-seal-nodes-preserved-goal, tree-nearest-lanes-preserved-goal
+from Rattle.kernels.crate.proofs.Lists use listed, one_of, pushed_none, pushed_one, read
+from Rattle.kernels.crate.proofs.Sealing use checked, one_more
+from Rattle.kernels.crate.proofs.Dice use thrown
+from Rattle.kernels.crate.proofs.Numbers use less_a_share
+from Rattle.kernels.crate.proofs.Tiles use same_tile, tile_is
+from Rattle.kernels.crate.proofs.Walk use came_up, went_down
+from Rattle.kernels.specs.Tree use IsOneOf, LEAF
+from native.List use get_elem?, get_or, length, set
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The lanes of a pack, and the children of a node
+
+pub tree-nearest-lanes-preserved {𝓁} : tree-nearest-lanes-preserved-goal {𝓁}
+tree-nearest-lanes-preserved known = elim known.if-t-t.branch [
+  | inl way ↦
+      rw way.hit-is
+        (inr (one_of known.args.ids.now known.lowest-i.result known.lowest-i.ensures.value way.element-ids.is))
+  | inr way ↦ rw way.hit-is known.lanes.invariant
+]
+
+pub tree-descend-returns-then-left-le1 {𝓁} : tree-descend-returns-then-left-le1-goal {𝓁}
+tree-descend-returns-then-left-le1 known =
+    rw known.end-stack
+      (pushed_none (one_of known.args.child.now known.lowest-i.result known.lowest-i.ensures.value
+        known.element-child.is))
+
+pub tree-descend-lanes-init {𝓁} : tree-descend-lanes-init-goal {𝓁}
+tree-descend-lanes-init known =
+    let most = known.count_ones-left.ensures.value.1 in
+    (pushed_none (one_of known.args.child.now known.lowest-i.result known.lowest-i.ensures.value
+        known.element-child.is),
+      omega only (most), refl, refl)
+
+pub tree-descend-lanes-preserved {𝓁} : tree-descend-lanes-preserved-goal {𝓁}
+tree-descend-lanes-preserved known =
+    let it = known.lanes.invariant in
+    let test : 1 < known.lanes.left = known.lanes-test.is in
+    let taken : known.left.result ≡ known.lanes.left - 1 = known.left.is in
+    let next : known.top.result ≡ known.lanes.top + 1 = known.top.is in
+    let count : known.lanes.top + known.lanes.left ≤ known.args.top + 8 = it.1 in
+    let given_room : known.args.top + 7 ≤ 126 = known.requires in
+    let size : length known.lanes.stack ≡ 126 = known.ranges-lanes.stack-length in
+    let room : known.lanes.top < known.args.top + 7 = omega in
+    let inside : known.lanes.top < length known.lanes.stack = omega in
+    let one : IsOneOf known.args.child.now known.element-child-2.value =
+        one_of known.args.child.now known.lowest-j.result known.lowest-j.ensures.value known.element-child-2.is in
+    elim known.if-t-nearest.branch [
+      | inl way ↦
+          rw (way.stack-is, way.at-is, next)
+            (pushed_one known.lanes.at known.element-child-2.value it.0 room inside it.0.next one, omega, it.2, it.3)
+      | inr way ↦
+          rw (way.stack-is, way.at-is, next)
+            (pushed_one known.element-child-2.value known.lanes.at it.0 room inside one it.0.next, omega, it.2, it.3)
+    ]
+
+-- ---- The walks
+
+pub tree-impl-Tree-closest-walk-preserved {𝓁} : tree-impl-Tree-closest-walk-preserved-goal {𝓁}
+tree-impl-Tree-closest-walk-preserved known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    ((went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).0,
+      known.walk.invariant.1)
+
+pub tree-impl-Tree-closest-walk-smaller {𝓁} : tree-impl-Tree-closest-walk-smaller-goal {𝓁}
+tree-impl-Tree-closest-walk-smaller known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant.0 known.descend-at.ensures.value).1
+
+pub tree-impl-Tree-closest-walk-smaller-2 {𝓁} : tree-impl-Tree-closest-walk-smaller-2-goal {𝓁}
+tree-impl-Tree-closest-walk-smaller-2 known =
+    let left : known.drop_far-top.result ≤ known.walk.top = known.drop_far-top.ensures.value in
+    let some_left : ¬ (known.drop_far-top.result ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.drop_far-top.result - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant.0 omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+pub tree-impl-Tree-blocked-walk-preserved {𝓁} : tree-impl-Tree-blocked-walk-preserved-goal {𝓁}
+tree-impl-Tree-blocked-walk-preserved known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant known.descend-at.ensures.value).0
+
+pub tree-impl-Tree-blocked-walk-smaller {𝓁} : tree-impl-Tree-blocked-walk-smaller-goal {𝓁}
+tree-impl-Tree-blocked-walk-smaller known =
+    let node = known.element-value.value in
+    let found : get_elem? known.args.self.now.nodes known.walk.at ≡ some node =
+        subst (λ all. get_elem? all known.walk.at ≡ some node) known.deref-node.ensures.value known.element-value.is in
+    let woven = known.ranges.self-invariant.woven known.walk.at node found in
+    (went_down known.if-at-lt2147483648.is woven known.walk.invariant known.descend-at.ensures.value).1
+
+pub tree-impl-Tree-blocked-walk-smaller-2 {𝓁} : tree-impl-Tree-blocked-walk-smaller-2-goal {𝓁}
+tree-impl-Tree-blocked-walk-smaller-2 known =
+    let some_left : ¬ (known.walk.top ≡ 0) = known.if-top-eq0.is in
+    let next : known.top.result ≡ known.walk.top - 1 = known.top.is in
+    (came_up known.element-stack.value known.walk.invariant omega
+      (read known.walk.stack known.top.result known.element-stack.is)).1
+
+-- ---- The seal
+
+pub tree-impl-Tree-seal-nodes-init {𝓁} : tree-impl-Tree-seal-nodes-init-goal {𝓁}
+tree-impl-Tree-seal-nodes-init known =
+    let all : known.len-i.result ≡ length known.args.nodes = known.len-i.ensures.value in
+    let size : length known.vec!from_zero-rank.result ≡ known.vec!len.result = known.vec!from_zero-rank.ensures.len in
+    let same : known.vec!len.result ≡ length known.args.nodes = known.vec!len.ensures.value in
+    (omega, omega, λ j from below. absurd (omega only (from, below, all, size, same)),
+      λ j node from found. absurd (omega only (from, listed known.args.nodes j found, all)))
+
+pub tree-impl-Tree-seal-nodes-preserved {𝓁} : tree-impl-Tree-seal-nodes-preserved-goal {𝓁}
+tree-impl-Tree-seal-nodes-preserved known =
+    let it = known.nodes.invariant in
+    let most = known.lanes.most in
+    let before : 0 < known.nodes.i = known.nodes-test.is in
+    let next : known.nodes.i ≡ known.i.result + 1 = omega (known.i.is) in
+    let written : known.borrow-deref_mut.new ≡ set known.nodes.rank known.i.result (most + 1) =
+        sym known.deref_mut.ensures.after ∙ known.end-value
+        ∙ ap (λ all. set all known.i.result (most + 1)) known.deref_mut.ensures.before in
+    let whole : 8 ≤ known.lanes.k = known.lanes-test.is in
+    let done = one_more {nodes = known.args.nodes} it.1 (omega (it.0)) known.if-most.is (rw next at it.2)
+          (rw next at it.3) (λ k node small found. known.lanes.invariant.1 k node omega found) in
+    rw written (omega (it.0), done.0, done.1, done.2)
+
+pub tree-impl-Tree-seal-invariant_of-result {𝓁} : tree-impl-Tree-seal-invariant_of-result-goal {𝓁}
+tree-impl-Tree-seal-invariant_of-result known =
+    let it = known.nodes.invariant in
+    let end : known.nodes.i ≤ 0 = known.nodes-test.is in
+    let tris_end : length known.args.tris ≤ known.tris.i = omega (known.tris-test.is, known.len.ensures.value) in
+    let balls_end : length known.args.balls ≤ known.balls.i = omega (known.balls-test.is, known.len-2.ensures.value) in
+    record {
+      ranked = (it.1, λ i below. it.2 i omega below);
+      woven = λ i node found. (it.3 i node omega found).0;
+      tris_known = λ i pack found. known.tris.invariant.1 i pack (omega (listed known.args.tris i found)) found;
+      balls_known = λ i pack found. known.balls.invariant.1 i pack (omega (listed known.args.balls i found)) found;
+      rooted = elim known.if-root-ne4294967295.branch [
+        | inl way ↦
+            let own = (checked way.rank_of.ensures.value way.in_ok-rank_of.is).0 in
+            inr (rw (way.deref-then-root-ne4294967295.ensures.value, way.len-then-root-ne4294967295.ensures.value,
+              way.len-then-root-ne4294967295-2.ensures.value) at own)
+        | inr way ↦ inl way.if-root-ne4294967295.is
+      ];
+    }
+
+-- ---- Tiles
+
+pub film-impl-Grid-tile-returns-clause-first {𝓁} : film-impl-Grid-tile-returns-clause-first-goal {𝓁}
+film-impl-Grid-tile-returns-clause-first known it is =
+    let size = known.ranges.self-invariant.size in
+    let there = known.if-i-tiles.is in
+    let all = known.tiles.ensures.value in
+    let one = known.across.ensures.value in
+    let two = known.across-2.ensures.value in
+    let made = tile_is {w = known.args.self.w} {h = known.args.self.h} {i = known.args.i} omega
+          (omega only (there, all)) (rw one at known.min.ensures.value) (rw two at known.min-2.ensures.value) in
+    same_tile (rw (one, two) made) is
+
+-- ---- Light
+
+pub optics-fresnel-returns-clause-shares {𝓁} : optics-fresnel-returns-clause-shares-goal {𝓁}
+optics-fresnel-returns-clause-shares known =
+    let back = known.share_of-back.ensures.value in
+    (back, refl, less_a_share known.share_of-back.result back)
+
+-- ---- Dice
+
+pub dice-unit_of-returns {𝓁} : dice-unit_of-returns-goal {𝓁}
+dice-unit_of-returns known = thrown (known.args.x / 2 ^ 8) omega

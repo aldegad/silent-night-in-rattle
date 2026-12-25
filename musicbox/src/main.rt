@@ -1,0 +1,33 @@
+//! Writes the film's sound, for listening to it alone: `musicbox OUT.wav [THREADS] [STEMS-FOLDER]`.
+#![dialect(Rust)]
+
+use std::fs;
+use std::time::Instant;
+
+fn main() {
+    let out = std::env::args().nth(1).unwrap_or("silent-night.wav".to_string());
+    let threads = std::env::args().nth(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(6);
+    let start = Instant::now();
+    if let Some(folder) = std::env::args().nth(3) {
+        for (name, track) in music::stems(threads) {
+            let path = format!("{folder}/{name}.wav");
+            println!("{name}: {:.1} LUFS, {:.1} dBTP", music::loudness(&track), music::true_peak(&track));
+            if let Err(e) = fs::write(&path, music::wav(&track)) {
+                eprintln!("{path}: {e}");
+            }
+        }
+    }
+    let made = Instant::now();
+    let sound = music::film(threads);
+    let took = made.elapsed().as_secs_f64();
+    if let Err(e) = fs::write(&out, music::wav(&sound)) {
+        eprintln!("{out}: {e}");
+    }
+    println!(
+        "{} samples in {took:.2} s: {:.2} LUFS, {:.2} dBTP ({:.2} s in all)",
+        sound.len(),
+        music::loudness(&sound),
+        music::true_peak(&sound),
+        start.elapsed().as_secs_f64()
+    );
+}

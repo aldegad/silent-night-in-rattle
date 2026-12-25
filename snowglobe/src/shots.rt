@@ -1,0 +1,120 @@
+//! Where the camera is at each moment of the film: one way, without a cut, from the table into the globe, to the
+//! window of the cabin, around the tree, out of the globe, and out of the room, which is in the cabin.
+
+use maths::{v3, V3};
+use render::Camera;
+use scene::door::Door;
+
+/// A pose of the camera: where it is and what it looks at, the height of the picture in degrees, how far ahead it is
+/// sharp (as it looks from the air), and the radius of the lens.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub eye: V3,
+    pub to: V3,
+    pub angle: f32,
+    pub focus: f32,
+    pub lens: f32,
+}
+
+impl Pose {
+    pub fn camera(&self, aspect: f32) -> Camera {
+        Camera::new(self.eye, self.to, self.angle, aspect, self.focus, self.lens)
+    }
+
+    fn row(&self) -> [f32; 9] {
+        [self.eye.x, self.eye.y, self.eye.z, self.to.x, self.to.y, self.to.z, self.angle, self.focus.ln(), self.lens.ln()]
+    }
+}
+
+/// In front of the window, as the room measures. From here the globe stands in the middle one of its nine panes, and
+/// the bar below crosses it where the glass meets the stand. The film comes here twice: to look in, when the lens is
+/// in the globe, and at the end, when it has come out of the room.
+const LOOK: Pose = Pose { eye: v3(0.977, 1.777, 16.8), to: v3(0.46, 0.86, 8.6), angle: 46.0, focus: 13.0, lens: 0.045 };
+
+const fn key(t: f32, eye: V3, to: V3, angle: f32, focus: f32, lens: f32) -> (f32, Pose) {
+    (t, Pose { eye, to, angle, focus, lens })
+}
+
+fn keys(door: &Door) -> Vec<(f32, Pose)> {
+    vec![
+        // Over the table, low, with a bauble in front and the fire behind.
+        key(0.0, v3(-4.10, -0.62, 3.55), v3(-0.35, -0.30, 0.0), 27.0, 5.10, 0.150),
+        key(2.8, v3(-2.60, -0.18, 3.55), v3(-0.12, -0.16, 0.0), 28.0, 4.10, 0.100),
+        key(4.8, v3(-1.40, 0.12, 3.10), v3(-0.08, 0.06, 0.0), 33.0, 3.02, 0.055),
+        key(6.8, v3(-0.32, -0.05, 1.72), v3(0.02, -0.10, 0.0), 42.0, 1.30, 0.018),
+        // Through the glass.
+        key(story::ENTER, v3(0.02, -0.20, 0.982), v3(0.08, -0.22, 0.0), 54.0, 0.60, 0.0075),
+        // Past the lamp post, to the window, and a look inside.
+        key(9.5, v3(0.095, -0.275, 0.600), v3(0.27, -0.29, 0.06), 60.0, 0.33, 0.0042),
+        key(10.55, door.leave(LOOK.eye + v3(0.10, 0.02, 0.8)), door.leave(LOOK.to), 57.0, 0.17, 0.0016),
+        key(11.10, door.leave(LOOK.eye + v3(0.02, 0.0, 0.1)), door.leave(LOOK.to), 51.0, 0.25, 0.0013),
+        key(11.60, door.leave(LOOK.eye - v3(0.05, 0.02, 0.4)), door.leave(LOOK.to), 49.0, 0.280, 0.0012),
+        // Up and round the tree.
+        key(13.5, v3(-0.080, -0.060, 0.505), v3(-0.082, -0.030, 0.0), 58.0, 0.33, 0.0050),
+        key(14.8, v3(-0.390, 0.390, 0.460), v3(-0.100, 0.335, -0.02), 60.0, 0.36, 0.0055),
+        key(15.8, v3(-0.440, 0.550, 0.470), v3(-0.085, 0.430, -0.04), 60.0, 0.43, 0.0060),
+        // Out through the glass, and back until the globe stands whole on its table.
+        key(story::LEAVE, v3(-0.460, 0.675, 0.535), v3(-0.060, 0.260, -0.02), 56.0, 0.49, 0.0080),
+        key(17.0, v3(-0.5084, 0.7470, 0.7263), v3(-0.0496, 0.2018, -0.0303), 53.4, 0.78, 0.0097),
+        key(17.4, v3(-0.5967, 0.8668, 1.1334), v3(-0.0355, 0.1332, -0.0543), 49.2, 1.22, 0.0134),
+        key(18.0, v3(-0.7182, 1.0710, 1.9846), v3(-0.0164, 0.0386, -0.0782), 42.2, 2.06, 0.0235),
+        key(18.8, v3(-0.70, 1.32, 3.35), v3(0.0, -0.10, 0.0), 34.0, 3.34, 0.045),
+        key(20.5, v3(0.16, 1.42, 6.05), v3(0.0, -0.40, 0.0), 28.0, 6.00, 0.070),
+        // Out through the window of the room.
+        key(story::WINDOW, v3(0.56, 1.20, 8.60), v3(0.08, -0.12, 0.0), 30.0, 8.40, 0.075),
+        key(23.4, v3(0.93, 1.66, 15.6), v3(0.44, 1.20, 7.5), 44.0, 12.6, 0.047),
+        key(24.9, LOOK.eye, v3(0.46, 1.50, 8.6), LOOK.angle, LOOK.focus, LOOK.lens),
+    ]
+}
+
+/// The second derivatives of a natural cubic spline through the keys, so that the camera never jerks.
+fn bends(keys: &[(f32, Pose)], i: usize) -> Vec<f32> {
+    let n = keys.len();
+    let y: Vec<f32> = keys.iter().map(|k| k.1.row()[i]).collect();
+    let mut m = vec![0.0f32; n];
+    let mut c = vec![0.0f32; n];
+    for k in 1..n - 1 {
+        let (h0, h1) = (keys[k].0 - keys[k - 1].0, keys[k + 1].0 - keys[k].0);
+        let d = 6.0 * ((y[k + 1] - y[k]) / h1 - (y[k] - y[k - 1]) / h0);
+        let p = 2.0 * (h0 + h1) - h0 * c[k - 1];
+        c[k] = h1 / p;
+        m[k] = (d - h0 * m[k - 1]) / p;
+    }
+    for k in (1..n - 1).rev() {
+        m[k] -= c[k] * m[k + 1];
+    }
+    m
+}
+
+pub struct Way {
+    keys: Vec<(f32, Pose)>,
+    bends: Vec<Vec<f32>>,
+}
+
+impl Way {
+    pub fn new(door: &Door) -> Way {
+        let keys = keys(door);
+        let bends = (0..9).map(|i| bends(&keys, i)).collect();
+        Way { keys, bends }
+    }
+
+    pub fn pose(&self, t: f32) -> Pose {
+        let keys = &self.keys;
+        let n = keys.len();
+        let t = t.min(keys[n - 1].0);
+        let mut k = 0;
+        while k + 2 < n && keys[k + 1].0 < t {
+            k += 1;
+        }
+        let (t0, t1) = (keys[k].0, keys[k + 1].0);
+        let h = t1 - t0;
+        let (a, b) = ((t1 - t) / h, (t - t0) / h);
+        let (p, q) = (keys[k].1.row(), keys[k + 1].1.row());
+        let mut r = [0.0f32; 9];
+        for i in 0..9 {
+            let m = &self.bends[i];
+            r[i] = a * p[i] + b * q[i] + ((a * a * a - a) * m[k] + (b * b * b - b) * m[k + 1]) * h * h / 6.0;
+        }
+        Pose { eye: v3(r[0], r[1], r[2]), to: v3(r[3], r[4], r[5]), angle: r[6], focus: r[7].exp(), lens: r[8].exp() }
+    }
+}

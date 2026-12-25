@@ -1,0 +1,376 @@
+//! What is not music: the fire and the room, the air and the snow in the globe, the way through the glass, and the
+//! light of the bulbs and of the star.
+
+use crate::filter::{through, Biquad, Drift, Hiss};
+use crate::ring::{mode, pitch, Sound};
+use crate::{db, rise, silence, Track, SPEED};
+use maths::Dice;
+
+const TAU: f64 = 6.283_185_307_179_586;
+
+/// Noise that is as strong in every octave (Kellet's sum of poles).
+struct Pink {
+    hiss: Hiss,
+    z: [f64; 3],
+}
+
+impl Pink {
+    fn new(seed: u64) -> Pink {
+        Pink { hiss: Hiss::new(seed), z: [0.0; 3] }
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> f64 {
+        let w = self.hiss.next();
+        self.z[0] = 0.997_65 * self.z[0] + w * 0.099_046_0;
+        self.z[1] = 0.963_00 * self.z[1] + w * 0.296_516_4;
+        self.z[2] = 0.570_00 * self.z[2] + w * 1.052_691_3;
+        (self.z[0] + self.z[1] + self.z[2] + w * 0.184_8) * 0.22
+    }
+}
+
+/// The flames, a little to the right: a low, uneven breath without any beat, and the quiet of the room.
+pub fn fire() -> Track {
+    let mut out = silence();
+    let mut near = Pink::new(101);
+    let mut sides = [Pink::new(102), Pink::new(103)];
+    let mut tone = [Pink::new(104), Pink::new(105)];
+    let mut low = [[Biquad::high(46.0, 0.7), Biquad::high(38.0, 0.6), Biquad::low(170.0, 0.5), Biquad::low(520.0, 0.55)]; 2];
+    let mut tongues = [[Biquad::high(700.0, 0.5), Biquad::low(5_200.0, 0.5)]; 2];
+    let mut quiet = [[Biquad::high(150.0, 0.6), Biquad::low(2_600.0, 0.5)]; 2];
+    let mut lap = [Drift::new(7, 3.1), Drift::new(8, 7.3), Drift::new(9, 0.5)];
+    // They flap, faster than anybody breathes.
+    let mut flap = Drift::new(10, 12.0);
+    let (mut a, mut b) = (0.7, 0.7);
+    let (mut f0, mut f1) = (0.0, 0.0);
+    // The left ear is farther from it, by a hand's breadth.
+    let mut way = [0.0f64; 14];
+    for i in 0..out.len() {
+        if i % 32 == 0 {
+            a = b;
+            b = db(2.4 * lap[0].next(32) + 3.0 * lap[1].next(32) + 1.4 * lap[2].next(32)) * 0.56;
+            f0 = f1;
+            f1 = db(-6.0 + 9.0 * flap.next(32)) * b;
+        }
+        let e = a + (b - a) * (i % 32) as f64 / 32.0;
+        let now = near.next();
+        let then = std::mem::replace(&mut way[i % 14], now);
+        for ch in 0..2 {
+            let x = 0.85 * if ch == 0 { then } else { now } + 0.50 * sides[ch].next();
+            let roar = through(&mut low[ch], x) * e;
+            let flame = through(&mut tongues[ch], x) * (f0 + (f1 - f0) * (i % 32) as f64 / 32.0);
+            let still = through(&mut quiet[ch], tone[ch].next());
+            out[i][ch] = ((roar + 0.12 * flame) * if ch == 0 { 0.78 } else { 1.0 } + 0.016 * still) as f32;
+        }
+    }
+    out
+}
+
+/// Wood that snaps, a little to the right. Its fibres tear one after the other within a few milliseconds, each with a
+/// tiny burst of noise that has a colour of its own; `knot` says how many there are, and how much of the log one hears.
+fn crack(out: &mut Track, t: f64, height: f64, knot: f64, dice: &mut Dice) {
+    let mut s = Sound::new(t, 0.14);
+    let mut at = t;
+    let mut a = 1.0;
+    for _ in 0..1 + dice.bits() % (1 + (2.5 * knot) as u32) {
+        let f = 1_050.0 * (dice.between(0.0, 2.15) as f64).exp();
+        let long = 0.000_6 * (dice.between(0.0, 2.3) as f64).exp() * (1.0 + 1.2 * knot);
+        s.burst(at, f * 0.62, f * 1.6, a, 0.000_06, long, dice.bits() as u64);
+        at += dice.between(0.000_5, 0.003) as f64;
+        a = dice.between(0.22, 0.95) as f64;
+    }
+    // What the log and the bricks give back is dull and short.
+    s.burst(t, 420.0, 1_700.0, 0.34 * knot, 0.000_25, 0.011, dice.bits() as u64);
+    s.around(out, height, 0.52 + dice.off(0.26) as f64);
+}
+
+/// Wood that crackles as it burns. In the first second and a half, when there is nothing else to hear, it has to tell us
+/// in the dark where we are: a fine crackling that never stops, and a few good snaps. Snaps with silence between them would
+/// be somebody's steps. After that it is left to chance, and thins out under the music.
+pub fn crackle(seed: u64) -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(seed);
+    let mut t = 0.02;
+    while t < 1.55 {
+        let u = dice.unit() as f64;
+        crack(&mut out, t, db(-29.0 + 17.0 * u * u * u), 0.25 * u, &mut dice);
+        t += -(1.0 - dice.unit() as f64 * 0.999).ln() / (80.0 * (1.0 - 0.55 * rise(1.2, 1.55, t)));
+    }
+    for (t, height, knot) in [(0.148, -12.0, 0.7), (0.197, -8.0, 1.0), (0.513, -15.0, 0.4), (0.604, -11.0, 0.8), (0.989, -17.0, 0.4), (1.187, -10.0, 1.0), (1.262, -16.0, 0.5)] {
+        crack(&mut out, t, db(height), knot, &mut dice);
+    }
+    let mut gust = Drift::new(seed + 28, 1.1);
+    let ends = story::LENGTH as f64 - 0.2;
+    // (how many a second, how loud from and to, how much of a knot)
+    for (rate, soft, loud, knot) in [(18.0, -46.0, -30.0, 0.1), (2.2, -34.0, -22.0, 0.5), (0.55, -22.0, -14.0, 1.0)] {
+        let mut t = 1.25 + 0.12 * knot;
+        loop {
+            let busy = db(14.0 * gust.next(SPEED / 12));
+            t += -(1.0 - dice.unit() as f64 * 0.999).ln() / (rate * busy);
+            if t >= ends {
+                break;
+            }
+            let u = dice.unit() as f64;
+            crack(&mut out, t, db(soft + (loud - soft) * u * u), knot, &mut dice);
+        }
+    }
+    out
+}
+
+/// The works of the box: a catch that lets the spring go, and then wheels that tick by, so softly that one takes them
+/// for the quiet of the room.
+pub fn works() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(18);
+    let go = story::FIRST_BAR as f64 - 0.42;
+    for (t, a) in [(go, 0.55), (go + 0.047, 0.30)] {
+        let mut s = Sound::new(t, 0.2);
+        let latch = [mode(3_310.0, 0.26, 0.016), mode(5_190.0, 0.20, 0.011), mode(1_620.0, 0.16, 0.016), mode(640.0, 0.08, 0.018)];
+        s.strike(t, &latch, 0.000_2, &mut dice);
+        s.burst(t, 1_500.0, 8_000.0, 0.35, 0.000_3, 0.007, 11);
+        s.lay(&mut out, a, 0.0);
+    }
+    let mut t = go + 0.10;
+    let mut n = 0;
+    while t < story::LENGTH as f64 - 0.1 {
+        // Every fourth tooth of the wheel is a little worn.
+        let a = if n % 4 == 0 { 0.050 } else { 0.028 } * dice.between(0.6, 1.4) as f64;
+        let mut s = Sound::new(t, 0.03);
+        s.strike(t, &[mode(3_350.0, 0.6, 0.006), mode(5_120.0, 0.4, 0.004), mode(1_480.0, 0.4, 0.008)], 0.000_1, &mut dice);
+        s.lay(&mut out, a * rise(go, go + 0.5, t), 0.0);
+        t += 0.071 * (1.0 + dice.off(0.05) as f64);
+        n += 1;
+    }
+    out
+}
+
+/// Air that is almost still. It lies below the pitches of a voice, and hardly swells, for what swells in the middle of our
+/// hearing is taken for a breath or a sigh.
+pub fn air(low: f64, high: f64, seed: u64) -> Track {
+    let mut out = silence();
+    let mut own = [Pink::new(seed), Pink::new(seed + 1)];
+    let mut both = Pink::new(seed + 2);
+    let mut shape = [[Biquad::high(low, 0.6), Biquad::low(high, 0.55), Biquad::low(high * 1.5, 0.6)]; 2];
+    let mut gust = [Drift::new(seed + 3, 0.7), Drift::new(seed + 4, 0.7)];
+    let mut g = [1.0; 2];
+    for i in 0..out.len() {
+        if i % 32 == 0 {
+            g = [1.0 + 0.24 * gust[0].next(32), 1.0 + 0.24 * gust[1].next(32)];
+        }
+        let m = both.next();
+        for ch in 0..2 {
+            out[i][ch] = (through(&mut shape[ch], 0.55 * m + 0.8 * own[ch].next()) * g[ch]) as f32;
+        }
+    }
+    out
+}
+
+/// Snow that falls so softly that it is almost only thought, and here and there a crystal that touches another.
+pub fn snow() -> Track {
+    let mut out = silence();
+    let (from, to) = (story::ENTER as f64, story::LEAVE as f64);
+    let mut hiss = [Hiss::new(304), Hiss::new(305)];
+    let mut fine = [[Biquad::high(4_800.0, 0.6), Biquad::low(11_500.0, 0.6)]; 2];
+    let mut fall = [Drift::new(308, 0.8), Drift::new(309, 0.8)];
+    let mut f = [1.0; 2];
+    for i in 0..out.len() {
+        if i % 32 == 0 {
+            f = [1.0 + 0.35 * fall[0].next(32), 1.0 + 0.35 * fall[1].next(32)];
+        }
+        for ch in 0..2 {
+            out[i][ch] = (through(&mut fine[ch], hiss[ch].next()) * f[ch] * 0.055) as f32;
+        }
+    }
+    let mut dice = Dice::new(309);
+    let mut t = from + 0.1;
+    while t < to {
+        t += -(1.0 - dice.unit() as f64 * 0.999).ln() / 17.0;
+        let mut s = Sound::new(t, 0.06);
+        let f = dice.between(4_600.0, 10_500.0) as f64;
+        s.strike(t, &[mode(f, 0.7, 0.016 + 0.024 * dice.unit() as f64), mode(f * 1.47, 0.3, 0.010)], 0.000_2, &mut dice);
+        let u = dice.unit() as f64;
+        s.around(&mut out, db(-41.0 + 16.0 * u * u), dice.off(1.0) as f64);
+    }
+    out
+}
+
+/// Through the glass. As we come near, the ball begins to sing, as a glass does under a wet finger, in tones of the chord
+/// that waits behind it. Then the ears are pressed shut, and for an instant there is next to nothing. The lens touches
+/// the glass, and we are on the other side, where a few bubbles go up. On the way out all of this is lighter.
+pub fn passage() -> Track {
+    let mut out = silence();
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(820);
+    // Each way has two tones, and one ear hears a little more of the one than of the other.
+    let ways: [(f64, bool, [(f64, f64); 2]); 2] = [
+        (story::ENTER as f64, true, [(91.0, -0.45), (96.0, 0.50)]),
+        (story::LEAVE as f64, false, [(89.0, -0.45), (96.0, 0.50)]),
+    ];
+    for (at, into, chord) in ways {
+        for (n, (key, side)) in chord.into_iter().enumerate() {
+            let height = [0.028, 0.016][n] * if into { 1.0 } else { 0.5 };
+            let begins = -1.55 + 0.35 * n as f64;
+            // The finger goes round, and the tone comes and goes with it.
+            let round = dice.between(1.6, 2.1) as f64;
+            let start = dice.unit() as f64;
+            let mut phase = 0.0f64;
+            for i in ((at - 1.9) * speed) as usize..(((at + 2.8) * speed) as usize).min(out.len()) {
+                let u = i as f64 / speed - at;
+                // It sinks a little under the weight of the lens.
+                phase += TAU * pitch(key) * (1.0 - 0.010 * rise(-0.60, -0.15, u) * (1.0 - rise(-0.02, 0.10, u))) / speed;
+                let e = if u < 0.0 {
+                    rise(begins, -0.45, u).powf(1.4) * (1.0 - 0.96 * rise(-0.46, -0.16, u))
+                } else {
+                    (0.04 + 0.30 * (1.0 - (-u / 0.030).exp())) * (-u / 0.55).exp() * (1.0 - rise(2.0, 2.8, u))
+                };
+                let throb = 1.0 + 0.28 * ((u * round + start) * TAU).sin();
+                let x = (phase.sin() + 0.13 * (2.0 * phase).sin() + 0.05 * (3.0 * phase).sin()) * e * throb * height;
+                // It is ahead of us, then it parts and goes by on both sides.
+                let p = side * (0.25 + 0.75 * rise(-0.16, 0.14, u));
+                out[i][0] += (x * (1.0 - p)) as f32;
+                out[i][1] += (x * (1.0 + p)) as f32;
+            }
+        }
+        let mut hiss = [Hiss::new(401 + into as u64 * 10), Hiss::new(402 + into as u64 * 10), Hiss::new(403 + into as u64 * 10)];
+        let mut rush = [[Biquad::high(90.0, 0.6), Biquad::low(300.0, 0.6)]; 2];
+        let mut spray = [[Biquad::high(5_600.0, 0.6), Biquad::low(12_000.0, 0.6)]; 2];
+        let mut eddy = Drift::new(404, 11.0);
+        let strong = if into { 1.0 } else { 0.4 };
+        let (mut phase, mut press) = (0.0f64, 0.0f64);
+        let mut ripple = 1.0;
+        for i in ((at - 1.15) * speed) as usize..(((at + 2.2) * speed) as usize).min(out.len()) {
+            let u = i as f64 / speed - at;
+            if i % 32 == 0 {
+                ripple = 1.0 + 0.35 * eddy.next(32);
+            }
+            // The pressure on the ears. It builds up with one ear against the other, which is as near as air can come to a
+            // weight on both, and gives way at the glass.
+            let squeeze = rise(-0.62, -0.08, u).powf(1.6) * (1.0 - rise(-0.045, -0.005, u));
+            if squeeze > 0.0 {
+                press += TAU * (41.0 + 22.0 * rise(-0.62, 0.0, u)) / speed;
+                let x = (press.sin() + 0.30 * (2.0 * press).sin()) * squeeze * if into { 0.085 } else { 0.045 };
+                out[i][0] += x as f32;
+                out[i][1] -= x as f32;
+            }
+            if u <= 0.0 {
+                continue;
+            }
+            // The water, deep and dull, and at the very moment a little spray.
+            let deep = (1.0 - (-u / 0.010).exp()) * (-u / 0.16).exp() * ripple;
+            let fine = (1.0 - (-u / 0.003).exp()) * (-u / 0.09).exp();
+            let m = hiss[2].next() * 0.30;
+            for ch in 0..2 {
+                let x = m + hiss[ch].next();
+                out[i][ch] += ((through(&mut rush[ch], x) * deep * 0.11 + through(&mut spray[ch], x) * fine * 0.014) * strong) as f32;
+            }
+            // What pressed on the ears falls away.
+            phase += TAU * (46.0 + 66.0 * (-u / 0.11).exp()) / speed;
+            let x = phase.sin() * (1.0 - (-u / 0.012).exp()) * (-u / 0.24).exp() * if into { 0.60 } else { 0.22 };
+            out[i][0] += x as f32;
+            out[i][1] += x as f32;
+        }
+        // Bubbles sing at a pitch set by their size, and it rises as they go up. The first ones come while it is still.
+        for n in 0..if into { 40 } else { 12 } {
+            let early = [-0.205, -0.130, -0.050];
+            let when = if n < 3 { at + early[n] } else { at + 0.015 + if into { 1.30 } else { 0.50 } * (dice.unit() as f64).powf(1.8) };
+            let f0 = if n < 3 { [430.0, 640.0, 520.0][n] } else { 380.0 * (dice.between(0.0, 1.35) as f64).exp() };
+            let climb = dice.between(1.5, 5.0) as f64;
+            let long = dice.between(0.040, 0.100) as f64;
+            let a = if n < 3 { [0.090, 0.060, 0.114][n] } else { db(dice.between(-14.0, 0.0) as f64) * 0.080 };
+            let mut s = Sound::new(when, long * 1.5);
+            let mut phase = 0.0f64;
+            for (i, o) in s.at.iter_mut().enumerate() {
+                let t = i as f64 / speed;
+                phase += TAU * f0 * (1.0 + climb * t) / speed;
+                *o += phase.sin() * a * (1.0 - (-t / 0.003).exp()) * (-6.9 * t / long).exp();
+            }
+            s.around(&mut out, 1.0, dice.off(0.9) as f64);
+        }
+    }
+    out
+}
+
+/// Each bulb ticks as it lights: a filament that warms up, and now and then the thin glass around it. They have no pitch
+/// that one could name, and they come as they please, for evenly they would make a buzz.
+pub fn ticks() -> Track {
+    let mut out = silence();
+    let mut dice = Dice::new(187);
+    let (from, to) = (story::FIRST_BULB as f64, story::LAST_BULB as f64);
+    let mut t = from;
+    while t < to {
+        let x = (t - from) / (to - from);
+        let mut s = Sound::new(t, 0.14);
+        let f = dice.between(1_700.0, 3_900.0) as f64 * (0.85 + 0.40 * x);
+        let glass = if dice.unit() < 0.22 { dice.between(0.045, 0.085) as f64 } else { dice.between(0.007, 0.018) as f64 };
+        s.strike(t, &[mode(f, 0.55, glass), mode(f * 1.71, 0.24, glass * 0.5), mode(f * 0.43, 0.26, 0.010)], 0.000_25, &mut dice);
+        s.around(&mut out, db(-6.0 + dice.off(6.0) as f64), 0.60 * (x * 5.0 * TAU).sin() + dice.off(0.20) as f64);
+        t += 0.012 - (1.0 - dice.unit() as f64 * 0.999).ln() * (0.046 - 0.016 * x);
+    }
+    out
+}
+
+/// The star. The light is drawn in, catches, and spreads: a cloud of high tones of the chord, each of which glitters on
+/// its own. None of them lies where a choir sings, and they do not hold.
+pub fn bloom() -> Track {
+    let mut out = silence();
+    let speed = SPEED as f64;
+    let mut dice = Dice::new(480);
+    let cloud = [
+        (82.0, 0.50),
+        (89.0, 0.62),
+        (94.0, 0.80),
+        (96.0, 0.34),
+        (98.0, 0.66),
+        (101.0, 0.46),
+        (103.0, 0.16),
+        (106.0, 0.22),
+    ];
+    for (key, height) in cloud {
+        for k in 0..3 {
+            let f = pitch(key + dice.off(0.05) as f64);
+            let mut beat = Drift::new(dice.bits() as u64, dice.between(4.0, 11.0) as f64);
+            let mut slow = Drift::new(dice.bits() as u64, 0.5);
+            let pan = (k as f64 - 1.0) * 0.62 + dice.off(0.2) as f64;
+            let (mut s, mut c) = (dice.unit() as f64 * TAU).sin_cos();
+            let (ds, dc) = (TAU * f / speed).sin_cos();
+            let star = story::STAR as f64;
+            let first = ((star - 0.55) * speed) as usize;
+            let ends = ((star + 6.0) * speed) as usize;
+            let slope = 1.0 + 0.40 * (key - 82.0) / 30.0;
+            let mut g = [0.0f64; 2];
+            let mut to = [0.0f64; 2];
+            for i in first..ends.min(out.len()) {
+                if (i - first) % 32 == 0 {
+                    let t = i as f64 / speed;
+                    let u = t - star;
+                    let drawn = 0.16 * rise(-0.55, 0.0, u).powf(2.0) * (1.0 - rise(0.0, 0.10, u));
+                    let lit = 1.35 * rise(-0.008, 0.055, u) * (-(u.max(0.0)) * slope / 0.92).exp();
+                    let e = (drawn + lit) * height * (0.55 + 0.60 * beat.next(32)).max(0.02);
+                    let p = (pan + 0.25 * slow.next(32)).max(-1.0).min(1.0);
+                    let a = (p + 1.0) * TAU * 0.125;
+                    g = to;
+                    to = [e * a.cos(), e * a.sin()];
+                }
+                let x = ((i - first) % 32) as f64 / 32.0;
+                (c, s) = (c * dc - s * ds, s * dc + c * ds);
+                out[i][0] += (s * (g[0] + (to[0] - g[0]) * x) * 0.020) as f32;
+                out[i][1] += (s * (g[1] + (to[1] - g[1]) * x) * 0.020) as f32;
+            }
+        }
+    }
+    // It catches: a puff of air, and a low soft beat.
+    let star = story::STAR as f64;
+    let mut puff = Sound::new(star - 0.01, 1.2);
+    puff.burst(star - 0.008, 5_200.0, 11_000.0, 0.018, 0.020, 0.40, 481);
+    puff.burst(star - 0.008, 120.0, 330.0, 0.085, 0.018, 0.30, 482);
+    puff.lay(&mut out, 1.0, 0.0);
+    let mut beat = Sound::new(star - 0.004, 1.0);
+    let mut phase = 0.0f64;
+    for (i, o) in beat.at.iter_mut().enumerate() {
+        let t = i as f64 / speed;
+        phase += TAU * (58.3 + 34.0 * (-t / 0.05).exp()) / speed;
+        *o += phase.sin() * 0.115 * (1.0 - (-t / 0.012).exp()) * (-t / 0.17).exp();
+    }
+    beat.lay(&mut out, 1.0, 0.0);
+    out
+}

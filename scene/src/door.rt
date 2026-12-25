@@ -1,0 +1,101 @@
+//! The way from the globe into the room that the globe stands in.
+//!
+//! The large window of the cabin is the window of that room. What goes in through its pane comes out over the table,
+//! where all is `SCALE` times as large, and there stands the globe, with the cabin in it, and its window. So the set
+//! holds itself, and nothing has to be built twice.
+
+use maths::{step, v3, Frame, V3};
+
+/// How many times as large the room is as the cabin that it is in.
+pub const SCALE: f32 = 44.0;
+/// The middle of the window, in the room. It lies in the wall behind the lens, and looks along the table.
+pub const MIDDLE: V3 = v3(0.50, 0.90, 8.60);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Door {
+    /// The middle of the pane in the cabin's wall. To the right as seen from outside, up, and out.
+    at: V3,
+    f: Frame,
+    /// Half its size there.
+    half: (f32, f32),
+    /// The number of its light, among those in the globe.
+    pub lamp: usize,
+}
+
+impl Door {
+    pub fn new(at: V3, f: Frame, half: (f32, f32), lamp: usize) -> Door {
+        Door { at, f, half, lamp }
+    }
+
+    /// A place by the cabin, as a place in the room.
+    #[inline]
+    pub fn enter(&self, p: V3) -> V3 {
+        MIDDLE + self.f.local(p - self.at) * SCALE
+    }
+
+    /// A place in the room, as one by the cabin.
+    #[inline]
+    pub fn leave(&self, p: V3) -> V3 {
+        self.at + self.f.out((p - MIDDLE) * (1.0 / SCALE))
+    }
+
+    /// A place that lies `rooms` windows further in than the room, as the room measures. With -1 it lies by the cabin
+    /// that the room is in.
+    #[inline]
+    pub fn from_room(&self, p: V3, rooms: i32) -> V3 {
+        let mut p = p;
+        for _ in 0..rooms {
+            p = self.leave(p);
+        }
+        if rooms < 0 { self.enter(p) } else { p }
+    }
+
+    #[inline]
+    pub fn turn_in(&self, d: V3) -> V3 {
+        self.f.local(d)
+    }
+
+    #[inline]
+    pub fn turn_out(&self, d: V3) -> V3 {
+        self.f.out(d)
+    }
+
+    /// Is a place, as the room measures, beyond the window?
+    #[inline]
+    pub fn beyond(p: V3) -> bool {
+        p.z > MIDDLE.z
+    }
+
+    /// How far along a ray, as the room measures, the pane is, if the ray goes in through it.
+    #[inline]
+    pub fn met(&self, o: V3, d: V3) -> Option<f32> {
+        if d.z >= -1e-6 {
+            return None;
+        }
+        let t = (MIDDLE.z - o.z) / d.z;
+        let q = o + d * t - MIDDLE;
+        if t > 0.0 && q.x.abs() <= self.half.0 * SCALE && q.y.abs() <= self.half.1 * SCALE { Some(t) } else { None }
+    }
+
+    /// The way that the pane faces at `p`, by the cabin: old glass, which is not quite flat.
+    #[inline]
+    pub fn face(&self, p: V3) -> V3 {
+        let q = self.f.local(p - self.at) * 95.0;
+        let n = v3(maths::noise3(v3(q.x, q.y, 1.0)), maths::noise3(v3(q.x, q.y, 7.0)), 0.0) * 0.012;
+        (self.f.n + self.f.s * n.x + self.f.t * n.y).unit()
+    }
+
+    /// How the pane at `p`, by the cabin, looks to an eye `far` away in the dark: by how much the light of the room
+    /// is multiplied, and what the lamplight in the old glass adds. From afar the window is a warm glow. Near by the
+    /// glow gives way, and the eye makes out the room. `there` is how much of the glass there is to see: the lens
+    /// takes the pane out of its way when it passes.
+    #[inline]
+    pub fn veil(&self, p: V3, far: f32, there: f32) -> (f32, V3) {
+        let q = self.f.local(p - self.at);
+        let (x, y) = (q.x / self.half.0, q.y / self.half.1);
+        let rim = step(0.55, 1.20, (x * x + y * y * 0.8).sqrt());
+        let away = step(0.27, 0.62, far);
+        let keep = 1.0 + there * (1.5 - 1.9 * away);
+        (keep, v3(1.0, 0.45, 0.130) * (there * (0.050 + 0.075 * rim + 0.95 * away)))
+    }
+}

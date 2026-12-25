@@ -1,0 +1,75 @@
+//! From light to a screen: exposure, the curve of the Academy's film (ACES, by Hill's fit), a darker rim, and grain.
+
+use crate::by_rows;
+use maths::{hash3, sat, step, unit_of, v3, V3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Grade {
+    pub exposure: f32,
+    pub vignette: f32,
+    pub grain: f32,
+    /// Colours at the end: one leaves them alone.
+    pub colour: f32,
+}
+
+fn curve(v: V3) -> V3 {
+    let f = |x: f32| (x * (x + 0.024_578_6) - 0.000_090_537) / (x * (0.983_729 * x + 0.432_951) + 0.238_081);
+    v3(f(v.x), f(v.y), f(v.z))
+}
+
+pub fn aces(c: V3) -> V3 {
+    let a = v3(
+        c.dot(v3(0.597_19, 0.354_58, 0.048_23)),
+        c.dot(v3(0.076_00, 0.908_34, 0.015_66)),
+        c.dot(v3(0.028_40, 0.133_83, 0.837_77)),
+    );
+    let b = curve(a);
+    let o = v3(
+        b.dot(v3(1.604_75, -0.531_08, -0.073_67)),
+        b.dot(v3(-0.102_08, 1.108_13, -0.006_05)),
+        b.dot(v3(-0.003_27, -0.072_76, 1.076_02)),
+    );
+    v3(sat(o.x), sat(o.y), sat(o.z))
+}
+
+pub fn to_screen(x: f32) -> f32 {
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Screen colours from 0 to 1, for each pixel.
+pub fn develop(picture: &[V3], w: usize, h: usize, threads: usize, g: &Grade, frame: u32) -> Vec<V3> {
+    by_rows(w, h, threads, |y, out| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let (u, v) = ((x as f32 + 0.5) / w as f32 * 2.0 - 1.0, (y as f32 + 0.5) / h as f32 * 2.0 - 1.0);
+            let r = (u * u * 0.86 + v * v * 0.62).sqrt();
+            let rim = 1.0 - g.vignette * step(0.45, 1.35, r);
+            let c = aces(picture[y * w + x] * (g.exposure * rim));
+            let l = c.luma();
+            let c = V3::all(l) + (c - V3::all(l)) * g.colour;
+            let e = v3(to_screen(sat(c.x)), to_screen(sat(c.y)), to_screen(sat(c.z)));
+            // Grain is strongest in the middle greys.
+            let n = |k: u32| unit_of(hash3(x as u32, y as u32, frame * 4 + k)) + unit_of(hash3(x as u32, y as u32, frame * 4 + k + 77_777)) - 1.0;
+            let m = e.luma();
+            let k = g.grain * (0.25 + 3.0 * m * (1.0 - m));
+            let shared = n(3);
+            *o = e + v3(0.65 * shared + 0.35 * n(0), 0.65 * shared + 0.35 * n(1), 0.65 * shared + 0.35 * n(2)) * k;
+        }
+    })
+}
+
+/// Bytes for a file, with a dither of less than a step so that skies don't band.
+pub fn bytes(picture: &[V3], w: usize, frame: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(picture.len() * 3);
+    for (i, c) in picture.iter().enumerate() {
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        for (k, v) in [c.x, c.y, c.z].into_iter().enumerate() {
+            let d = unit_of(hash3(x, y, frame * 3 + k as u32 + 500_000));
+            out.push(kernels::tone::byte(v, d));
+        }
+    }
+    out
+}

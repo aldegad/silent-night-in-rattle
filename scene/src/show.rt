@@ -1,0 +1,88 @@
+//! How bright each light is at each moment: the bulbs come on one by one up the tree, the star flares and settles,
+//! and the flames never hold still.
+
+use crate::lights::Light;
+use maths::{noise3, sat, step, v3, V3};
+
+/// What a light is, which says how it lives.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Role {
+    /// A bulb on the tree, by how far along the wire it is, from 0 to 1.
+    Bulb(f32),
+    Star,
+    /// A window or a lantern.
+    Lamp,
+    /// The window that leads into the room. When the lens comes out through it, the frame has only the candles' light.
+    Door,
+    /// A flame, with a number that sets it apart.
+    Flame(f32),
+    Hearth,
+    /// A lamp of the strings and the tree at the back of the room.
+    Swag,
+    /// Moonlight.
+    Still,
+}
+
+/// When a bulb lights up.
+pub fn lit_at(way: f32) -> f32 {
+    // The run gathers speed as it goes up.
+    let s = 1.0 - (1.0 - way).max(0.0).powf(1.25);
+    story::FIRST_BULB + (story::LAST_BULB - story::FIRST_BULB) * s
+}
+
+/// A slow wander about zero.
+fn wander(t: f32, seed: f32, rate: f32) -> f32 {
+    noise3(v3(t * rate, seed * 7.31 + 0.37, 3.7)) + 0.5 * noise3(v3(t * rate * 2.3, 9.1, seed * 5.17 + 0.71))
+}
+
+/// How a flame breathes, about one.
+pub fn breath(t: f32, seed: f32) -> f32 {
+    1.0 + 0.10 * wander(t, seed, 1.7) + 0.05 * wander(t, seed + 40.0, 6.1)
+}
+
+/// How bright the lamps at the back of the room are. They go down while the globe, just before the lens is in it, blows
+/// them up to its own size, and come up again when they are in the sky of the village.
+pub fn swags(t: f32) -> f32 {
+    1.0 - 0.60 * step(story::ENTER - 2.5, story::ENTER - 1.95, t) * step(story::ENTER - 0.4, story::ENTER - 1.1, t)
+}
+
+/// By how much to multiply a light's full glow at `t` seconds.
+pub fn power(l: &Light, t: f32) -> V3 {
+    match l.role {
+        Role::Bulb(way) => {
+            let on = lit_at(way);
+            let age = t - on;
+            if age <= 0.0 {
+                return V3::ZERO;
+            }
+            // The wire heats up from red, flares, and settles.
+            let heat = step(0.0, 0.14, age);
+            let flare = 1.0 + 1.5 * (-age * 5.5).exp();
+            let k = heat * flare * (1.0 + 0.09 * wander(t, way * 611.0, 1.1));
+            v3(1.0, 0.55, 0.30).lerp(V3::ONE, heat) * k
+        }
+        Role::Star => {
+            let age = t - story::STAR;
+            if age <= -0.02 {
+                return V3::ZERO;
+            }
+            let heat = step(-0.02, 0.10, age);
+            let flare = 1.0 + 3.6 * (-age.max(0.0) * 2.1).exp();
+            V3::all(heat * flare * (1.0 + 0.04 * wander(t, 5.0, 0.9)))
+        }
+        Role::Lamp => V3::all(1.0 + 0.035 * wander(t, l.at.x * 31.0 + l.at.y * 17.0, 1.9)),
+        Role::Door => V3::all(1.0 - 0.66 * step(story::WINDOW - 2.4, story::WINDOW - 0.4, t)),
+        Role::Flame(seed) => V3::all(breath(t, seed)),
+        Role::Hearth => {
+            let k = 1.0 + 0.20 * wander(t, 77.0, 1.3) + 0.09 * wander(t, 78.0, 5.0);
+            v3(k, k * (0.97 + 0.05 * sat(k - 0.5)), k)
+        }
+        Role::Swag => V3::all(swags(t)),
+        Role::Still => V3::ONE,
+    }
+}
+
+/// The lights as they are at `t`.
+pub fn at_time(lights: &[Light], t: f32) -> Vec<Light> {
+    lights.iter().map(|l| Light { glow: l.full * power(l, t), ..*l }).collect()
+}

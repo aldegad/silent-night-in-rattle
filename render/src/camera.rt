@@ -1,0 +1,185 @@
+//! A thin lens, which may stand in the air, in the glass or in the water of the globe, and the discs that it makes of
+//! far lights.
+
+use crate::walk::{refract, zone_of, Zone, GLASS, WATER};
+use maths::{hash2, sat, turn, unit_of, v3, Frame, V3};
+use scene::lights::Far;
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub eye: V3,
+    /// Right, up, and the way that it looks.
+    f: Frame,
+    /// Half the height of the picture, one unit ahead.
+    tall: f32,
+    aspect: f32,
+    /// How far ahead things are sharp, as they look from the air, and the radius of the lens.
+    pub focus: f32,
+    pub lens: f32,
+    /// In the water the lens looks through a flat pane, as a diver's camera does, so that what it sees goes on without
+    /// a jump when it passes through the glass. This is the way that the pane faces.
+    port: V3,
+}
+
+/// How far the lens's barrel cuts into the opening at the corners of the picture, which makes discs there into eyes.
+const BARREL: f32 = 0.30;
+
+impl Camera {
+    /// `angle` is the picture's height in degrees.
+    pub fn new(eye: V3, to: V3, angle: f32, aspect: f32, focus: f32, lens: f32) -> Camera {
+        let ahead = (to - eye).unit();
+        let right = ahead.cross(V3::UP).unit();
+        let f = Frame { s: right, t: right.cross(ahead), n: ahead };
+        // At the glass the pane lies along it. Further in it comes to face the way that the lens looks.
+        let r = eye.length();
+        let port = if r >= 1.0 { -ahead } else { eye.unit().lerp(-ahead, maths::step(0.0, 0.22, 1.0 - r)).unit() };
+        Camera { eye, f, tall: (angle.to_radians() * 0.5).tan(), aspect, focus, lens, port }
+    }
+
+    /// The point in the plane of focus that a place in the picture shows. The place goes from -1 to 1 each way.
+    #[inline]
+    fn sharp(&self, x: f32, y: f32) -> V3 {
+        v3(x * self.tall * self.aspect * self.focus, y * self.tall * self.focus, self.focus)
+    }
+
+    /// The share of the light that a spot on the lens lets through towards a place in the picture: none if the barrel
+    /// is in its way. `edge` is how soft the barrel's edge is.
+    #[inline]
+    fn barrel(&self, x: f32, y: f32, ux: f32, uy: f32, edge: f32) -> f32 {
+        let (cx, cy) = (-BARREL * x * self.aspect * 0.56 * self.lens, -BARREL * y * 0.56 * self.lens);
+        let rho = ((ux - cx) * (ux - cx) + (uy - cy) * (uy - cy)).sqrt();
+        sat((self.lens - rho) / edge + 0.5)
+    }
+
+    #[inline]
+    pub fn ray(&self, x: f32, y: f32, u: (f32, f32)) -> (V3, V3, Zone) {
+        let mut u = u;
+        let mut from = V3::ZERO;
+        for k in 0..12u32 {
+            let (s, c) = turn(u.0);
+            let r = self.lens * u.1.sqrt();
+            from = v3(r * c, r * s, 0.0);
+            if self.barrel(x, y, from.x, from.y, 1e-9) > 0.5 {
+                break;
+            }
+            // Behind the barrel: another spot, by a hash of this one.
+            let h = hash2((u.0 * 8_388_608.0) as u32, (u.1 * 8_388_608.0) as u32 ^ k);
+            u = (unit_of(h), unit_of(hash2(h, 0x51ed)));
+        }
+        let o = self.eye + self.f.out(from);
+        let zone = zone_of(o);
+        let p = self.sharp(x, y);
+        let n = match zone {
+            Zone::Air => return (o, self.f.out(p - from).unit(), zone),
+            Zone::Glass => GLASS,
+            Zone::Water => WATER,
+        };
+        let d = self.f.out(p).unit();
+        let c = sat(-d.dot(self.port));
+        let c = (1.0 - (1.0 - c * c) / (n * n)).sqrt();
+        let d = refract(d, self.port, 1.0 / n, c);
+        let at = self.eye + d * (self.focus * n / d.dot(self.f.n).max(0.2));
+        (o, (at - o).unit(), zone)
+    }
+
+    /// How many pixels wide a point is blurred that lies `far` from the lens, in a picture of `height` pixels.
+    #[inline]
+    pub fn blur(&self, far: f32, height: usize) -> f32 {
+        let far = if zone_of(self.eye) == Zone::Air { far } else { far / WATER };
+        2.0 * self.lens * (1.0 / self.focus - 1.0 / far.max(1e-4)).abs() * height as f32 / (2.0 * self.tall)
+    }
+
+    /// Where a point of the scene is, seen from the lens.
+    pub fn view(&self, p: V3) -> V3 {
+        self.f.local(p - self.eye)
+    }
+
+    pub fn world(&self, p: V3) -> V3 {
+        self.eye + self.f.out(p)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Eight {
+    at: [f32x8; 3],
+    r: f32x8,
+}
+
+/// The far lights as the lens sees them.
+///
+/// A ray through a place in the picture goes through one point of the plane of focus, whatever part of the lens it
+/// comes from. So for each light there is one spot on the lens that sees it by way of that point. If that spot is on
+/// the glass, the light is in the picture there, as a disc without noise.
+pub struct Discs {
+    eights: Vec<Eight>,
+    glow: Vec<V3>,
+    at: Vec<V3>,
+}
+
+impl Discs {
+    /// In the globe there are none: from there the far lights are seen through the glass, like all else outside.
+    pub fn new(c: &Camera, far: &[Far]) -> Discs {
+        let mut eights = Vec::new();
+        let far = if zone_of(c.eye) == Zone::Air { far } else { &[] };
+        for eight in far.chunks(8) {
+            let mut v = [[0.0f32; 8]; 4];
+            for k in 0..8 {
+                v[2][k] = -1.0;
+            }
+            for (k, l) in eight.iter().enumerate() {
+                let p = c.view(l.at);
+                for (i, x) in [p.x, p.y, p.z, l.r].into_iter().enumerate() {
+                    v[i][k] = x;
+                }
+            }
+            let w = |i: usize| f32x8::from_array(v[i]);
+            eights.push(Eight { at: [w(0), w(1), w(2)], r: w(3) });
+        }
+        Discs { eights, glow: far.iter().map(|l| l.glow).collect(), at: far.iter().map(|l| l.at).collect() }
+    }
+
+    /// Calls `seen(from, to, glow)` for each light that a place in the picture shows, with the spot on the lens.
+    #[inline]
+    pub fn each(&self, c: &Camera, x: f32, y: f32, mut seen: impl FnMut(V3, V3, V3)) {
+        let p = c.sharp(x, y);
+        let (px, py) = (f32x8::splat(p.x), f32x8::splat(p.y));
+        let inv = f32x8::splat(1.0 / c.focus);
+        let one = f32x8::splat(1.0);
+        let lens = f32x8::splat(c.lens);
+        for (i, e) in self.eights.iter().enumerate() {
+            let k = e.at[2] * inv;
+            let m = one / (one - k);
+            let ux = (e.at[0] - px * k) * m;
+            let uy = (e.at[1] - py * k) * m;
+            let r = (e.r * m).abs();
+            let rho = ux.mul_add(ux, uy * uy).sqrt();
+            let mask = (rho.simd_lt(lens + r) & e.at[2].simd_gt(f32x8::splat(0.05))).to_bitmask() as u32;
+            if mask == 0 {
+                continue;
+            }
+            let (ux, uy, r, rho) = (ux.to_array(), uy.to_array(), r.to_array(), rho.to_array());
+            let mut mask = mask;
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize & 7;
+                mask &= mask - 1;
+                let n = i * 8 + j;
+                if n >= self.glow.len() {
+                    break;
+                }
+                let share = (r[j] / c.lens) * (r[j] / c.lens);
+                let soft = (2.0 * r[j]).max(c.lens * 0.03);
+                let edge = sat((c.lens + r[j] - rho[j]) / soft) * c.barrel(x, y, ux[j], uy[j], soft);
+                if edge <= 0.0 {
+                    continue;
+                }
+                // A real lens gathers a little more light at its rim, and its grinding leaves faint rings.
+                let q = rho[j] / c.lens;
+                let rim = (0.84 + 0.30 * q * q * q * q) * (1.0 + 0.035 * (q * q * 31.0).sin());
+                let at = c.world(v3(ux[j], uy[j], 0.0));
+                seen(at, self.at[n], self.glow[n] * (share.min(1.0) * edge * rim));
+            }
+        }
+    }
+}

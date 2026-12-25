@@ -1,0 +1,207 @@
+//! How a surface shares out the light that falls on it: a clear coat, a mirror of small facets (GGX), and a body that
+//! scatters evenly to either side.
+
+use maths::{sat, turn, v3, Frame, PI, V3};
+use scene::look::Surface;
+
+/// Mirrors smoother than this are taken as perfect, and lights are only found in them by looking.
+pub const POLISHED: f32 = 0.03;
+
+#[inline(always)]
+fn fifth(c: f32) -> f32 {
+    let m = sat(1.0 - c);
+    let m2 = m * m;
+    m2 * m2 * m
+}
+
+#[inline(always)]
+pub fn schlick(f0: V3, c: f32) -> V3 {
+    f0 + (V3::ONE - f0) * fifth(c)
+}
+
+/// The share that glass throws back, where light goes from an index of `a` to one of `b`. `c` is the cosine on the
+/// side that it comes from. Also gives the cosine on the other side, if any light gets there.
+#[inline(always)]
+pub fn fresnel(c: f32, a: f32, b: f32) -> (f32, f32) {
+    let s = kernels::optics::fresnel(c, a, b);
+    (s.back, s.cos)
+}
+
+/// How many facets lie across `h`, for a roughness `a`.
+#[inline(always)]
+fn facets(h: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let k = h * h * (a2 - 1.0) + 1.0;
+    a2 / (PI * k * k)
+}
+
+#[inline(always)]
+fn hidden(c: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    2.0 * c / (c + (a2 + (1.0 - a2) * c * c).sqrt())
+}
+
+/// What a surface does with light, seen from one side, with the numbers that each question needs.
+pub struct Sheen {
+    f: Frame,
+    ng: V3,
+    wo: V3,
+    base: V3,
+    through: V3,
+    f0: V3,
+    rough: f32,
+    coat: f32,
+    coat_rough: f32,
+    /// The chances of the coat, the mirror, the body and the far side.
+    odds: [f32; 4],
+}
+
+pub struct Bounce {
+    pub d: V3,
+    pub weight: V3,
+    pub pdf: f32,
+    pub mirror: bool,
+    pub through: bool,
+}
+
+impl Sheen {
+    #[inline]
+    pub fn new(s: &Surface, wo: V3) -> Sheen {
+        let f = Frame::about(s.n);
+        let c = sat(wo.dot(s.n));
+        let fc = s.coat * schlick(V3::all(0.04), c).x;
+        let fs = schlick(s.f0, c).luma() * if s.f0.most() > 0.0 { 1.0 } else { 0.0 };
+        let under = 1.0 - fc;
+        let w = [fc, under * fs, under * (1.0 - fs) * s.base.most(), under * (1.0 - fs) * s.through.most()];
+        let sum = w[0] + w[1] + w[2] + w[3];
+        let k = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        Sheen {
+            f,
+            ng: s.ng,
+            wo: f.local(wo),
+            base: s.base,
+            through: s.through,
+            f0: s.f0,
+            rough: s.rough,
+            coat: s.coat,
+            coat_rough: s.coat_rough,
+            odds: [w[0] * k, w[1] * k, w[2] * k, w[3] * k],
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        !(self.odds[0] + self.odds[1] + self.odds[2] + self.odds[3] > 0.0)
+    }
+
+    /// Is there anything here for which a light can be asked?
+    pub fn asks(&self) -> bool {
+        self.odds[2] + self.odds[3] > 0.0
+            || self.odds[0] > 0.0 && self.coat_rough >= POLISHED
+            || self.odds[1] > 0.0 && self.rough >= POLISHED
+    }
+
+    /// The share of light from `d` that goes to the eye, times the cosine, and the chance that `bounce` picks `d`.
+    /// Perfect mirrors are left out of both.
+    #[inline]
+    pub fn eval(&self, d: V3) -> (V3, f32) {
+        let i = self.f.local(d);
+        let o = self.wo;
+        let front = d.dot(self.ng) > 0.0;
+        let co = o.z.max(1e-4);
+        let fc = self.coat * (0.04 + 0.96 * fifth(co));
+        let gloss = self.f0.most() > 0.0;
+        let fs = if gloss { schlick(self.f0, co).luma() } else { 0.0 };
+        let mut sum = V3::ZERO;
+        let mut pdf = 0.0;
+        if front && i.z > 1e-5 {
+            let ci = i.z;
+            let body = self.base * ((1.0 - fc) * (1.0 - fs) * ci / PI);
+            sum += body;
+            pdf += self.odds[2] * ci / PI;
+            let h = (o + i).unit();
+            let oh = sat(o.dot(h));
+            if self.odds[1] > 0.0 && self.rough >= POLISHED {
+                let a = self.rough;
+                let d = facets(h.z, a);
+                let (g1, g2) = (hidden(co, a), hidden(ci, a));
+                sum += schlick(self.f0, oh) * ((1.0 - fc) * d * g1 * g2 / (4.0 * co));
+                pdf += self.odds[1] * d * g1 / (4.0 * co);
+            }
+            if self.odds[0] > 0.0 && self.coat_rough >= POLISHED {
+                let a = self.coat_rough;
+                let d = facets(h.z, a);
+                let (g1, g2) = (hidden(co, a), hidden(ci, a));
+                sum += V3::all(self.coat * (0.04 + 0.96 * fifth(oh)) * d * g1 * g2 / (4.0 * co));
+                pdf += self.odds[0] * d * g1 / (4.0 * co);
+            }
+        } else if !front && self.odds[3] > 0.0 && i.z < -1e-5 {
+            let ci = -i.z;
+            sum += self.through * ((1.0 - fc) * (1.0 - fs) * ci / PI);
+            pdf += self.odds[3] * ci / PI;
+        }
+        (sum, pdf)
+    }
+
+    /// Picks a facet that the eye can see (Dupuy and Benyoub's spherical cap, 2023), and mirrors in it.
+    #[inline]
+    fn facet(&self, a: f32, u: (f32, f32)) -> V3 {
+        let o = self.wo;
+        let up = v3(o.x * a, o.y * a, o.z).unit();
+        let (s, c) = turn(u.0);
+        let z = (1.0 - u.1) * (1.0 + up.z) - up.z;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let h = v3(r * c, r * s, z) + up;
+        v3(h.x * a, h.y * a, h.z.max(1e-6)).unit()
+    }
+
+    /// Picks a way for the light to have come.
+    #[inline]
+    pub fn bounce(&self, pick: f32, u: (f32, f32)) -> Option<Bounce> {
+        let o = self.wo;
+        let co = o.z.max(1e-4);
+        let mut left = pick;
+        let mut lobe = 3;
+        for (k, w) in self.odds.into_iter().enumerate() {
+            if left < w {
+                lobe = k;
+                break;
+            }
+            left -= w;
+        }
+        if !(self.odds[lobe] > 0.0) {
+            return None;
+        }
+        let fc = self.coat * (0.04 + 0.96 * fifth(co));
+        if lobe < 2 {
+            let a = if lobe == 0 { self.coat_rough } else { self.rough };
+            if a < POLISHED {
+                let d = self.f.out(v3(-o.x, -o.y, o.z));
+                if d.dot(self.ng) <= 0.0 {
+                    return None;
+                }
+                let f = if lobe == 0 { V3::all(fc) } else { schlick(self.f0, co) * (1.0 - fc) };
+                return Some(Bounce { d, weight: f * (1.0 / self.odds[lobe]), pdf: 0.0, mirror: true, through: false });
+            }
+            let h = self.facet(a, u);
+            let i = h * (2.0 * o.dot(h)) - o;
+            if i.z <= 1e-5 {
+                return None;
+            }
+            return self.finish(self.f.out(i), false);
+        }
+        let (s, c) = turn(u.0);
+        let r = u.1.sqrt();
+        let z = (1.0 - u.1).max(0.0).sqrt().max(1e-4);
+        let z = if lobe == 3 { -z } else { z };
+        self.finish(self.f.out(v3(r * c, r * s, z)), lobe == 3)
+    }
+
+    #[inline]
+    fn finish(&self, d: V3, through: bool) -> Option<Bounce> {
+        let (f, pdf) = self.eval(d);
+        if !(pdf > 1e-9) {
+            return None;
+        }
+        Some(Bounce { d, weight: f * (1.0 / pdf), pdf, mirror: false, through })
+    }
+}

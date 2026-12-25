@@ -1,0 +1,122 @@
+//! The snowfield inside the globe.
+
+use crate::kinds::*;
+use crate::mesh::{Mesh, Seams, Stuff, PIPE};
+use maths::{fbm, noise3, sat, step, v3, TAU, V3};
+
+/// Where the cabin stands, and which way it faces.
+pub const CABIN: V3 = v3(0.37, 0.0, 0.00);
+pub const CABIN_TURN: f32 = -0.52;
+pub const TREE: V3 = v3(-0.20, 0.0, -0.10);
+
+/// The middle of the path from the door, by the way along it.
+pub fn path_at(t: f32) -> (f32, f32) {
+    // A bend from the cabin's door towards the front of the globe.
+    let a = (0.262, 0.205);
+    let b = (0.16, 0.40);
+    let c = (-0.02, 0.52);
+    let d = (0.06, 0.84);
+    let s = 1.0 - t;
+    let (w0, w1, w2, w3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+    (
+        a.0 * w0 + b.0 * w1 + c.0 * w2 + d.0 * w3,
+        a.1 * w0 + b.1 * w1 + c.1 * w2 + d.1 * w3,
+    )
+}
+
+/// The nearest point of the path: how far off it is, to which side, and where along.
+fn off_path(x: f32, z: f32) -> (f32, f32) {
+    let mut best = (9.0f32, 0.0f32);
+    for i in 0..=40 {
+        let t = i as f32 / 40.0;
+        let (px, pz) = path_at(t);
+        let d = (x - px) * (x - px) + (z - pz) * (z - pz);
+        if d < best.0 {
+            best = (d, t);
+        }
+    }
+    (best.0.sqrt(), best.1)
+}
+
+/// The lie of the land without what is small.
+pub fn lie(x: f32, z: f32) -> f32 {
+    let bump = |cx: f32, cz: f32, r: f32| (-((x - cx) * (x - cx) + (z - cz) * (z - cz)) / (r * r)).exp();
+    let r = (x * x + z * z).sqrt();
+    let mut h = -0.452;
+    h += 0.090 * step(0.10, -0.75, z);
+    h += 0.040 * bump(TREE.x, TREE.z, 0.30);
+    h += 0.060 * bump(-0.70, -0.30, 0.28);
+    h += 0.050 * bump(0.62, -0.50, 0.30);
+    // In front it falls away to the collar, which hides where it ends.
+    h -= 0.175 * step(0.40, 0.84, r) * step(-0.45, 0.35, z);
+    h += 0.028 * noise3(v3(x * 2.3 + 4.0, 0.3, z * 2.3));
+    // Level ground for the cabin.
+    let d = ((x - CABIN.x) * (x - CABIN.x) + (z - CABIN.z) * (z - CABIN.z)).sqrt();
+    h + (-0.418 - h) * step(0.36, 0.20, d)
+}
+
+pub fn height(x: f32, z: f32) -> f32 {
+    let mut h = lie(x, z);
+    h += 0.0075 * noise3(v3(x * 9.0, 7.7, z * 9.0)) + 0.0030 * noise3(v3(x * 24.0, 2.2, z * 24.0));
+    h += 0.0011 * fbm(v3(x * 75.0, 4.1, z * 75.0), 2);
+    let (off, t) = off_path(x, z);
+    if off < 0.09 && t < 0.99 {
+        let edge = 0.040 + 0.007 * noise3(v3(x * 22.0, 0.0, z * 22.0));
+        h -= 0.0115 * step(edge + 0.013, edge - 0.012, off);
+        h += 0.0035 * step(0.022, 0.0, (off - edge - 0.012).abs());
+        // Footprints, left and right in turn.
+        let k = t * 21.0;
+        for i in 0..2 {
+            let n = k.floor() + i as f32;
+            let (fx, fz) = path_at(sat(n / 21.0));
+            let (gx, gz) = path_at(sat(n / 21.0 + 0.01));
+            let (dx, dz) = (gx - fx, gz - fz);
+            let l = (dx * dx + dz * dz).sqrt().max(1e-6);
+            let (dx, dz) = (dx / l, dz / l);
+            let hand = if (n as i32) & 1 == 0 { 0.0105 } else { -0.0105 };
+            let (qx, qz) = (x - fx + dz * hand, z - fz - dx * hand);
+            let (a, b) = (qx * dx + qz * dz, -qx * dz + qz * dx);
+            let d = ((a / 0.0125) * (a / 0.0125) + (b / 0.0058) * (b / 0.0058)).sqrt();
+            h -= 0.0058 * step(1.15, 0.72, d);
+            h += 0.0014 * step(0.45, 0.0, (d - 1.28).abs());
+        }
+    }
+    h
+}
+
+/// The field out to the glass, and down along it to the foot of the globe.
+pub fn field(m: &mut Mesh) {
+    let wall = INNER - 0.006;
+    let edge = |a: f32| -> f32 {
+        let mut r = 0.85f32;
+        for _ in 0..8 {
+            let h = height(r * a.cos(), r * a.sin());
+            r = (wall * wall - h * h).max(0.0).sqrt();
+        }
+        r
+    };
+    const SIDES: usize = 1000;
+    const ROWS: usize = 380;
+    let mut ends = Vec::with_capacity(SIDES + 1);
+    for i in 0..=SIDES {
+        ends.push(edge(-(i as f32) / SIDES as f32 * TAU));
+    }
+    let snow = Stuff { kind: SNOW, tag: 0 };
+    m.sheet(SIDES, ROWS, Seams { around: true, start: false, end: true }, snow, |u, v| {
+        let i = (u * SIDES as f32 + 0.5) as usize;
+        let a = -u * TAU;
+        let r = ends[i.min(SIDES)] * (1.0 - v);
+        let (x, z) = (r * a.cos(), r * a.sin());
+        v3(x, height(x, z), z)
+    });
+    m.sheet(SIDES, 24, PIPE, snow, |u, v| {
+        let i = (u * SIDES as f32 + 0.5) as usize;
+        let a = -u * TAU;
+        let r0 = ends[i.min(SIDES)];
+        let slope = |y: f32| maths::clamp(y / wall, -1.0, 1.0).asin();
+        let top = slope(-(wall * wall - r0 * r0).max(0.0).sqrt());
+        let low = slope(-0.82);
+        let b = low + (top - low) * v;
+        v3(wall * b.cos() * a.cos(), wall * b.sin(), wall * b.cos() * a.sin())
+    });
+}

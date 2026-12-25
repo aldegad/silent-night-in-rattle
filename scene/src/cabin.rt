@@ -1,0 +1,456 @@
+//! A log cabin under deep snow, with lit windows and a stone chimney.
+
+use crate::door::Door;
+use crate::fir::dress;
+use crate::kinds::*;
+use crate::lights::Light;
+use crate::mesh::{Mesh, Stuff, CAPPED, PIPE};
+use crate::show::Role;
+use maths::{fbm, lerp, noise3, sat, step, v3, Dice, Frame, TAU, V3};
+
+/// A place with its own right, up and front.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub at: V3,
+    pub f: Frame,
+}
+
+impl Spot {
+    pub fn new(at: V3, turn: f32) -> Spot {
+        let (s, c) = (turn.sin(), turn.cos());
+        Spot { at, f: Frame { s: v3(c, 0.0, -s), t: V3::UP, n: v3(s, 0.0, c) } }
+    }
+
+    pub fn p(&self, x: f32, y: f32, z: f32) -> V3 {
+        self.at + self.f.out(v3(x, y, z))
+    }
+
+    pub fn d(&self, x: f32, y: f32, z: f32) -> V3 {
+        self.f.out(v3(x, y, z))
+    }
+
+    /// The same directions at another place, turned a quarter about the upright `quarters` times.
+    pub fn at(&self, x: f32, y: f32, z: f32, quarters: u32) -> Spot {
+        let mut f = self.f;
+        for _ in 0..quarters {
+            f = Frame { s: -f.n, t: f.t, n: f.s };
+        }
+        Spot { at: self.p(x, y, z), f }
+    }
+
+    pub fn block(&self, m: &mut Mesh, at: V3, half: V3, round: f32, stuff: Stuff) {
+        m.block(self.at + self.f.out(at), &self.f, half, round, stuff, |p| p);
+    }
+}
+
+const W: f32 = 0.300;
+const D: f32 = 0.300;
+const H: f32 = 0.135;
+const PITCH: f32 = 1.05;
+const LOG_R: f32 = 0.0108;
+const EAVE: f32 = 0.036;
+
+fn ridge() -> f32 {
+    H + W * 0.5 * PITCH
+}
+
+fn log(m: &mut Mesh, a: V3, b: V3, r: f32, dice: &mut Dice) {
+    let seed = dice.unit() * 40.0;
+    let n = (((b - a).length() / 0.008) as usize).max(3).min(60);
+    let mut path = Vec::new();
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let p = a.lerp(b, t);
+        path.push(p + v3(0.0, 0.0011 * noise3(v3(t * 3.0, seed, 0.0)), 0.0008 * noise3(v3(t * 3.0, seed, 5.0))));
+    }
+    let tag = (dice.bits() & 255) as u16;
+    m.pipe(&path, 18, PIPE, Stuff { kind: LOG, tag }, |v, u| {
+        let q = v3((u * TAU).cos() * 1.6, v * n as f32 * 0.14 + seed, (u * TAU).sin() * 1.6);
+        r * (1.0 + 0.07 * fbm(q, 3))
+    });
+    for (p, d) in [(path[0], a - b), (path[n], b - a)] {
+        disc(m, p, d.unit(), r * 1.0, Stuff { kind: LOG_END, tag });
+    }
+}
+
+pub fn disc(m: &mut Mesh, at: V3, n: V3, r: f32, stuff: Stuff) {
+    let f = Frame::about(n);
+    let c = m.vertex(at, n, 0.0, 0.0);
+    let mut ring = Vec::new();
+    for i in 0..=20 {
+        let a = i as f32 / 20.0 * TAU;
+        ring.push(m.vertex(at + (f.s * a.cos() + f.t * a.sin()) * r, n, a.cos(), a.sin()));
+    }
+    for i in 0..20 {
+        m.face(c, ring[i], ring[i + 1], stuff);
+    }
+}
+
+/// An opening in a wall: its middle, and half its width and height.
+#[derive(Clone, Copy)]
+struct Hole {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// One course of logs, with gaps where the holes are.
+fn course(m: &mut Mesh, wall: &Spot, y: f32, half: f32, holes: &[Hole], dice: &mut Dice) {
+    let mut parts = vec![(-half, half)];
+    for h in holes {
+        if (y - h.y).abs() < h.h + LOG_R * 0.55 {
+            let mut next = Vec::new();
+            for (a, b) in parts {
+                let (l, r) = (h.x - h.w, h.x + h.w);
+                if r <= a || l >= b {
+                    next.push((a, b));
+                } else {
+                    if l > a {
+                        next.push((a, l));
+                    }
+                    if r < b {
+                        next.push((r, b));
+                    }
+                }
+            }
+            parts = next;
+        }
+    }
+    for (a, b) in parts {
+        if b - a > 0.004 {
+            log(m, wall.p(a, y, 0.0), wall.p(b, y, 0.0), LOG_R, dice);
+        }
+    }
+}
+
+const NATURAL: Stuff = Stuff { kind: BOARD, tag: 0 };
+const RED: Stuff = Stuff { kind: BOARD, tag: 1 };
+const GREEN: Stuff = Stuff { kind: BOARD, tag: 2 };
+const CREAM: Stuff = Stuff { kind: BOARD, tag: 3 };
+const CAP: Stuff = Stuff { kind: SNOW, tag: 2 };
+
+/// A pillow of snow on a flat top.
+pub fn pillow(m: &mut Mesh, spot: &Spot, at: V3, half: V3, seed: f32) {
+    m.sheet(26, 14, CAPPED, CAP, |u, v| {
+        let (a, b) = (u * TAU, v * std::f32::consts::PI);
+        let (s, c) = (a.sin(), a.cos());
+        let sq = |x: f32, k: f32| if x < 0.0 { -(-x).powf(k) } else { x.powf(k) };
+        let ring = b.sin().max(0.0).powf(0.45);
+        let mut q = v3(sq(c, 0.55) * ring, -sq(b.cos(), 0.7), -sq(s, 0.55) * ring);
+        let k = 1.0 + 0.20 * noise3(v3(q.x * 1.7 + seed, q.y, q.z * 1.7)) + 0.07 * noise3(v3(q.x * 5.0, q.y * 5.0 + seed, q.z * 5.0));
+        if q.y < 0.0 {
+            q.y *= 0.25;
+        }
+        spot.at + spot.f.out(at + v3(q.x * half.x * (0.92 + 0.08 * k), q.y * half.y * k, q.z * half.z * (0.92 + 0.08 * k)))
+    });
+}
+
+/// A lattice window set in a wall: panes, bars, a frame, a sill with snow, and its light.
+fn window(m: &mut Mesh, lights: &mut Vec<Light>, wall: &Spot, h: Hole, bars: (usize, usize), shutters: bool, bright: f32) -> Door {
+    let s = wall.at(h.x, h.y, 0.0, 0);
+    let z = -0.0015;
+    let light = lights.len() as u16;
+    m.quad([s.p(-h.w, -h.h, z), s.p(h.w, -h.h, z), s.p(h.w, h.h, z), s.p(-h.w, h.h, z)], Stuff { kind: PANE, tag: light });
+    lights.push(Light::pane(s.p(0.0, 0.0, z), s.d(h.w, 0.0, 0.0), s.d(0.0, h.h, 0.0), s.f.n, v3(1.0, 0.50, 0.155) * bright, if shutters { Role::Door } else { Role::Lamp }));
+    let t = 0.0062;
+    for (x, y, hx, hy) in [
+        (-h.w - t * 0.6, 0.0, t, h.h + 2.0 * t),
+        (h.w + t * 0.6, 0.0, t, h.h + 2.0 * t),
+        (0.0, h.h + t * 0.6, h.w + t, t),
+        (0.0, -h.h - t * 0.6, h.w + t, t),
+    ] {
+        s.block(m, v3(x, y, 0.0065), v3(hx, hy, 0.0085), 0.0016, CREAM);
+    }
+    for i in 1..bars.0 {
+        let x = lerp(-h.w, h.w, i as f32 / bars.0 as f32);
+        s.block(m, v3(x, 0.0, 0.002), v3(0.0015, h.h, 0.0030), 0.0006, CREAM);
+    }
+    for i in 1..bars.1 {
+        let y = lerp(-h.h, h.h, i as f32 / bars.1 as f32);
+        s.block(m, v3(0.0, y, 0.002), v3(h.w, 0.0015, 0.0030), 0.0006, CREAM);
+    }
+    s.block(m, v3(0.0, -h.h - 0.0105, 0.0125), v3(h.w + 0.014, 0.0030, 0.0125), 0.0012, CREAM);
+    pillow(m, &s, v3(0.0, -h.h - 0.0070, 0.0135), v3(h.w + 0.0135, 0.0085, 0.0118), h.x * 91.0 + h.y * 17.0);
+    if shutters {
+        for hand in [-1.0f32, 1.0] {
+            let x = hand * (h.w + 0.0075 + h.w * 0.52);
+            s.block(m, v3(x, 0.0, 0.0125), v3(h.w * 0.48, h.h + 0.004, 0.0022), 0.0010, GREEN);
+            for y in [-0.6f32, 0.0, 0.6] {
+                s.block(m, v3(x, y * h.h, 0.0148), v3(h.w * 0.44, 0.0026, 0.0014), 0.0006, GREEN);
+            }
+        }
+    }
+    Door::new(s.p(0.0, 0.0, z), s.f, (h.w, h.h), light as usize)
+}
+
+fn stone(m: &mut Mesh, s: &Spot, at: V3, half: V3, dice: &mut Dice) {
+    let seed = dice.unit() * 90.0;
+    let tag = (dice.bits() & 255) as u16;
+    let twist = Frame { s: s.f.s, t: s.f.t, n: s.f.n };
+    m.block(s.at + s.f.out(at), &twist, half, half.least() * 0.75, Stuff { kind: STONE, tag }, |p| {
+        let q = v3(p.x * 80.0 + seed, p.y * 80.0, p.z * 80.0);
+        p * (1.0 + 0.10 * noise3(q)) + v3(0.0004 * noise3(q * 3.0), 0.0004 * noise3(q * 3.1), 0.0004 * noise3(q * 2.9))
+    });
+}
+
+fn chimney(m: &mut Mesh, c: &Spot, dice: &mut Dice) {
+    let (x, z) = (0.070f32, -0.055f32);
+    let (hx, hz) = (0.0270f32, 0.0240f32);
+    let (low, top) = (H + 0.035, ridge() + 0.070);
+    let s = c.at(x, 0.0, z, 0);
+    s.block(m, v3(0.0, (low + top) * 0.5, 0.0), v3(hx - 0.004, (top - low) * 0.5, hz - 0.004), 0.002, Stuff { kind: MORTAR, tag: 0 });
+    let rows = ((top - low) / 0.0118) as usize;
+    for i in 0..rows {
+        let y = low + (i as f32 + 0.5) * 0.0118;
+        for side in 0..4u32 {
+            let q = s.at(0.0, y, 0.0, side);
+            let (wide, out) = if side % 2 == 0 { (hx, hz) } else { (hz, hx) };
+            let n = 2 + ((i as u32 + side) % 2) as usize;
+            let mut cut = Vec::new();
+            for k in 0..=n {
+                let j = if k == 0 || k == n { 0.0 } else { dice.off(0.10) };
+                cut.push(lerp(-wide, wide, sat((k as f32 / n as f32) + j)));
+            }
+            for k in 0..n {
+                let (a, b) = (cut[k], cut[k + 1]);
+                let half = v3((b - a) * 0.5 - 0.0007, 0.0053 * dice.between(0.90, 1.04), 0.0052);
+                stone(m, &q, v3((a + b) * 0.5, 0.0, out - 0.0040 + dice.off(0.0012)), half, dice);
+            }
+        }
+    }
+    for side in 0..4u32 {
+        let q = s.at(0.0, top + 0.0035, 0.0, side);
+        let (wide, out) = if side % 2 == 0 { (hx, hz) } else { (hz, hx) };
+        for k in 0..2 {
+            let x = (k as f32 - 0.5) * wide * 1.06;
+            stone(m, &q, v3(x, 0.0, out - 0.0045), v3(wide * 0.54, 0.0052, 0.0095), dice);
+        }
+    }
+    pillow(m, &s, v3(0.0, top + 0.0080, 0.0), v3(hx + 0.0050, 0.0175, hz + 0.0050), 3.3);
+}
+
+/// The roof's line from eave to eave: across from -1 to 1, with a soft ridge.
+fn roof_line(s: f32, over: f32) -> (f32, f32) {
+    let half = W * 0.5 + EAVE + over;
+    let x = s * half;
+    let soft = 0.012f32;
+    let y = ridge() + 0.0130 - PITCH * (x * x + soft * soft).sqrt();
+    (x, y)
+}
+
+fn roof(m: &mut Mesh, c: &Spot, dice: &mut Dice) {
+    let long = D * 0.5 + 0.040;
+    // The deck: planks that run from the ridge down to each eave.
+    for hand in [-1.0f32, 1.0] {
+        let slope = (1.0 + PITCH * PITCH).sqrt();
+        let along = v3(hand / slope, -PITCH / slope, 0.0);
+        let up = v3(hand * PITCH / slope, 1.0 / slope, 0.0);
+        let l = (W * 0.5 + EAVE) * slope;
+        let f = Frame { s: c.f.out(along), t: c.f.out(up), n: c.f.n };
+        let n = 15usize;
+        for i in 0..n {
+            let z = lerp(-long, long, (i as f32 + 0.5) / n as f32);
+            let mid = v3(0.0, ridge() + 0.006, z) + along * (l * 0.5);
+            let tag = 4 + (dice.bits() & 3) as u16;
+            m.block(c.at + c.f.out(mid), &f, v3(l * 0.5, 0.0042, long / n as f32 - 0.0006), 0.0012, Stuff { kind: BOARD, tag }, |p| p);
+        }
+        // Trim along the gables.
+        for z in [-long, long] {
+            let mid = v3(0.0, ridge() - 0.001, z) + along * (l * 0.5);
+            m.block(c.at + c.f.out(mid), &f, v3(l * 0.5 + 0.002, 0.0080, 0.0032), 0.0012, RED, |p| p);
+        }
+        // Icicles hang along the eaves.
+        for _ in 0..34 {
+            let z = dice.between(-long, long);
+            let (x, y) = roof_line(hand, -0.002);
+            let len = 0.006 + 0.026 * dice.unit().powf(2.2);
+            let p = c.p(x, y - 0.010, z);
+            let mut path = Vec::new();
+            for i in 0..=6 {
+                path.push(p - V3::UP * (len * i as f32 / 6.0));
+            }
+            let r = 0.0012 + len * 0.045;
+            let s = dice.unit() * 30.0;
+            m.pipe(&path, 9, CAPPED, Stuff { kind: ICE, tag: 0 }, |v, _| {
+                r * (1.0 - v).powf(0.8) * (1.0 + 0.22 * noise3(v3(v * 6.0, s, 0.0)))
+            });
+        }
+    }
+    // The snow on it: a thick quilt with round edges.
+    m.sheet(150, 110, CAPPED, CAP, |u, v| {
+        let w = 2.0 * v - 1.0;
+        let ends = (1.0 - w.abs().powi(9)).max(0.0).sqrt();
+        let z = w * (long + 0.007);
+        let (s, h) = if u < 0.80 {
+            let s = (((u / 0.80) * 2.0 - 1.0) * TAU * 0.25).sin();
+            (s, (1.0 - s.abs().powi(10)).max(0.0).sqrt())
+        } else {
+            (1.0 - 2.0 * (u - 0.80) / 0.20, 0.0)
+        };
+        let s = -s;
+        let sag = 0.006 * noise3(v3(z * 14.0, s * 1.5, 1.0));
+        let (x, y) = roof_line(s, 0.007 + sag);
+        let q = c.p(x, y, z);
+        let thick = 0.0300 * (1.0 + 0.30 * noise3(q * 11.0) + 0.12 * noise3(q * 33.0) + 0.05 * noise3(q * 80.0));
+        let slope = (1.0 + PITCH * PITCH).sqrt();
+        let lean = maths::clamp(x / 0.03, -1.0, 1.0);
+        let up = v3(lean * PITCH / slope, 1.0 / slope, 0.0).unit();
+        c.p(x, y, z) + c.f.out(up) * (thick * h * ends) - V3::UP * (0.003 * (1.0 - ends))
+    });
+}
+
+/// Builds the cabin on the ground at `at`, turned about the upright. Its large window at the front is the way into the
+/// room.
+pub fn cabin(m: &mut Mesh, lights: &mut Vec<Light>, at: V3, turn: f32) -> Door {
+    let mut dice = Dice::new(77);
+    let c = Spot::new(at, turn);
+    let front = c.at(0.0, 0.0, D * 0.5, 0);
+    let back = c.at(0.0, 0.0, -D * 0.5, 2);
+    let right = c.at(W * 0.5, 0.0, 0.0, 1);
+    let left = c.at(-W * 0.5, 0.0, 0.0, 3);
+    let door = Hole { x: -0.058, y: 0.050, w: 0.0290, h: 0.050 };
+    let big = Hole { x: 0.060, y: 0.070, w: 0.0370, h: 0.0320 };
+    let attic = Hole { x: 0.0, y: 0.188, w: 0.0215, h: 0.0215 };
+    let side = Hole { x: 0.010, y: 0.070, w: 0.0420, h: 0.0310 };
+    // Clay between the logs.
+    let clay = Stuff { kind: MORTAR, tag: 1 };
+    for (wall, holes, half) in [
+        (&front, vec![door, big], W * 0.5),
+        (&back, vec![big], W * 0.5),
+        (&right, vec![side], D * 0.5),
+        (&left, vec![side], D * 0.5),
+    ] {
+        let mut xs = vec![-half, half];
+        for h in &holes {
+            xs.push(h.x - h.w);
+            xs.push(h.x + h.w);
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for k in 0..xs.len() - 1 {
+            let (a, b) = (xs[k], xs[k + 1]);
+            if b - a < 1e-4 {
+                continue;
+            }
+            let mid = (a + b) * 0.5;
+            let mut bands = vec![(0.0f32, H)];
+            for h in &holes {
+                if (mid - h.x).abs() < h.w {
+                    bands = vec![(0.0, h.y - h.h), (h.y + h.h, H)];
+                }
+            }
+            for (l, u) in bands {
+                if u - l > 1e-4 {
+                    wall.block(m, v3(mid, (l + u) * 0.5, -0.0015), v3((b - a) * 0.5, (u - l) * 0.5, 0.0060), 0.0004, clay);
+                }
+            }
+        }
+    }
+    let gap = LOG_R * 1.86;
+    let rows = (H / gap) as usize + 1;
+    for i in 0..rows {
+        let y = LOG_R + i as f32 * gap;
+        course(m, &front, y, W * 0.5 + 0.019 + dice.between(0.0, 0.005), &[door, big], &mut dice);
+        course(m, &back, y, W * 0.5 + 0.019 + dice.between(0.0, 0.005), &[big], &mut dice);
+        let y = y + gap * 0.5;
+        course(m, &right, y, D * 0.5 + 0.019 + dice.between(0.0, 0.005), &[side], &mut dice);
+        course(m, &left, y, D * 0.5 + 0.019 + dice.between(0.0, 0.005), &[side], &mut dice);
+    }
+    // Boards behind the gables, or light from within would show past the ends of the logs.
+    for wall in [&front, &back] {
+        let (low, top) = (H - 0.004, ridge() - 0.002);
+        let half = (top - low) / PITCH;
+        let ids = [(-half, low), (half, low), (0.0, top)].map(|(x, y)| m.vertex(wall.p(x, y, -0.0078), wall.f.n, 0.2, x * 6.0));
+        m.face(ids[0], ids[1], ids[2], Stuff { kind: LOG, tag: 9 });
+    }
+    // The gables, a course at a time up to the ridge.
+    let mut y = LOG_R + rows as f32 * gap;
+    while y < ridge() - LOG_R {
+        let half = (ridge() - y) / PITCH - 0.002;
+        if half > 0.01 {
+            course(m, &front, y, half, &[attic], &mut dice);
+            course(m, &back, y, half, &[], &mut dice);
+            for wall in [&front, &back] {
+                if y > attic.y + attic.h || y < attic.y - attic.h {
+                    wall.block(m, v3(0.0, y, -0.0015), v3((half - 0.034).max(0.002), gap * 0.52, 0.0060), 0.0004, clay);
+                }
+            }
+        }
+        y += gap;
+    }
+    let way = window(m, lights, &front.at(0.0, 0.0, 0.004, 0), big, (3, 3), true, 9.0);
+    window(m, lights, &front.at(0.0, 0.0, 0.004, 0), attic, (2, 2), false, 14.0);
+    window(m, lights, &left.at(0.0, 0.0, 0.004, 0), side, (4, 3), false, 17.0);
+    window(m, lights, &right.at(0.0, 0.0, 0.004, 0), side, (4, 3), false, 17.0);
+    window(m, lights, &back.at(0.0, 0.0, 0.004, 0), big, (3, 3), false, 13.0);
+
+    // The door: planks, a frame, a knob, a wreath and a step.
+    let d = front.at(door.x, 0.0, 0.004, 0);
+    for i in 0..4 {
+        let x = lerp(-door.w, door.w, (i as f32 + 0.5) / 4.0);
+        d.block(m, v3(x, door.h, 0.0010), v3(door.w * 0.25 - 0.00012, door.h, 0.0040), 0.0012, RED);
+    }
+    for y in [0.018f32, 0.082] {
+        d.block(m, v3(-door.w * 0.15, y, 0.0058), v3(door.w * 0.78, 0.0022, 0.0009), 0.0005, Stuff { kind: IRON, tag: 0 });
+    }
+    let t = 0.0066;
+    d.block(m, v3(-door.w - t * 0.7, door.h, 0.0060), v3(t, door.h + t, 0.0090), 0.0016, CREAM);
+    d.block(m, v3(door.w + t * 0.7, door.h, 0.0060), v3(t, door.h + t, 0.0090), 0.0016, CREAM);
+    d.block(m, v3(0.0, 2.0 * door.h + t * 0.7, 0.0070), v3(door.w + 2.4 * t, t, 0.0105), 0.0016, CREAM);
+    pillow(m, &d, v3(0.0, 2.0 * door.h + t * 1.6, 0.0095), v3(door.w + 2.5 * t, 0.0080, 0.0105), 8.0);
+    m.ball(d.p(door.w * 0.70, 0.047, 0.0085), 0.0028, Stuff { kind: BRASS, tag: 1 });
+    let mut ring = Vec::new();
+    for i in 0..=30 {
+        let a = i as f32 / 30.0 * TAU;
+        ring.push(d.p(0.0145 * a.cos(), 0.066 + 0.0145 * a.sin(), 0.0100));
+    }
+    for _ in 0..3 {
+        dress(m, &ring, 0.0088, 0.0011, 1.5, Stuff { kind: NEEDLE, tag: 3 }, &mut dice, 0.25);
+    }
+    for i in 0..9 {
+        let a = i as f32 / 9.0 * TAU + 0.3;
+        let r = 0.0145 + dice.off(0.002);
+        m.ball(d.p(r * a.cos(), 0.066 + r * a.sin(), 0.0142), 0.0021, Stuff { kind: BERRY, tag: i as u16 });
+    }
+    for hand in [-1.0f32, 1.0] {
+        let q = d.p(hand * 0.0048, 0.0500, 0.0145);
+        let f = d.f;
+        m.lump(q, 14, 9, Stuff { kind: RIBBON, tag: 0 }, |n| f.out(v3(n.x * 0.0056, n.y * 0.0034 + hand * n.x * 0.001, n.z * 0.0018)));
+        let tail = [d.p(0.0, 0.0500, 0.0142), d.p(hand * 0.0028, 0.0440, 0.0145), d.p(hand * 0.0052, 0.0375, 0.0138)];
+        m.pipe(&crate::mesh::smooth_path(&tail, 5), 6, CAPPED, Stuff { kind: RIBBON, tag: 0 }, |_, _| 0.0012);
+    }
+
+    roof(m, &c, &mut dice);
+    chimney(m, &c, &mut dice);
+    // Snow blown up against the walls.
+    for (wall, x0, x1) in [(&front, 0.01f32, W * 0.5), (&right, -D * 0.5, D * 0.5), (&left, -D * 0.5, D * 0.5), (&back, -W * 0.5, W * 0.5)] {
+        let s = wall.at((x0 + x1) * 0.5, 0.0, 0.010, 0);
+        pillow(m, &s, v3(0.0, -0.004, 0.004), v3((x1 - x0) * 0.5 + 0.02, 0.0200, 0.030), x0 * 31.0 + x1);
+    }
+    // A lantern by the door.
+    let l = front.at(door.x + door.w + 0.0225, 0.094, 0.012, 0);
+    let iron = Stuff { kind: IRON, tag: 0 };
+    let arm = [l.p(0.0, 0.016, -0.006), l.p(0.0, 0.019, 0.004), l.p(0.0, 0.014, 0.012)];
+    m.pipe(&crate::mesh::smooth_path(&arm, 6), 6, CAPPED, iron, |_, _| 0.0009);
+    lantern(m, lights, &l.at(0.0, 0.0, 0.016, 0), 0.0052, 150.0);
+    way
+}
+
+/// A little lamp in a cage, about its middle.
+pub fn lantern(m: &mut Mesh, lights: &mut Vec<Light>, s: &Spot, r: f32, bright: f32) {
+    let iron = Stuff { kind: IRON, tag: 0 };
+    let glow = v3(1.0, 0.47, 0.13) * bright;
+    m.ball(s.at, r * 0.62, Stuff { kind: LAMP, tag: lights.len() as u16 });
+    lights.push(Light::ball(s.at, r * 0.62, glow, 0.0, Role::Lamp));
+    for (x, z) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let path = [s.p(x * r * 0.80, -r * 1.35, z * r * 0.80), s.p(x * r, r * 1.35, z * r)];
+        m.pipe(&path, 5, CAPPED, iron, |_, _| r * 0.13);
+    }
+    s.block(m, v3(0.0, -r * 1.45, 0.0), v3(r * 1.0, r * 0.18, r * 1.0), r * 0.1, iron);
+    m.sheet(4, 6, CAPPED, iron, |u, v| {
+        let a = (u + 0.125) * TAU;
+        let w = if v < 0.2 { v * 5.0 } else { 1.25 * (1.0 - v) };
+        s.p(1.75 * r * w * a.cos(), r * (1.35 + 1.1 * step(0.2, 1.0, v)), -1.75 * r * w * a.sin())
+    });
+    pillow(m, s, v3(0.0, r * 2.0, 0.0), v3(r * 1.0, r * 0.75, r * 1.0), 4.0);
+}

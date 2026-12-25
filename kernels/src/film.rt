@@ -1,0 +1,89 @@
+//! Which pixels each tile of a picture has, and where each pixel is in memory.
+
+/// A tile is this many pixels each way, or fewer at the picture's right and lower edges.
+pub const TILE: usize = 24;
+/// No picture is wider or higher than this.
+pub const LARGEST: usize = 65_536;
+
+/// The size of a picture that has at least one pixel.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    w: usize,
+    h: usize,
+    ghost size: { specs.IsGrid w h },
+}
+
+/// The pixels from `x0` up to but without `x1`, in the rows from `y0` up to but without `y1`.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+impl Grid {
+    /// Nothing if there are no pixels, or a side is longer than `LARGEST`.
+    pub fn new(w: usize, h: usize) -> Option<Grid>
+        ensures { (it : _) → result ≡ Some it → (it.w ≡ w) × (it.h ≡ h) }
+    {
+        if w == 0 || w > LARGEST || h == 0 || h > LARGEST {
+            return None;
+        }
+        Some(Grid { w, h })
+    }
+
+    /// How many tiles lie side by side.
+    #[inline(always)]
+    pub fn across(self) -> usize
+        ensures { result ≡ specs.tiles_across self.w }
+    {
+        (self.w + (TILE - 1)) / TILE
+    }
+
+    /// How many tiles lie on top of each other.
+    #[inline(always)]
+    pub fn down(self) -> usize
+        ensures { result ≡ specs.tiles_across self.h }
+    {
+        (self.h + (TILE - 1)) / TILE
+    }
+
+    /// How many tiles there are.
+    pub fn tiles(self) -> usize
+        ensures { result ≡ specs.tiles_across self.w * specs.tiles_across self.h }
+    {
+        self.across() * self.down()
+    }
+
+    /// The tile's pixels, which are at least one and all lie in the picture. Nothing from `tiles` on.
+    pub fn tile(self, i: usize) -> Option<Rect>
+        ensures first { (it : _) → result ≡ Some it → specs.IsTile self.w self.h i it.x0 it.y0 it.x1 it.y1 }
+        ensures none { result ≡ None → specs.tiles_across self.w * specs.tiles_across self.h ≤ i }
+    {
+        if i >= self.tiles() {
+            return None;
+        }
+        let (x0, y0) = (i % self.across() * TILE, i / self.across() * TILE);
+        Some(Rect { x0, y0, x1: (x0 + TILE).min(self.w), y1: (y0 + TILE).min(self.h) })
+    }
+
+    /// Which tile a pixel is in.
+    #[inline(always)]
+    pub fn tile_of(self, x: usize, y: usize) -> usize
+        ensures bounded { result < specs.tiles_across self.w * specs.tiles_across self.h }
+        ensures value {
+            x < self.w → y < self.h → result ≡ y / specs.TILE * specs.tiles_across self.w + x / specs.TILE
+        }
+    {
+        y.min(self.h - 1) / TILE * self.across() + x.min(self.w - 1) / TILE
+    }
+
+    /// Where a pixel is, row after row. One outside the picture gets the place of the nearest one inside.
+    #[inline(always)]
+    pub fn index(self, x: usize, y: usize) -> usize
+        ensures { specs.IsPlace self.w self.h x y result }
+    {
+        y.min(self.h - 1) * self.w + x.min(self.w - 1)
+    }
+}

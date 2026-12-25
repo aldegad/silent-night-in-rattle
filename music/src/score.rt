@@ -1,0 +1,347 @@
+//! "Silent Night" by Franz Xaver Gruber (1818), as it is sung today, set here for a music box, a harp, a celesta, small
+//! bells and five voices of strings. It is in B flat, and a beat is a third of the story's bar.
+//!
+//! | bar | the tune          | harmony, and what the others do                                      |
+//! |-----|-------------------|----------------------------------------------------------------------|
+//! | 1   | F . G F           | B flat, the box alone                                                |
+//! | 2   | D                 | B flat; a broken chord goes up the tree, and small bells with it      |
+//! | 3   | F . G F           | B flat; the star, and the strings begin from afar                    |
+//! | 4   | D                 | B flat                                                               |
+//! | 5   | C C               | C minor 7 over F; the harp, and the cellos sing against the tune, in |
+//! |     |                   | the rhythm of its first bar but downwards: E flat . D C              |
+//! | 6   | A                 | F 7: the fourth comes to rest on the third; the celesta answers      |
+//! | 7   | B flat, B flat    | B flat, C minor 7; the first violins join the cellos an octave above |
+//! | 8   | F                 | B flat over D, E flat with the ninth, F 7 over E flat: together they |
+//! |     |                   | climb, F G A, while the tune rests on its F                          |
+//! | 9   | B flat . F D      | B flat over F, then G minor 7: all the violins have the tune now     |
+//! | 10  | F . E flat C      | C minor 7 over F, then F 7; they still sing it as they are left      |
+//! | 11  | B flat            | B flat, with E flat held over from the seventh until it falls to D   |
+//! | 12  | (F . G F)         | E flat with the ninth over B flat: the opening comes back from afar  |
+//! | 13  | (D)               | B flat, as after an amen                                             |
+
+use crate::strings::Held;
+
+/// The moment of a beat, counted from nought, in a bar.
+pub fn at(bar: u32, beat: f64) -> f64 {
+    story::bar(bar) as f64 + beat * story::BAR as f64 / 3.0
+}
+
+/// When, which key, and how strong.
+pub type Note = (f64, f64, f64);
+
+/// The tune, on the comb.
+pub fn tune() -> Vec<Note> {
+    vec![
+        (at(1, 0.0), 77.0, 0.84),
+        (at(1, 1.5), 79.0, 0.66),
+        (at(1, 2.0), 77.0, 0.76),
+        (at(2, 0.0), 74.0, 0.88),
+        (at(3, 0.0), 77.0, 0.92),
+        (at(3, 1.5), 79.0, 0.70),
+        (at(3, 2.0), 77.0, 0.78),
+        (at(4, 0.0), 74.0, 0.84),
+        (at(5, 0.0), 84.0, 0.96),
+        (at(5, 2.0), 84.0, 0.74),
+        (at(6, 0.0), 81.0, 0.90),
+        (at(7, 0.0), 82.0, 0.98),
+        (at(7, 2.0), 82.0, 0.80),
+        (at(8, 0.0), 77.0, 0.94),
+        (at(9, 0.0), 82.0, 1.00),
+        (at(9, 1.5), 77.0, 0.80),
+        (at(9, 2.0), 74.0, 0.86),
+        (at(10, 0.0), 77.0, 0.86),
+        (at(10, 1.5), 75.0, 0.64),
+        (at(10, 2.0), 72.0, 0.66),
+        (at(11, 0.0), 70.0, 0.74),
+    ]
+}
+
+/// The same an octave up, softly, from the star on: combs often carry a tune twice.
+pub fn octave() -> Vec<Note> {
+    tune().into_iter().filter(|n| n.0 >= at(3, 0.0) - 0.1).map(|n| (n.0 + 0.004, n.1 + 12.0, n.2 * 0.26)).collect()
+}
+
+/// What goes on under the tune, on the comb's long teeth, while there is nobody else to do it, and the last bars, when
+/// the box is alone again.
+pub fn under() -> Vec<Note> {
+    let close = at(13, 0.0);
+    vec![
+        (at(1, 0.0), 58.0, 0.36),
+        (at(1, 1.0), 65.0, 0.24),
+        (at(1, 2.0), 70.0, 0.20),
+        (at(2, 0.0), 58.0, 0.34),
+        (at(2, 1.0), 65.0, 0.24),
+        (at(2, 2.0), 70.0, 0.21),
+        (at(3, 0.0), 58.0, 0.38),
+        (at(3, 1.0), 65.0, 0.25),
+        (at(3, 2.0), 70.0, 0.21),
+        (at(4, 0.0), 62.0, 0.32),
+        (at(4, 1.0), 65.0, 0.24),
+        (at(4, 2.0), 70.0, 0.22),
+        (at(11, 0.0), 58.0, 0.34),
+        (at(11, 1.0), 65.0, 0.24),
+        (at(11, 2.0), 62.0, 0.21),
+        // The opening again, on the smallest teeth.
+        (at(12, 0.0), 89.0, 0.44),
+        (at(12, 0.0), 58.0, 0.24),
+        (at(12, 1.0), 63.0, 0.19),
+        // The spring is almost down, and the barrel turns a little slower.
+        (at(12, 1.5) + 0.014, 91.0, 0.34),
+        (at(12, 2.0) + 0.030, 89.0, 0.37),
+        (at(12, 2.0) + 0.030, 67.0, 0.18),
+        // The last chord is rolled from below, and the tune's D is on the beat.
+        (close, 86.0, 0.56),
+        (close, 58.0, 0.42),
+        (close + 0.052, 65.0, 0.32),
+        (close + 0.106, 70.0, 0.34),
+        (close + 0.163, 74.0, 0.36),
+        (close + 0.223, 77.0, 0.38),
+        (close + 0.290, 82.0, 0.44),
+        // One more tooth as the barrel comes round.
+        (at(14, 0.0) + 0.070, 82.0, 0.20),
+    ]
+}
+
+/// The harp opens each chord from below with a wave of the hand, and lets a few single notes fall after it.
+pub fn harp() -> Vec<Note> {
+    // Bar and beat, the seconds from one string to the next, how strong, and the strings.
+    let waves: [((u32, f64), f64, f64, &[f64]); 9] = [
+        ((5, 0.0), 0.072, 0.50, &[41.0, 53.0, 60.0, 63.0, 67.0, 72.0]),
+        ((5, 2.0), 0.100, 0.36, &[70.0, 67.0]),
+        ((6, 0.0), 0.064, 0.46, &[53.0, 60.0, 63.0, 69.0]),
+        ((7, 0.0), 0.060, 0.54, &[46.0, 53.0, 58.0, 62.0, 65.0]),
+        ((7, 1.5), 0.284, 0.40, &[70.0, 67.0, 75.0]),
+        ((8, 0.0), 0.058, 0.52, &[50.0, 58.0, 62.0, 65.0]),
+        ((8, 2.0), 0.052, 0.54, &[51.0, 60.0, 65.0, 69.0]),
+        ((9, 0.0), 0.050, 0.64, &[41.0, 53.0, 58.0, 62.0, 65.0, 70.0, 74.0, 77.0]),
+        ((10, 0.0), 0.080, 0.38, &[53.0, 60.0, 63.0, 67.0]),
+    ];
+    let mut out = Vec::new();
+    for ((bar, beat), gap, level, keys) in waves {
+        for (k, key) in keys.iter().enumerate() {
+            let x = k as f64;
+            // The hand slows a little as it goes, and the last string sings.
+            let last = if k + 1 == keys.len() { 1.12 } else { 0.84 + 0.04 * x };
+            out.push((at(bar, beat) + gap * x * (1.0 + 0.045 * x), *key, level * last));
+        }
+    }
+    out.push((at(9, 2.0), 65.0, 0.38));
+    out.push((at(9, 2.5), 70.0, 0.34));
+    out
+}
+
+/// The celesta answers where the tune rests.
+pub fn celesta() -> Vec<Note> {
+    vec![
+        (at(6, 1.0), 84.0, 0.42),
+        (at(6, 1.5), 87.0, 0.48),
+        (at(6, 2.0), 89.0, 0.56),
+        (at(6, 2.5), 87.0, 0.44),
+        (at(7, 0.0), 86.0, 0.52),
+        (at(8, 1.0), 82.0, 0.44),
+        (at(8, 1.5), 86.0, 0.52),
+        (at(8, 2.0), 89.0, 0.62),
+        (at(8, 2.5), 87.0, 0.52),
+        (at(9, 0.0), 86.0, 0.60),
+    ]
+}
+
+/// The way up the tree, while the bulbs light: a broken chord, three notes to a beat, two steps up and one back. The
+/// tune's own D is the first of them, and the star is where the next one would be.
+pub fn run() -> Vec<Note> {
+    let keys = [77.0, 82.0, 86.0, 82.0, 86.0, 89.0, 86.0, 89.0];
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let x = (i + 1) as f64 / 3.0;
+            let accent = if i % 3 == 2 { 1.0 } else { 0.82 };
+            (story::FIRST_BULB as f64 + x * story::BAR as f64 / 3.0, *key, accent * (0.40 + 0.12 * x))
+        })
+        .collect()
+}
+
+/// Bells that stand alone: the star, glints among the baubles, and the star again as the lens goes by. The last number
+/// is how far to the side each is.
+pub fn chimes() -> Vec<(Note, f64)> {
+    let star = story::STAR as f64;
+    vec![
+        ((star, 94.0, 0.62), 0.0),
+        ((star + 0.012, 82.0, 0.46), -0.20),
+        ((star + 0.024, 89.0, 0.52), 0.25),
+        ((star + 0.052, 98.0, 0.34), -0.12),
+        ((star + 0.094, 101.0, 0.17), 0.15),
+        ((at(7, 1.0), 98.0, 0.20), 0.55),
+        ((at(7, 2.5), 99.0, 0.15), -0.55),
+        ((at(9, 0.0), 94.0, 0.42), 0.0),
+        ((at(9, 0.0) + 0.022, 98.0, 0.30), 0.30),
+        ((at(9, 0.0) + 0.050, 101.0, 0.20), -0.30),
+        ((at(9, 1.0), 106.0, 0.10), 0.20),
+        ((at(13, 0.0) + 0.360, 94.0, 0.16), 0.15),
+    ]
+}
+
+/// The voices of the strings: double basses, cellos, violas, second and first violins. Each has a line of its own to
+/// sing. A step is a bar, a beat, a key, or nought for a rest, and how much the note is to stand out.
+pub fn voices() -> [Vec<Held>; 5] {
+    let basses = [
+        (3, 0.0, 46.0, 0.90),
+        (5, 0.0, 41.0, 1.00),
+        (7, 0.0, 46.0, 1.00),
+        (7, 2.0, 48.0, 0.95),
+        (8, 0.0, 50.0, 1.00),
+        (8, 1.0, 51.0, 1.00),
+        (9, 0.0, 41.0, 1.15),
+        (11, 0.0, 46.0, 1.00),
+        (15, 0.0, 0.0, 0.0),
+    ];
+    let cellos = [
+        (3, 0.0, 53.0, 0.70),
+        (4, 2.6, 0.0, 0.0),
+        (5, 0.0, 63.0, 1.10),
+        (5, 1.5, 62.0, 0.95),
+        (5, 2.0, 60.0, 0.95),
+        (6, 0.0, 65.0, 1.18),
+        (6, 2.0, 63.0, 0.95),
+        (7, 0.0, 62.0, 1.05),
+        (7, 1.5, 63.0, 0.98),
+        (7, 2.0, 67.0, 1.12),
+        (8, 0.0, 65.0, 1.00),
+        (8, 1.0, 67.0, 1.05),
+        (8, 2.0, 69.0, 1.10),
+        (9, 0.0, 70.0, 1.05),
+        (9, 2.0, 67.0, 0.95),
+        (10, 2.0, 65.0, 0.80),
+        (11, 0.0, 53.0, 0.75),
+        (12, 0.0, 55.0, 0.70),
+        (13, 0.0, 53.0, 0.80),
+        (15, 0.0, 0.0, 0.0),
+    ];
+    let violas = [
+        (3, 0.0, 58.0, 0.80),
+        (5, 0.0, 55.0, 0.85),
+        (6, 0.0, 60.0, 0.80),
+        (7, 0.0, 58.0, 0.85),
+        (8, 2.0, 60.0, 0.90),
+        (9, 0.0, 62.0, 1.00),
+        (9, 2.0, 58.0, 0.90),
+        (10, 1.0, 57.0, 0.80),
+        (11, 0.0, 58.0, 0.80),
+        (15, 0.0, 0.0, 0.0),
+    ];
+    let seconds = [
+        (3, 0.0, 62.0, 0.80),
+        (5, 0.0, 70.0, 0.80),
+        (6, 0.0, 69.0, 0.72),
+        (7, 0.0, 65.0, 0.72),
+        (7, 2.0, 63.0, 0.72),
+        (8, 0.0, 62.0, 0.75),
+        (8, 1.0, 63.0, 0.80),
+        (8, 2.0, 65.0, 0.90),
+        (9, 0.0, 70.0, 1.10),
+        (9, 1.5, 65.0, 1.00),
+        (9, 2.0, 62.0, 1.00),
+        (10, 0.0, 63.0, 0.80),
+        (11, 1.5, 62.0, 0.75),
+        (12, 0.0, 63.0, 0.75),
+        (13, 0.0, 62.0, 0.85),
+        (15, 0.0, 0.0, 0.0),
+    ];
+    let firsts = [
+        (7, 0.0, 74.0, 0.72),
+        (7, 1.5, 75.0, 0.72),
+        (7, 2.0, 79.0, 0.82),
+        (8, 0.0, 77.0, 0.82),
+        (8, 1.0, 79.0, 0.92),
+        (8, 2.0, 81.0, 1.02),
+        (9, 0.0, 82.0, 1.15),
+        (9, 1.5, 77.0, 1.02),
+        (9, 2.0, 74.0, 1.05),
+        (10, 0.0, 77.0, 1.00),
+        (10, 1.5, 75.0, 0.90),
+        (10, 2.0, 72.0, 0.92),
+        (11, 0.0, 70.0, 0.85),
+        (15, 0.0, 0.0, 0.0),
+    ];
+    [line(&basses), line(&cellos), line(&violas), line(&seconds), line(&firsts)]
+}
+
+/// Each note lasts until the next one, or the next rest.
+fn line(steps: &[(u32, f64, f64, f64)]) -> Vec<Held> {
+    let mut out = Vec::new();
+    for k in 0..steps.len() - 1 {
+        let ((bar, beat, key, level), next) = (steps[k], steps[k + 1]);
+        if key > 0.0 {
+            out.push(Held { from: at(bar, beat), to: at(next.0, next.1), key, level });
+        }
+    }
+    out
+}
+
+/// A roll on the kettledrum, so soft that it is felt more than heard, which carries the strings up to the star.
+pub fn roll() -> Vec<Note> {
+    let (from, to) = (at(8, 0.6), at(9, 0.0));
+    let n = 17;
+    let mut out: Vec<Note> = (0..n).map(|i| i as f64 / n as f64).map(|x| (from + (to - from) * x, 41.0, 0.05 + 0.42 * x * x)).collect();
+    out.push((to, 41.0, 0.74));
+    // And one stroke where the globe opens.
+    out.push((at(5, 0.0), 41.0, 0.50));
+    out
+}
+
+/// Two violins touch their strings only lightly, high above everything: the frost on the glass. One keeps to the F, which
+/// every chord from here on can bear, and the other climbs with the tune.
+pub fn frost() -> [Vec<Held>; 2] {
+    let still = [(5, 0.0, 89.0, 1.0), (11, 0.6, 0.0, 0.0)];
+    let climbs = [
+        (5, 0.0, 96.0, 1.0),
+        (7, 0.0, 94.0, 1.0),
+        (8, 2.0, 96.0, 1.0),
+        (9, 0.0, 98.0, 1.0),
+        (10, 0.0, 96.0, 1.0),
+        (11, 0.0, 0.0, 0.0),
+    ];
+    [line(&still), line(&climbs)]
+}
+
+/// How hard the bows press from moment to moment. It is one long arch, with a small breath at each bar.
+pub fn bow(t: f64) -> f64 {
+    let points = [
+        (at(3, 0.0), 0.12),
+        (at(3, 2.5), 0.25),
+        (at(4, 1.0), 0.34),
+        (at(5, 0.0), 0.47),
+        (at(5, 0.8), 0.58),
+        (at(5, 2.0), 0.61),
+        (at(6, 0.6), 0.65),
+        (at(6, 1.5), 0.65),
+        (at(6, 2.8), 0.55),
+        (at(7, 1.5), 0.68),
+        (at(8, 0.0), 0.73),
+        (at(8, 1.0), 0.88),
+        (at(8, 2.45), 1.10),
+        // They all take a breath.
+        (at(8, 2.90), 0.62),
+        (at(9, 0.10), 1.22),
+        (at(9, 0.6), 1.32),
+        (at(9, 2.8), 1.12),
+        (at(10, 0.8), 0.92),
+        (at(10, 2.6), 0.56),
+        (at(11, 0.8), 0.46),
+        (at(11, 2.8), 0.32),
+        (at(12, 1.4), 0.40),
+        (at(12, 2.8), 0.36),
+        (at(13, 0.9), 0.62),
+        (at(14, 0.0), 0.44),
+        (story::LENGTH as f64 - 0.3, 0.05),
+    ];
+    if t <= points[0].0 {
+        return points[0].1;
+    }
+    for k in 1..points.len() {
+        let (a, b) = (points[k - 1], points[k]);
+        if t < b.0 {
+            return a.1 + (b.1 - a.1) * crate::rise(a.0, b.0, t);
+        }
+    }
+    points[points.len() - 1].1
+}

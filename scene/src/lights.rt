@@ -1,0 +1,274 @@
+//! What shines, and how a point in the scene picks a light to ask about: by how much each would give it if nothing
+//! stood between.
+
+use crate::show::Role;
+use maths::{turn, v3, Frame, PI, TAU, V3};
+use std::simd::prelude::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+    pub at: V3,
+    /// The radius of a ball, or zero for a pane.
+    pub r: f32,
+    /// Half the sides of a pane, and the way that it shines.
+    pub a: V3,
+    pub b: V3,
+    pub n: V3,
+    /// Its mean radiance now, and when it burns as it should.
+    pub glow: V3,
+    pub full: V3,
+    pub role: Role,
+    /// A shadow ray stops this far short of the middle, so that a light's own casing doesn't shade it.
+    pub clear: f32,
+}
+
+/// A way to a light, and what comes along it.
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub d: V3,
+    pub far: f32,
+    pub glow: V3,
+    /// The chance of this direction, per steradian, given the light.
+    pub pdf: f32,
+}
+
+impl Light {
+    pub fn ball(at: V3, r: f32, glow: V3, clear: f32, role: Role) -> Light {
+        Light { at, r, a: V3::ZERO, b: V3::ZERO, n: V3::UP, glow, full: glow, role, clear }
+    }
+
+    pub fn pane(at: V3, a: V3, b: V3, n: V3, glow: V3, role: Role) -> Light {
+        Light { at, r: 0.0, a, b, n, glow, full: glow, role, clear: 0.0 }
+    }
+
+    pub fn area(&self) -> f32 {
+        4.0 * self.a.cross(self.b).length()
+    }
+
+    #[inline]
+    pub fn sample(&self, p: V3, u: (f32, f32)) -> Option<Ask> {
+        if self.r > 0.0 {
+            let to = self.at - p;
+            let d2 = to.length2();
+            let r2 = self.r * self.r;
+            if d2 <= r2 * 1.0001 {
+                return None;
+            }
+            let sin2 = r2 / d2;
+            let most = (1.0 - sin2).sqrt();
+            // One minus the cosine, without the loss of taking it from one.
+            let span = sin2 / (1.0 + most);
+            let drop = span * u.0;
+            let c = 1.0 - drop;
+            let s = (drop * (2.0 - drop)).max(0.0).sqrt();
+            let (sa, ca) = turn(u.1);
+            let dist = d2.sqrt();
+            let f = Frame::about(to * (1.0 / dist));
+            let d = f.s * (s * ca) + f.t * (s * sa) + f.n * c;
+            let far = dist * c - (r2 - d2 * s * s).max(0.0).sqrt();
+            let far = if self.clear > 0.0 { dist - self.clear } else { far };
+            Some(Ask { d, far, glow: self.glow, pdf: 1.0 / (TAU * span) })
+        } else {
+            let q = self.at + self.a * (2.0 * u.0 - 1.0) + self.b * (2.0 * u.1 - 1.0);
+            let to = q - p;
+            let d2 = to.length2();
+            let far = d2.sqrt();
+            let d = to * (1.0 / far.max(1e-9));
+            let c = -d.dot(self.n);
+            if c <= 1e-5 {
+                return None;
+            }
+            Some(Ask { d, far, glow: self.glow, pdf: d2 / (self.area() * c) })
+        }
+    }
+
+    /// The chance, per steradian, that `sample` picks the way `d` from `p`, which meets the light `far` away.
+    #[inline]
+    pub fn chance(&self, p: V3, d: V3, far: f32) -> f32 {
+        if self.r > 0.0 {
+            let d2 = (self.at - p).length2();
+            let sin2 = self.r * self.r / d2;
+            if sin2 >= 1.0 {
+                return 0.0;
+            }
+            (1.0 + (1.0 - sin2).sqrt()) / (TAU * sin2)
+        } else {
+            let c = -d.dot(self.n);
+            if c <= 1e-5 {
+                return 0.0;
+            }
+            far * far / (self.area() * c)
+        }
+    }
+
+    /// Where a ray meets a pane, if it does so from the side that shines: how far off, and the place on it.
+    #[inline]
+    pub fn met(&self, o: V3, d: V3) -> Option<(f32, f32, f32)> {
+        let c = d.dot(self.n);
+        if self.r > 0.0 || c >= -1e-6 {
+            return None;
+        }
+        let t = (self.at - o).dot(self.n) / c;
+        if t <= 1e-4 {
+            return None;
+        }
+        let q = o + d * t - self.at;
+        let (x, y) = (q.dot(self.a) / self.a.length2(), q.dot(self.b) / self.b.length2());
+        if x.abs() <= 1.0 && y.abs() <= 1.0 {
+            Some((t, x, y))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Eight {
+    at: [f32x8; 3],
+    n: [f32x8; 3],
+    /// One for a pane, whose light falls off to the side, and zero for a ball.
+    flat: f32x8,
+    power: f32x8,
+    /// How far it reaches about its middle.
+    wide: f32x8,
+}
+
+pub const MOST: usize = 1024;
+
+pub struct Lights {
+    pub all: Vec<Light>,
+    eights: Vec<Eight>,
+}
+
+/// What the lights would give a point, light by light.
+pub struct Shares {
+    share: [f32x8; MOST / 8],
+    pub sum: f32,
+}
+
+impl Shares {
+    pub fn none() -> Shares {
+        Shares { share: [f32x8::splat(0.0); MOST / 8], sum: 0.0 }
+    }
+}
+
+impl Lights {
+    pub fn new(all: Vec<Light>) -> Lights {
+        assert!(all.len() <= MOST);
+        let mut eights = Vec::new();
+        for eight in all.chunks(8) {
+            let mut c = [[0.0f32; 8]; 9];
+            for (k, l) in eight.iter().enumerate() {
+                let pane = l.r <= 0.0;
+                let power = l.glow.luma() * if pane { l.area() } else { PI * l.r * l.r };
+                let wide = if pane { (l.a.length2() + l.b.length2()).sqrt() } else { l.r };
+                let row = [l.at.x, l.at.y, l.at.z, l.n.x, l.n.y, l.n.z, if pane { 1.0 } else { 0.0 }, power, wide];
+                for (i, x) in row.into_iter().enumerate() {
+                    c[i][k] = x;
+                }
+            }
+            let v = |i: usize| f32x8::from_array(c[i]);
+            eights.push(Eight {
+                at: [v(0), v(1), v(2)],
+                n: [v(3), v(4), v(5)],
+                flat: v(6),
+                power: v(7),
+                wide: v(8) + f32x8::splat(1e-6),
+            });
+        }
+        Lights { all, eights }
+    }
+
+    /// `n` is the surface's normal, and `both` is set if light from behind it counts too.
+    #[inline]
+    pub fn shares(&self, p: V3, n: V3, both: bool, out: &mut Shares) {
+        use std::simd::StdFloat;
+        let (px, py, pz) = (f32x8::splat(p.x), f32x8::splat(p.y), f32x8::splat(p.z));
+        let (nx, ny, nz) = (f32x8::splat(n.x), f32x8::splat(n.y), f32x8::splat(n.z));
+        let zero = f32x8::splat(0.0);
+        let one = f32x8::splat(1.0);
+        let less = |a: f32x8, b: f32x8| a.simd_lt(b).select(a, b);
+        let more = |a: f32x8, b: f32x8| b.simd_lt(a).select(a, b);
+        let mut total = zero;
+        for (e, s) in self.eights.iter().zip(out.share.iter_mut()) {
+            let dx = e.at[0] - px;
+            let dy = e.at[1] - py;
+            let dz = e.at[2] - pz;
+            let d2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
+            let near = e.wide * e.wide;
+            let d2 = more(d2, near);
+            let inv = one / d2.sqrt();
+            let mut facing = nx.mul_add(dx, ny.mul_add(dy, nz * dz)) * inv;
+            if both {
+                facing = more(facing, -facing) + f32x8::splat(0.1);
+            }
+            let facing = less(more(facing + e.wide * inv, zero), one);
+            let shine = more(-(e.n[0].mul_add(dx, e.n[1].mul_add(dy, e.n[2] * dz))) * inv, zero);
+            let shine = e.flat.mul_add(shine - one, one);
+            let w = e.power * facing * shine * inv * inv;
+            *s = w;
+            total += w;
+        }
+        let t = total.to_array();
+        out.sum = t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+    }
+
+    /// Picks a light by its share. Gives its number and the chance that it had.
+    #[inline]
+    pub fn pick(&self, s: &Shares, u: f32) -> Option<(usize, f32)> {
+        if !(s.sum > 0.0) {
+            return None;
+        }
+        let mut left = u * s.sum;
+        let mut last = None;
+        for (i, w) in s.share.iter().take(self.eights.len()).enumerate() {
+            let w = w.to_array();
+            let all = w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6] + w[7];
+            if left >= all && i + 1 < self.eights.len() {
+                left -= all;
+                continue;
+            }
+            for (k, x) in w.into_iter().enumerate() {
+                if x > 0.0 && i * 8 + k < self.all.len() {
+                    last = Some((i * 8 + k, x / s.sum));
+                    if left < x {
+                        return last;
+                    }
+                }
+                left -= x;
+            }
+        }
+        last
+    }
+
+    #[inline]
+    pub fn chance(&self, s: &Shares, light: usize) -> f32 {
+        if s.sum > 0.0 {
+            s.share[light / 8].to_array()[light % 8] / s.sum
+        } else {
+            0.0
+        }
+    }
+}
+
+/// A light far behind the scene, that the lens spreads into a disc.
+#[derive(Clone, Copy, Debug)]
+pub struct Far {
+    pub at: V3,
+    pub r: f32,
+    pub glow: V3,
+}
+
+/// How much larger, and so dimmer, a far light is to all but the lens. Its power is the same.
+pub const SWELL: f32 = 6.5;
+
+impl Far {
+    pub fn swollen(&self) -> Light {
+        Light::ball(self.at, self.r * SWELL, self.glow * (1.0 / (SWELL * SWELL)), 0.0, Role::Swag)
+    }
+}
+
+pub fn warm(k: f32) -> V3 {
+    // From candle to lamp.
+    v3(1.0, 0.44 + 0.22 * k, 0.10 + 0.22 * k)
+}

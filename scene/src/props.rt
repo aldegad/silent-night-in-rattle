@@ -1,0 +1,489 @@
+//! What stands about the globe on the table, and the lights far behind it.
+
+use crate::fir::needle;
+use crate::kinds::*;
+use crate::lights::{warm, Far, Light};
+use crate::mesh::{smooth_path, Mesh, Stuff, CAPPED};
+use crate::show::{breath, Role};
+use crate::trim::cap;
+use maths::{fbm, lerp, noise3, sat, step, v3, Dice, Frame, PI, TAU, V3};
+
+pub fn table(m: &mut Mesh) {
+    let (x, near, far) = (9.0, 7.5, -4.6);
+    let y = FLOOR;
+    let top = Stuff { kind: TABLE, tag: 0 };
+    m.quad([v3(-x, y, near), v3(x, y, near), v3(x, y, far), v3(-x, y, far)], top);
+    m.quad([v3(x, y, far), v3(x, y - 0.35, far), v3(-x, y - 0.35, far), v3(-x, y, far)], top);
+}
+
+fn bauble(m: &mut Mesh, x: f32, z: f32, r: f32, up: V3, tag: u16) {
+    let at = v3(x, FLOOR + r, z);
+    m.ball(at, r, Stuff { kind: BAUBLE, tag });
+    cap(m, at, up.unit(), r);
+}
+
+/// One needle of a cut branch: flat, blunt, bent a little, with a crease down its back.
+fn blade(m: &mut Mesh, at: V3, along: V3, up: V3, long: f32, wide: f32, stuff: Stuff, tint: f32) {
+    let side = along.cross(up).unit();
+    let up = side.cross(along).unit();
+    let rows = [(0.0f32, 0.38f32), (0.16, 0.92), (0.72, 1.0), (0.94, 0.62), (1.0, 0.16)];
+    let mut last = [0u32; 3];
+    for (k, (t, w)) in rows.into_iter().enumerate() {
+        let mid = at + along * (long * t) - up * (long * 0.10 * t * t);
+        let half = side * (wide * 0.5 * w);
+        let row = [
+            m.vertex(mid - half, (up - side * 0.55).unit(), t, tint),
+            m.vertex(mid + up * (wide * 0.16 * w), up, t, tint),
+            m.vertex(mid + half, (up + side * 0.55).unit(), t, tint),
+        ];
+        if k > 0 {
+            for i in 0..2 {
+                m.face(last[i], last[i + 1], row[i + 1], stuff);
+                m.face(last[i], row[i + 1], row[i], stuff);
+            }
+        }
+        last = row;
+    }
+}
+
+/// Needles along a twig: a comb to either side, and shorter ones that lie over it.
+fn comb(m: &mut Mesh, path: &[V3], up: V3, long: f32, tag: u16, white: f32, dice: &mut Dice) {
+    let gap = long * 0.085;
+    let n = path.len();
+    let mut left = gap * 0.5;
+    let stuff = Stuff { kind: NEEDLE, tag };
+    for i in 0..n - 1 {
+        let d = path[i + 1] - path[i];
+        let l = d.length().max(1e-6);
+        let t = d * (1.0 / l);
+        let side = t.cross(up).unit();
+        let top = side.cross(t).unit();
+        while left < l {
+            let p = path[i] + t * left;
+            let way = (i as f32 + left / l) / (n - 1) as f32;
+            let size = long * (0.62 + 0.38 * step(0.0, 0.25, way)) * (1.0 - 0.45 * step(0.70, 1.0, way));
+            for hand in [-1.0f32, 1.0] {
+                for lift in [0.10f32, 0.62] {
+                    let lean = lerp(1.18, 0.55, way * way) + dice.off(0.10);
+                    let rise = lift + dice.off(0.16);
+                    let dir = t * lean.cos() + (side * (hand * rise.cos()) + top * rise.sin()) * lean.sin();
+                    let k = size * dice.between(0.84, 1.08) * if lift > 0.3 { 0.80 } else { 1.0 };
+                    let shade = (dice.unit() * 31.0).floor() * 0.6 + 6.0 * way;
+                    let frost = sat(white * (0.35 + lift + dice.off(0.35)));
+                    blade(m, p, dir.unit(), (top + side * (hand * -0.25)).unit(), k, long * 0.076, stuff, shade.floor() + frost * 0.98);
+                }
+            }
+            left += gap * dice.between(0.8, 1.2);
+        }
+        left -= l;
+    }
+}
+
+/// A cut branch of fir that lies on the table: a twig with side twigs, flat as a fan.
+fn sprig(m: &mut Mesh, at: V3, turn: f32, long: f32, lift: f32, seed: u64) {
+    let mut dice = Dice::new(seed);
+    let out = v3(turn.cos(), 0.0, turn.sin());
+    let side = out.cross(V3::UP).unit();
+    let sway = dice.off(0.16);
+    let mut path = Vec::new();
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let y = long * (lift * t - lift * 0.9 * t * t);
+        path.push(at + out * (long * t) + side * (long * sway * t * t) + V3::UP * y);
+    }
+    let bark = Stuff { kind: BARK, tag: 1 };
+    m.pipe(&path, 9, CAPPED, bark, |v, _| 0.0145 * (1.0 - 0.72 * v));
+    let size = 0.128f32;
+    let tag = (dice.bits() & 1023) as u16;
+    comb(m, &path[2..], V3::UP, size, tag, 0.10, &mut dice);
+    let n = (long / 0.150) as usize;
+    for k in 0..n {
+        let t = 0.10 + 0.80 * (k as f32 + 0.4) / n as f32;
+        let x = t * 10.0;
+        let i = (x as usize).min(9);
+        let p = path[i].lerp(path[i + 1], x - i as f32);
+        let way = (path[i + 1] - path[i]).unit();
+        for hand in [-1.0f32, 1.0] {
+            let l = long * 0.46 * (1.0 - t).powf(0.80) * dice.between(0.80, 1.12) + size * 0.55;
+            let spread = 0.86 + dice.off(0.10);
+            let s = way.cross(V3::UP).unit() * hand;
+            let d = (way * spread.cos() + s * spread.sin()).unit();
+            let droop = dice.between(0.02, 0.14);
+            let mut twig = Vec::new();
+            for q in 0..=5 {
+                let w = q as f32 / 5.0;
+                let mut r = p + d * (l * w) + way * (l * 0.22 * w * w) - V3::UP * (l * droop * w * w);
+                r.y = r.y.max(FLOOR + 0.018);
+                twig.push(r);
+            }
+            m.pipe(&twig, 6, CAPPED, bark, |v, _| 0.0078 * (1.0 - 0.7 * v));
+            comb(m, &twig, V3::UP, size * 0.94, tag, 0.10, &mut dice);
+        }
+    }
+}
+
+fn berries(m: &mut Mesh, at: V3, n: usize, seed: u64) {
+    let mut dice = Dice::new(seed);
+    let mut put: Vec<(V3, f32)> = Vec::new();
+    for _ in 0..n * 40 {
+        if put.len() >= n {
+            break;
+        }
+        let r = dice.between(0.034, 0.044);
+        let p = at + v3(dice.off(0.13), r + dice.between(0.0, 0.07), dice.off(0.11));
+        let p = v3(p.x, p.y.max(FLOOR + r), p.z);
+        if put.iter().any(|(q, s)| (*q - p).length() < (r + s) * 0.98) {
+            continue;
+        }
+        m.ball(p, r, Stuff { kind: BERRY, tag: put.len() as u16 });
+        put.push((p, r));
+    }
+}
+
+/// A pine cone: scales set out by the golden angle.
+fn cone(m: &mut Mesh, at: V3, axis: V3, size: f32, seed: u64) {
+    let f = Frame::about(axis.unit());
+    let mut dice = Dice::new(seed);
+    let n = 120;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let a = i as f32 * 2.399_963;
+        let r = size * 0.36 * (t * 0.93 + 0.07).powf(0.45) * (1.0 - t).powf(0.55) * 1.9;
+        let y = size * (t * 1.35 - 0.55);
+        let out = f.s * a.cos() + f.t * a.sin();
+        let side = f.n.cross(out);
+        let open = lerp(0.10, 1.25, t.powf(1.3)) + dice.off(0.06);
+        let along = out * open.cos() + f.n * open.sin();
+        let up = along.cross(side).unit() * -1.0;
+        let up = if up.dot(f.n) < 0.0 { -up } else { up };
+        let long = size * 0.40 * (1.0 - 0.55 * t) * dice.between(0.9, 1.1);
+        let wide = size * 0.25 * (1.0 - 0.50 * t);
+        let root = at + f.n * y + out * (r * 0.45);
+        let tag = (dice.bits() & 255) as u16;
+        m.sheet(9, 8, crate::mesh::SHEET, Stuff { kind: CONE, tag }, |u, v| {
+            let s = (u - 0.5) * 2.0;
+            let w = wide * (0.42 + 0.58 * (v * 1.25).min(1.0)) * (1.0 - step(0.72, 1.06, v) * (0.30 + 0.70 * s * s));
+            let cup = -0.30 * s * s * wide + 0.10 * size * v * v;
+            root + along * (long * v) + side * (s * w) + up * (cup + size * 0.045 * step(0.62, 0.95, v) * (1.0 - s.abs()))
+        });
+    }
+    m.lump(at + f.n * (size * 0.1), 12, 10, Stuff { kind: CONE, tag: 0 }, |d| {
+        f.out(v3(d.x * 0.20, d.z * 0.20, d.y * 0.62)) * size
+    });
+}
+
+/// Where a flame burns, how large it is, and which light it is.
+#[derive(Clone, Copy)]
+pub struct Flame {
+    mid: V3,
+    size: f32,
+    light: u16,
+    seed: f32,
+}
+
+fn candle(m: &mut Mesh, lights: &mut Vec<Light>, flames: &mut Vec<Flame>, x: f32, z: f32, r: f32, tall: f32, bright: f32, seed: f32) {
+    let at = v3(x, FLOOR, z);
+    // A dish of brass, and the wax with a hollow top.
+    m.turned(
+        at,
+        &[(0.02, 0.012), (r * 1.25, 0.010), (r * 1.46, 0.022), (r * 1.56, 0.050), (r * 1.60, 0.056), (r * 1.62, 0.050), (r * 1.52, 0.012), (r * 1.30, 0.0), (0.03, 0.0)],
+        180,
+        60,
+        Stuff { kind: BRASS, tag: 0 },
+        |_, _, _, _| 0.0,
+    );
+    let wax = Stuff { kind: WAX, tag: lights.len() as u16 };
+    let h = tall;
+    m.turned(
+        at,
+        &[
+            (r * 0.98, 0.012),
+            (r, 0.03),
+            (r, h * 0.5),
+            (r * 0.995, h - 0.030),
+            (r * 0.965, h - 0.006),
+            (r * 0.92, h),
+            (r * 0.86, h - 0.010),
+            (r * 0.76, h - 0.034),
+            (r * 0.40, h - 0.046),
+            (0.004, h - 0.048),
+        ],
+        200,
+        120,
+        wax,
+        |u, v, _, _| {
+            let a = u * TAU;
+            let q = v3(a.cos() * 1.5 + seed, v * 4.0, a.sin() * 1.5);
+            // Runs of wax down the side.
+            let run = noise3(v3(a.cos() * 3.2 + seed, 0.0, a.sin() * 3.2));
+            let drip = step(0.18, 0.55, run) * step(0.10 + 0.25 * run, 0.55, v) * step(0.66, 0.55, v);
+            r * (0.018 * fbm(q, 2) + 0.055 * drip)
+        },
+    );
+    let top = at + V3::UP * (h - 0.048);
+    let wick = [top, top + v3(0.002, 0.035, 0.0), top + v3(0.010, 0.066, 0.002)];
+    m.pipe(&smooth_path(&wick, 4), 7, CAPPED, Stuff { kind: COAL, tag: 1 }, |_, _| 0.0062);
+    let mid = top + v3(0.008, 0.150, 0.0);
+    let size = r * 0.36;
+    flames.push(Flame { mid, size, light: lights.len() as u16, seed });
+    lights.push(Light::ball(mid + V3::UP * (size * 0.2), size * 0.42, v3(1.0, 0.50, 0.16) * bright, size * 1.9, Role::Flame(seed)));
+}
+
+/// The flames at a moment: each a drop of light that leans and stretches.
+pub fn fire(flames: &[Flame], t: f32) -> Mesh {
+    let mut m = Mesh::new();
+    for f in flames {
+        let b = breath(t, f.seed);
+        let tall = 0.78 * (1.0 + 1.1 * (b - 1.0));
+        let lean = |k: f32| 0.30 * noise3(v3(t * 1.25, f.seed * 3.1 + k, 0.4)) + 0.10 * noise3(v3(t * 4.3, f.seed * 5.7 + k, 7.4));
+        let (lx, lz) = (0.10 + lean(0.0), lean(20.0));
+        m.sheet(40, 40, CAPPED, Stuff { kind: FLAME, tag: f.light }, |u, v| {
+            let a = u * TAU;
+            let w = (v * PI).sin().max(0.0).powf(0.80) * (1.0 - 0.62 * v * v) * 1.10;
+            let y = (v - 0.36) * 3.3 + 1.19;
+            let k = v * v;
+            f.mid + v3((a.cos() * w * 0.50 + lx * k * 1.6) * f.size, (y * tall - 0.93) * f.size, (lz * k * 1.6 - a.sin() * w * 0.50) * f.size)
+        });
+    }
+    m
+}
+
+/// Everything on the table but the globe.
+pub fn props(m: &mut Mesh, lights: &mut Vec<Light>) -> Vec<Flame> {
+    let mut flames = Vec::new();
+    table(m);
+    bauble(m, -1.86, 0.42, 0.450, v3(-0.55, 0.62, 0.52), 10);
+    bauble(m, 1.72, 0.72, 0.330, v3(0.62, 0.50, 0.48), 11);
+    bauble(m, 2.38, 0.16, 0.400, v3(0.30, 0.80, -0.45), 12);
+    bauble(m, -1.30, 1.20, 0.215, v3(0.40, 0.45, 0.70), 11);
+
+    let f = FLOOR;
+    for (k, (x, z, turn, long, lift)) in [
+        (-1.30f32, -0.55f32, 2.72f32, 1.55f32, 0.10f32),
+        (-1.20, -0.75, 3.30, 1.45, 0.16),
+        (-1.05, -0.95, 3.95, 1.35, 0.14),
+        (-1.42, -0.10, 2.35, 1.10, 0.06),
+        (1.25, -0.70, 0.30, 1.60, 0.12),
+        (1.32, -0.35, -0.12, 1.35, 0.08),
+        (1.05, -0.98, -0.72, 1.40, 0.16),
+        (1.40, 0.02, 0.62, 0.95, 0.05),
+        (0.20, -1.35, -1.20, 1.10, 0.16),
+        (-0.35, -1.35, -2.00, 1.10, 0.14),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sprig(m, v3(x, f + 0.055 + 0.012 * (k % 3) as f32, z), turn, long, lift, 500 + k as u64);
+    }
+    berries(m, v3(-1.42, f, 0.02), 8, 11);
+    berries(m, v3(-2.26, f + 0.06, -0.40), 7, 12);
+    berries(m, v3(1.46, f, 0.20), 7, 13);
+    berries(m, v3(2.10, f + 0.05, -0.38), 8, 14);
+    cone(m, v3(-1.62, f + 0.19, -0.30), v3(-0.55, 0.62, 0.55), 0.40, 21);
+    cone(m, v3(1.62, f + 0.16, 0.30), v3(0.75, 0.25, 0.60), 0.34, 22);
+    cone(m, v3(-2.30, f + 0.17, 0.70), v3(-0.30, 0.20, 0.90), 0.36, 23);
+
+    candle(m, lights, &mut flames, 2.75, -1.75, 0.290, 1.30, 520.0, 3.0);
+    candle(m, lights, &mut flames, 3.55, -1.20, 0.250, 0.80, 460.0, 8.0);
+    candle(m, lights, &mut flames, -3.25, -2.05, 0.280, 1.02, 520.0, 13.0);
+    flames
+}
+
+/// Loose needles and a dusting on the table, near the stand.
+pub fn litter(m: &mut Mesh) {
+    let mut dice = Dice::new(31);
+    for _ in 0..260 {
+        let a = dice.unit() * TAU;
+        let r = 1.22 + 1.5 * dice.unit().powf(1.6);
+        let p = v3(r * a.cos(), FLOOR + 0.0035, r * a.sin() * 0.9);
+        let b = dice.unit() * TAU;
+        let d = v3(b.cos(), 0.0, b.sin());
+        let shade = (dice.unit() * 31.0).floor();
+        let long = 0.082 * dice.between(0.7, 1.1);
+        needle(m, p, d, v3(-b.sin(), 0.0, b.cos()), long, 0.0062, Stuff { kind: NEEDLE, tag: 9 }, shade);
+    }
+}
+
+/// The lights behind the table, which the lens spreads: a great tree, strings of lamps, and a night beyond.
+pub fn far_lights() -> Vec<Far> {
+    let mut out = Vec::new();
+    let mut dice = Dice::new(2026);
+    // `k` is how bright a light looks from the lens, one unit of it being as much as a ball of 0.05 that glows by 1.
+    let mut put = |at: V3, c: V3, k: f32| {
+        let r = 0.0145f32;
+        out.push(Far { at, r, glow: c * (k * 0.0025 / (r * r)) });
+    };
+    // A tree of lights, to the left behind.
+    let foot = v3(-5.6, FLOOR - 1.9, -11.0);
+    for i in 0..150 {
+        let s = (i as f32 + dice.unit()) / 150.0;
+        let s = 1.0 - (1.0 - s).sqrt();
+        let a = i as f32 * 2.399_963;
+        let r = 2.75 * (1.0 - s) + 0.05;
+        if a.sin() < -0.35 {
+            continue;
+        }
+        let p = foot + v3(a.cos() * r, s * 8.6, a.sin() * r);
+        let c = match i % 11 {
+            3 => v3(1.0, 0.085, 0.045),
+            8 => v3(0.07, 0.60, 0.20),
+            _ => warm(dice.unit() * 0.8),
+        };
+        put(p, c, 4.0 + 15.0 * dice.unit().powf(1.6));
+    }
+    put(foot + v3(0.0, 8.9, 0.0), warm(1.0), 44.0);
+    // Swags of lamps across the back.
+    for (x0, x1, y0, y1, z, n) in [
+        (-1.4f32, 3.4f32, 3.3f32, 3.7f32, -9.4f32, 13usize),
+        (3.4, 9.6, 3.7, 2.9, -10.0, 14),
+        (-10.5, -3.4, 3.4, 4.6, -14.0, 13),
+        (1.2, 9.0, 0.9, 1.3, -12.5, 15),
+    ] {
+        for i in 0..n {
+            let t = (i as f32 + 0.5) / n as f32;
+            let sag = 4.0 * t * (1.0 - t) * 0.95;
+            let p = v3(lerp(x0, x1, t) + dice.off(0.10), lerp(y0, y1, t) - sag, z + dice.off(0.6));
+            put(p, warm(0.10 + 0.4 * dice.unit()), dice.between(6.0, 15.0));
+        }
+    }
+    // Windows and lamps of a town, small and far.
+    for _ in 0..120 {
+        let a = dice.off(1.45);
+        let d = dice.between(9.0, 24.0);
+        let y = -1.0 + 5.8 * dice.unit().powf(1.4);
+        let c = if dice.unit() < 0.10 { v3(0.36, 0.55, 1.0) } else { warm(dice.unit() * 0.7) };
+        put(v3(a.sin() * d, y, -a.cos() * d), c, 1.5 + 22.0 * dice.unit().powf(3.2));
+    }
+    out
+}
+
+/// The hearth, the four panes of the window, and the skylight, in the order that `room` lays them.
+pub const HEARTH: usize = 0;
+pub const WINDOW: usize = 1;
+pub const SKY: usize = 5;
+
+/// The large soft lights: a hearth to the right, a moonlit window to the left, a skylight above and behind, and a
+/// shaded lamp behind the lens.
+pub fn room(lights: &mut Vec<Light>) {
+    let toward = |at: V3, to: V3, w: f32, h: f32, glow: V3, role: Role| -> Light {
+        let n = (to - at).unit();
+        let s = V3::UP.cross(n).unit();
+        let t = n.cross(s);
+        Light::pane(at, s * w, t * h, n, glow, role)
+    };
+    lights.push(toward(v3(5.9, -0.1, -1.3), v3(0.0, -0.4, 0.0), 1.5, 1.05, v3(1.0, 0.40, 0.115) * 12.5, Role::Hearth));
+    let at = v3(-5.6, 3.3, -0.5);
+    let n = (V3::ZERO - at).unit();
+    let s = V3::UP.cross(n).unit();
+    let t = n.cross(s);
+    for (i, j) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        lights.push(Light::pane(at + s * (i * 0.58) + t * (j * 0.76), s * 0.52, t * 0.70, n, v3(0.40, 0.62, 1.0) * 7.0, Role::Still));
+    }
+    lights.push(toward(v3(0.9, 6.6, -4.4), v3(0.0, 0.0, 0.0), 2.6, 1.3, v3(0.46, 0.66, 1.0) * 4.6, Role::Still));
+    lights.push(toward(v3(3.4, 3.6, 8.2), v3(0.0, -0.8, 0.0), 1.15, 1.15, v3(1.0, 0.64, 0.36) * 11.0, Role::Still));
+}
+
+/// What a pane of the room looks like at a place on it, from -1 to 1 each way.
+pub fn pane_seen(k: usize, l: &Light, x: f32, y: f32, t: f32) -> V3 {
+    let soft = |t: f32, w: f32| step(1.0, 1.0 - w, t.abs());
+    if k == HEARTH {
+        // An arch of brick, with a fire of logs in it.
+        let burn = l.glow.x / l.full.x;
+        let top = 0.70 - 0.62 * x * x;
+        let open = step(0.90, 0.78, x.abs()) * step(0.05, -0.10, y - top) * step(-1.0, -0.90, y);
+        let h = y + 0.74;
+        let tongue = noise3(v3(x * 2.9, y * 1.4 - t * 1.5, 4.0 + t * 0.4)) + 0.5 * noise3(v3(x * 6.6, y * 2.9 - t * 3.1, 9.0 + t * 0.7));
+        let f = 1.10 - 1.05 * h.max(0.0) - 1.5 * x * x + 0.62 * tongue;
+        let fire = v3(1.0, 0.235, 0.034) * (2.2 * step(0.05, 0.75, f)) + v3(1.0, 0.56, 0.17) * (3.4 * step(0.60, 1.45, f));
+        let logs = step(0.10, -0.02, h - 0.10 * noise3(v3(x * 5.0, 1.0, 1.0)));
+        let ember = v3(1.6, 0.30, 0.045) * sat(0.4 + noise3(v3(x * 9.0, y * 9.0, t * 0.5)) * 1.6);
+        let glow = v3(0.110, 0.033, 0.0095) * (0.35 + step(1.2, -0.6, y));
+        let brick = v3(0.034, 0.0125, 0.0062) * soft(x, 0.12) * soft(y, 0.12);
+        return brick.lerp(glow + fire.lerp(ember, logs), open) * burn;
+    }
+    if k > SKY {
+        // Dimmer than the light it gives, and without an edge, or the globe would mirror it as a ball of snow.
+        let r2 = x * x + y * y;
+        return l.glow * (0.24 * (-2.6 * r2).exp() * step(1.0, 0.5, r2));
+    }
+    if k < SKY {
+        return l.glow * ((0.75 + 0.35 * y) * soft(x, 0.10) * soft(y, 0.08));
+    }
+    l.glow * (1.25 * soft(x, 0.75) * soft(y, 0.85))
+}
+
+/// The window at the back of the room, far out of focus: how much of the night a place on it shows.
+const GLASS_X: (f32, f32) = (1.9, 8.3);
+const GLASS_Y: (f32, f32) = (-1.7, 5.6);
+const BACK: f32 = -15.0;
+
+fn window_at(x: f32, y: f32) -> f32 {
+    let (cx, cy) = ((GLASS_X.0 + GLASS_X.1) * 0.5, (GLASS_Y.0 + GLASS_Y.1) * 0.5);
+    let (hx, hy) = ((GLASS_X.1 - GLASS_X.0) * 0.5, (GLASS_Y.1 - GLASS_Y.0) * 0.5);
+    let (u, v) = ((x - cx).abs(), (y - cy).abs());
+    let open = step(hx + 0.16, hx - 0.16, u) * step(hy + 0.16, hy - 0.16, v);
+    // One upright bar and two across.
+    let bars = step(0.02, 0.24, u) * step(0.02, 0.20, (v - hy * 0.33).abs());
+    open * (0.12 + 0.88 * bars)
+}
+
+/// Snow that falls outside that window, as far lights that only the lens sees.
+pub fn falling(t: f32) -> Vec<Far> {
+    let mut out = Vec::new();
+    let r = 0.0145f32;
+    for i in 0..150u64 {
+        let mut dice = Dice::new(88_000 + i * 6151);
+        let (tall, low) = (GLASS_Y.1 - GLASS_Y.0 + 0.6, GLASS_Y.0 - 0.3);
+        let fall = dice.between(0.30, 0.62);
+        let y = dice.unit() * tall - fall * t;
+        let y = low + (y - (y / tall).floor() * tall);
+        let x = dice.between(GLASS_X.0, GLASS_X.1) + 0.22 * (t * dice.between(0.4, 1.1) + dice.unit() * TAU).sin();
+        let k = dice.between(0.35, 1.7) * window_at(x, y) * (1.0 - 0.7 * step(story::WINDOW, story::WINDOW + 1.4, t));
+        if k > 0.02 {
+            out.push(Far { at: v3(x, y, BACK - 0.4), r, glow: v3(0.62, 0.78, 1.0) * (k * 0.0025 / (r * r)) });
+        }
+    }
+    out
+}
+
+/// The room around, by night, as a ray from `o` along `d` sees it: a dim warm wall with a window full of snow light,
+/// the dark shape of the lit tree, and behind the lens a little lamplight, which the brass and the glass mirror.
+pub fn night(o: V3, d: V3) -> V3 {
+    let lobe = |to: V3, sharp: f32| -> f32 { ((d.dot(to.unit()) - 1.0) * sharp).exp() };
+    let lamp = v3(1.0, 0.66, 0.38) * (0.185 * lobe(v3(0.55, 0.42, 0.85), 3.6));
+    let moon = v3(0.42, 0.62, 1.0) * (0.120 * lobe(v3(-0.75, 0.55, 0.60), 3.2));
+    let above = v3(0.80, 0.78, 0.86) * (0.085 * lobe(v3(0.05, 1.0, 0.15), 3.0));
+    let mut sum = lamp + moon + above;
+    if d.z < -0.05 {
+        let t = (BACK - o.z) / d.z;
+        let (x, y) = (o.x + d.x * t, o.y + d.y * t);
+        // Plaster in the light of the fire, which comes from the right and below.
+        let glow = (-((x - 11.0) * (x - 11.0) / 70.0 + (y + 1.5) * (y + 1.5) / 26.0)).exp();
+        let mut wall = v3(0.0100, 0.0074, 0.0070) + v3(0.050, 0.019, 0.0062) * glow;
+        // The tree's own lights fill the corner with gold.
+        let halo = (-((x + 6.9) * (x + 6.9) / 16.0 + (y - 0.4) * (y - 0.4) / 20.0)).exp();
+        wall += v3(0.030, 0.0165, 0.0056) * halo;
+        let up = (y + 4.6) / 11.6;
+        let reach = 3.5 * (1.0 - up);
+        if up > -0.2 && up < 1.1 {
+            let edge = 0.75 + 0.35 * noise3(v3(x * 0.9, y * 1.4, 2.0));
+            let k = step(edge, -edge, (x + 7.4).abs() - reach);
+            wall = wall.lerp(v3(0.0075, 0.0125, 0.0048) * (0.7 + 0.9 * sat(0.5 + noise3(v3(x * 1.3, y * 1.9, 5.0)))), k);
+        }
+        // Curtains, and the night between them.
+        let cx = (GLASS_X.0 + GLASS_X.1) * 0.5;
+        let hx = (GLASS_X.1 - GLASS_X.0) * 0.5;
+        let cloth = step(hx + 1.75, hx + 1.35, (x - cx).abs()) * step(hx - 0.55, hx - 0.10, (x - cx).abs()) * step(GLASS_Y.1 + 1.1, GLASS_Y.1 + 0.7, y);
+        let folds = 0.55 + 0.45 * (x * 6.3 + 0.7 * noise3(v3(x, y * 0.2, 1.0))).sin();
+        let window = window_at(x, y);
+        let dusk = v3(0.0085, 0.0165, 0.0430).lerp(v3(0.0290, 0.0450, 0.0850), step(2.6, -1.9, y));
+        let shine = (-((x - 6.0) * (x - 6.0) + (y - 3.9) * (y - 3.9)) / 5.0).exp();
+        let sky = dusk + v3(0.050, 0.068, 0.105) * shine;
+        wall = wall.lerp(sky, window);
+        wall = wall.lerp((v3(0.026, 0.0050, 0.0042) + v3(0.020, 0.006, 0.002) * glow) * folds, cloth);
+        sum += wall * step(-0.05, -0.25, d.z);
+    } else {
+        sum += v3(0.0050, 0.0062, 0.0120).lerp(v3(0.0125, 0.0082, 0.0062), step(0.30, -0.12, d.y));
+    }
+    sum
+}

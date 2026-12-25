@@ -1,0 +1,197 @@
+//! Smooths what the paths left rough, and keeps to the edges of things: a filter with holes that grow (Dammertz and
+//! others, 2010), which looks at colour, depth, the lie of surfaces, and how sure each pixel is of all that.
+
+use crate::{by_rows, over};
+use maths::V3;
+use render::Film;
+
+const KERNEL: [f32; 3] = [3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+
+/// Added to a colour before light is divided by it.
+pub const FLOOR: f32 = 0.03;
+
+/// A picture in work: the light that falls on things, without their colours, and how unsure that is.
+pub struct Sheet {
+    pub light: Vec<V3>,
+    pub doubt: Vec<f32>,
+}
+
+impl Sheet {
+    /// `colours` are those of the film's things, evened out by `settle`.
+    pub fn of(film: &Film, colours: &[V3]) -> Sheet {
+        let n = film.width * film.height;
+        let mut light = Vec::with_capacity(n);
+        let mut doubt = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = colours[i] + V3::all(FLOOR);
+            light.push(over(film.light[i], a));
+            let k = a.luma();
+            doubt.push(film.doubt[i] / (k * k));
+        }
+        Sheet { light, doubt }
+    }
+}
+
+/// Tones down the pixels that a single lucky path has made far brighter than all of those about them.
+pub fn calm(film: &mut Film) {
+    let (w, h) = (film.width, film.height);
+    let bright: Vec<f32> = film.light.iter().map(|c| c.luma()).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let l = bright[i];
+            // One path in fifty has a doubt as large as what it brings.
+            if film.doubt[i] < 0.20 * l * l {
+                continue;
+            }
+            let mut most = 0.0f32;
+            for j in y.saturating_sub(1)..(y + 2).min(h) {
+                for k in x.saturating_sub(1)..(x + 2).min(w) {
+                    if j * w + k != i {
+                        most = most.max(bright[j * w + k]);
+                    }
+                }
+            }
+            if l > 1.7 * most + 0.004 {
+                let k = (most + 0.002) / l;
+                film.light[i] = film.light[i] * k;
+                film.doubt[i] *= k * k;
+            }
+        }
+    }
+}
+
+/// The colours of things, evened out where the lens or the shutter has left them rough. A colour that is sure of
+/// itself stays as sharp as it is.
+pub fn settle(film: &Film, colours: Vec<V3>, threads: usize) -> Vec<V3> {
+    let (w, h) = (film.width, film.height);
+    let mut now = colours;
+    for step in [1i32, 2] {
+        let src = &now;
+        let next = by_rows(w, h, threads, |y, out| {
+            for (x, o) in out.iter_mut().enumerate() {
+                let i = y * w + x;
+                let (a0, u0) = (src[i], film.unsure[i].z);
+                let unsure = u0 / (u0 + 0.0004 * (0.02 + a0.length2()));
+                *o = a0;
+                if unsure < 0.01 {
+                    continue;
+                }
+                let (mut sum, mut total) = (V3::ZERO, 0.0f32);
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let (xx, yy) = (x as i32 + dx * step, y as i32 + dy * step);
+                        if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                            continue;
+                        }
+                        let j = yy as usize * w + xx as usize;
+                        let a = src[j];
+                        let u = u0 + film.unsure[j].z;
+                        let apart = ((a - a0).length2() - 2.0 * u).max(0.0) / (0.7 * u + 1e-5);
+                        let k = KERNEL[dx.unsigned_abs() as usize] * KERNEL[dy.unsigned_abs() as usize] * (-apart).exp();
+                        sum += a * k;
+                        total += k;
+                    }
+                }
+                *o = a0.lerp(sum * (1.0 / total.max(1e-9)), unsure);
+            }
+        });
+        now = next;
+    }
+    now
+}
+
+/// The mean over the pixels about each.
+fn spread(from: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (mut s, mut n) = (0.0, 0.0);
+            for j in y.saturating_sub(reach)..(y + reach + 1).min(h) {
+                for i in x.saturating_sub(reach)..(x + reach + 1).min(w) {
+                    s += from[j * w + i];
+                    n += 1.0;
+                }
+            }
+            out[y * w + x] = s / n;
+        }
+    }
+    out
+}
+
+/// Smooths a sheet by what `film` says of its pixels. `strength` is how many standard errors apart two pixels may be
+/// and still be mixed.
+pub fn smooth(film: &Film, sheet: Sheet, threads: usize, rounds: usize, strength: f32) -> Sheet {
+    let (w, h) = (film.width, film.height);
+    let mut light = sheet.light;
+    // The doubt is itself in doubt, so it is spread a little. A pixel that doubts itself more than those about it
+    // keeps its own, and so listens to them.
+    let mut doubt = spread(&sheet.doubt, w, h, 1);
+    for (d, own) in doubt.iter_mut().zip(sheet.doubt.iter()) {
+        *d = d.max(*own);
+    }
+    for round in 0..rounds {
+        let step = 1usize << round;
+        let (src, var) = (&light, &doubt);
+        // The new doubt is carried in a second picture of one channel.
+        let both = by_rows(w * 2, h, threads, |y, out| {
+            for x in 0..w {
+                let i = y * w + x;
+                let (c0, n0, z0, a0, u0) = (src[i], film.normal[i], film.depth[i], film.albedo[i], film.unsure[i]);
+                let near = strength * var[i].max(0.0).sqrt() + 1e-4;
+                let l0 = c0.luma();
+                let slope = 0.012 * step as f32 * z0 + 1e-3;
+                let (mut sum, mut total, mut unsure) = (V3::ZERO, 0.0f32, 0.0f32);
+                for dy in -2i32..=2 {
+                    let yy = y as i32 + dy * step as i32;
+                    if yy < 0 || yy >= h as i32 {
+                        continue;
+                    }
+                    for dx in -2i32..=2 {
+                        let xx = x as i32 + dx * step as i32;
+                        if xx < 0 || xx >= w as i32 {
+                            continue;
+                        }
+                        let j = yy as usize * w + xx as usize;
+                        let k = KERNEL[dx.unsigned_abs() as usize] * KERNEL[dy.unsigned_abs() as usize];
+                        let c = src[j];
+                        // What differs by no more than chance would have it, where the lens blurs, is the same.
+                        let u = u0 + film.unsure[j];
+                        let far = (film.depth[j] - z0).abs() / (slope + 3.0 * u.x.sqrt());
+                        let turned = ((film.normal[j] - n0).length2() - 6.0 * u.y).max(0.0) * 7.0;
+                        let other = ((film.albedo[j] - a0).length2() - 6.0 * u.z).max(0.0).sqrt() * 9.0;
+                        let apart = (c.luma() - l0).abs() / near;
+                        let k = k * (-(far + turned + other + apart)).exp();
+                        sum += c * k;
+                        total += k;
+                        unsure += var[j] * k * k;
+                    }
+                }
+                let t = total.max(1e-9);
+                out[x] = sum * (1.0 / t);
+                out[w + x] = V3::all(unsure / (t * t));
+            }
+        });
+        let mut next = Vec::with_capacity(w * h);
+        let mut left = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                next.push(both[y * 2 * w + x]);
+                left.push(both[y * 2 * w + w + x].x);
+            }
+        }
+        light = next;
+        doubt = left;
+    }
+    Sheet { light, doubt }
+}
+
+/// One picture on its own, cleaned.
+pub fn clean(film: &Film, threads: usize, rounds: usize, strength: f32) -> Vec<V3> {
+    let colours = settle(film, film.albedo.clone(), threads);
+    let mut light = smooth(film, Sheet::of(film, &colours), threads, rounds, strength).light;
+    for (l, a) in light.iter_mut().zip(colours.iter()) {
+        *l = *l * (*a + V3::all(FLOOR));
+    }
+    light
+}

@@ -1,0 +1,11 @@
+//! From light to the bytes of a picture.
+
+use crate::optics::share;
+use std::num::casts::FloatCast;
+
+/// The byte for a brightness, where 0 is black and 1 is white. `dither`, from 0 up to 1, is added before the
+/// fraction is dropped. Either may be any float at all: it's first brought between 0 and 1, and a NaN becomes 0.
+#[inline(always)]
+pub fn byte(v: f32, dither: f32) -> u8 {
+    FloatCast::cast(share(v) * 255.0 + share(dither))
+}

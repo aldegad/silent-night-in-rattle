@@ -1,0 +1,7 @@
+"""A picture-maker in Rattle alone. The rules and the compiler come from Rattle's own tree, at commit 3237c1496bb7."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../src/rattle",
+)

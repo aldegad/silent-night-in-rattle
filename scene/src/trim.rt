@@ -1,0 +1,280 @@
+//! What hangs on the big tree and lies under it: bulbs on a wire, baubles, beads, the star, and presents.
+
+use crate::cabin::{lantern, pillow, Spot};
+use crate::fir::{Fir, Tip};
+use crate::ground::{height, path_at};
+use crate::kinds::*;
+use crate::lights::Light;
+use crate::mesh::{smooth_path, Mesh, Stuff, CAPPED};
+use crate::show::Role;
+use maths::{lerp, v3, Dice, Frame, PI, TAU, V3};
+
+/// The colours of the bulbs: gold most of all, then ruby and emerald.
+pub fn bulb_colour(k: usize) -> V3 {
+    match k % 7 {
+        2 => v3(1.0, 0.045, 0.030),
+        5 => v3(0.024, 0.62, 0.150),
+        _ => v3(1.0, 0.58, 0.17),
+    }
+}
+
+pub fn bulbs(m: &mut Mesh, lights: &mut Vec<Light>, fir: &Fir, tips: &[Tip]) {
+    let mut s = 0.105f32;
+    let mut turn = 0.15f32;
+    let mut used = vec![false; tips.len()];
+    let mut at: Vec<V3> = Vec::new();
+    let rise = 0.088;
+    while s < 0.945 {
+        let r = fir.reach_at(s).max(0.022);
+        let want = fir.foot + v3((turn * TAU).cos() * r, s * fir.height, (turn * TAU).sin() * r);
+        let mut best = (0.060f32, usize::MAX);
+        for (i, t) in tips.iter().enumerate() {
+            if !used[i] {
+                let d = (t.at - want).length();
+                if d < best.0 {
+                    best = (d, i);
+                }
+            }
+        }
+        let p = if best.1 < tips.len() {
+            used[best.1] = true;
+            let t = tips[best.1];
+            t.at - t.out * 0.010 + V3::UP * 0.0085
+        } else {
+            want
+        };
+        at.push(p);
+        let gap = lerp(0.072, 0.046, s);
+        turn += gap / (TAU * r.max(0.040));
+        s += rise * gap / (TAU * r.max(0.040));
+    }
+    let radius = 0.0088;
+    for (k, p) in at.iter().enumerate() {
+        let c = bulb_colour(k);
+        let bright = 33.0 / (0.32 + c.luma()) * if k % 7 == 5 { 0.80 } else { 1.0 };
+        let glow = c * bright;
+        m.ball(*p, radius, Stuff { kind: BULB, tag: lights.len() as u16 });
+        lights.push(Light::ball(*p, radius, glow, 0.0, Role::Bulb(k as f32 / (at.len() - 1) as f32)));
+        let foot = [*p - V3::UP * radius * 1.75, *p - V3::UP * radius * 0.72];
+        m.pipe(&foot, 8, CAPPED, Stuff { kind: WIRE, tag: 1 }, |v, _| 0.0036 + 0.0012 * v);
+    }
+    // The wire sags from bulb to bulb.
+    for k in 1..at.len() {
+        let (a, b) = (at[k - 1] - V3::UP * radius * 1.6, at[k] - V3::UP * radius * 1.6);
+        let l = (b - a).length();
+        let mid = (a + b) * 0.5;
+        let axis = v3(fir.foot.x, mid.y, fir.foot.z);
+        let out = (mid - axis).unit();
+        let mid = mid + out * (l * 0.10) - V3::UP * (l * 0.16);
+        m.pipe(&smooth_path(&[a, mid, b], 5), 4, CAPPED, Stuff { kind: WIRE, tag: 0 }, |_, _| 0.0011);
+    }
+}
+
+pub fn baubles(m: &mut Mesh, tips: &[Tip], bulbs: &[Light]) {
+    let mut dice = Dice::new(4242);
+    let mut hung: Vec<(V3, f32)> = Vec::new();
+    for _ in 0..6000 {
+        if hung.len() >= 62 {
+            break;
+        }
+        let t = tips[(dice.bits() as usize) % tips.len()];
+        if t.up > 0.93 {
+            continue;
+        }
+        let r = lerp(0.0215, 0.0125, t.up) * dice.between(0.80, 1.15);
+        let p = t.at - t.out * dice.between(0.004, 0.020) - V3::UP * (r + 0.0055);
+        if hung.iter().any(|(q, s)| (*q - p).length() < r + s + 0.034) || bulbs.iter().any(|l| (l.at - p).length() < r + l.r + 0.004) {
+            continue;
+        }
+        let tag = match hung.len() % 8 {
+            0 | 3 | 6 => 0,
+            1 | 4 => 1,
+            2 => 2,
+            5 => 3,
+            _ => 4,
+        };
+        m.ball(p, r, Stuff { kind: BAUBLE, tag });
+        cap(m, p, V3::UP, r);
+        hung.push((p, r));
+    }
+}
+
+/// The metal cap and loop of a bauble.
+pub fn cap(m: &mut Mesh, at: V3, up: V3, r: f32) {
+    let gold = Stuff { kind: GOLD, tag: 1 };
+    let path = [at + up * (r * 0.93), at + up * (r * 1.10), at + up * (r * 1.17)];
+    m.pipe(&path, 48, CAPPED, gold, |v, u| {
+        let crimp = 1.0 + 0.035 * (u * TAU * 16.0).cos();
+        r * (if v < 0.9 { 0.215 } else { 0.12 }) * crimp
+    });
+    let f = Frame::about(up);
+    let mut ring = Vec::new();
+    for i in 0..=18 {
+        let a = i as f32 / 18.0 * TAU;
+        ring.push(at + up * (r * (1.17 + 0.10 + 0.10 * a.sin())) + f.s * (r * 0.10 * a.cos()));
+    }
+    m.pipe(&ring, 7, CAPPED, gold, |_, _| r * 0.017);
+}
+
+/// A string of gold beads in swags.
+pub fn garland(m: &mut Mesh, fir: &Fir) {
+    let mut s = 0.13f32;
+    let mut turn = 0.62f32;
+    let rise = 0.118;
+    let gap = 0.0084;
+    let mut k = 0u32;
+    while s < 0.93 {
+        let r = fir.reach_at(s);
+        let swags = lerp(11.0, 5.0, s).floor();
+        let x = turn * swags;
+        let x = x - x.floor();
+        let hang = 4.0 * x * (1.0 - x);
+        let rr = r * 0.985 + 0.004 * hang;
+        let p = fir.foot + v3((turn * TAU).cos() * rr, s * fir.height - 0.020 * hang * lerp(1.1, 0.6, s), (turn * TAU).sin() * rr);
+        let big = k % 9 == 0;
+        m.ball(p, if big { 0.0049 } else { 0.0034 }, Stuff { kind: GOLD, tag: if big { 2 } else { 0 } });
+        let step = gap / (TAU * rr.max(0.02));
+        turn += step;
+        s += rise * step;
+        k += 1;
+    }
+}
+
+/// A star of five points, cut as a jewel is, that glows from within.
+pub fn star(m: &mut Mesh, lights: &mut Vec<Light>, at: V3, size: f32, turn: f32) {
+    let s = Spot::new(at, turn);
+    let mut rim = Vec::new();
+    for i in 0..10 {
+        let a = i as f32 / 10.0 * TAU + PI * 0.5;
+        let r = if i % 2 == 0 { size } else { size * 0.43 };
+        rim.push(s.p(r * a.cos(), r * a.sin(), 0.0));
+    }
+    let light = lights.len() as u16;
+    let stuff = Stuff { kind: STAR, tag: light };
+    let deep = size * 0.30;
+    for (z, hand) in [(deep, 1.0f32), (-deep, -1.0)] {
+        let peak = s.p(0.0, 0.0, z);
+        for i in 0..10 {
+            let (a, b) = (rim[i], rim[(i + 1) % 10]);
+            let n = ((a - peak).cross(b - peak)).unit() * hand;
+            let i0 = m.vertex(peak, n, 0.0, 0.0);
+            let i1 = m.vertex(a, n, 1.0, 0.0);
+            let i2 = m.vertex(b, n, 1.0, 1.0);
+            m.face(i0, i1, i2, stuff);
+        }
+    }
+    let gold = Stuff { kind: GOLD, tag: 1 };
+    for i in 0..10 {
+        let edge = [rim[i], rim[(i + 1) % 10]];
+        m.pipe(&edge, 7, CAPPED, gold, |_, _| size * 0.026);
+        if i % 2 == 0 {
+            for z in [deep, -deep] {
+                m.pipe(&[s.p(0.0, 0.0, z), rim[i]], 6, CAPPED, gold, |_, _| size * 0.013);
+            }
+        }
+    }
+    let stem = [at - V3::UP * (size * 1.25), at - V3::UP * (size * 0.40)];
+    m.pipe(&stem, 12, CAPPED, gold, |v, _| size * (0.17 - 0.08 * v));
+    lights.push(Light::ball(at, size * 0.50, v3(1.0, 0.66, 0.25) * 30.0, size * 1.12, Role::Star));
+}
+
+/// A present: a box, two bands of ribbon and a bow.
+fn present(m: &mut Mesh, s: &Spot, half: V3, tag: u16, ribbon: u16) {
+    let f = s.f;
+    let mid = v3(0.0, half.y, 0.0);
+    s.block(m, mid, half, 0.0022, Stuff { kind: GIFT, tag });
+    let lid = v3(half.x + 0.0016, half.y * 0.20, half.z + 0.0016);
+    s.block(m, v3(0.0, half.y * 1.82, 0.0), lid, 0.0018, Stuff { kind: GIFT, tag });
+    let band = Stuff { kind: RIBBON, tag: ribbon };
+    let w = half.x.min(half.z) * 0.17;
+    s.block(m, mid + v3(0.0, half.y * 0.012, 0.0), v3(w, half.y * 1.035, half.z + 0.0026), 0.0010, band);
+    s.block(m, mid + v3(0.0, half.y * 0.012, 0.0), v3(half.x + 0.0026, half.y * 1.035, w), 0.0010, band);
+    let top = 2.0 * half.y + 0.0012;
+    let size = half.x.min(half.z);
+    for k in 0..6 {
+        let a = (k as f32 + 0.3) / 6.0 * TAU;
+        let (c, sn) = (a.cos(), a.sin());
+        // Each loop is a flat ring that stands on its edge and leans out.
+        let mut path = Vec::new();
+        for i in 0..=14 {
+            let t = i as f32 / 14.0 * TAU;
+            let out = size * 0.36 * (1.0 - t.cos());
+            let up = size * 0.30 * t.sin() * 0.55 + out * 0.42;
+            path.push(s.p(c * out, top + 0.001 + up.max(0.0), sn * out));
+        }
+        let side = f.out(v3(-sn, 0.0, c));
+        m.sheet(2, 14, crate::mesh::SHEET, band, |u, v| {
+            let i = ((v * 14.0 + 0.5) as usize).min(14);
+            let wide = size * 0.17 * (0.45 + 0.55 * (v * PI).sin());
+            path[i] + side * ((u - 0.5) * 2.0 * wide)
+        });
+    }
+    m.lump(s.p(0.0, top + size * 0.10, 0.0), 14, 9, band, |d| d * (size * 0.13));
+}
+
+pub fn presents(m: &mut Mesh) {
+    for (x, z, turn, hx, hy, hz, tag, ribbon) in [
+        (-0.360f32, 0.190f32, 0.35f32, 0.034f32, 0.0260f32, 0.034f32, 0u16, 1u16),
+        (-0.275, 0.262, -0.30, 0.027, 0.0190, 0.027, 1, 0),
+        (-0.192, 0.232, 0.60, 0.024, 0.0340, 0.024, 2, 1),
+        (-0.108, 0.232, -0.15, 0.030, 0.0165, 0.022, 3, 0),
+        (-0.045, 0.176, 0.40, 0.023, 0.0240, 0.023, 0, 1),
+        (-0.432, 0.108, 0.90, 0.024, 0.0200, 0.024, 2, 1),
+        (-0.222, 0.316, 0.95, 0.016, 0.0125, 0.016, 3, 1),
+    ] {
+        let s = Spot::new(v3(x, height(x, z) - 0.004, z), turn);
+        present(m, &s, v3(hx, hy, hz), tag, ribbon);
+    }
+}
+
+/// A lamp on a post beside the path, and a stretch of fence.
+pub fn yard(m: &mut Mesh, lights: &mut Vec<Light>) {
+    let iron = Stuff { kind: IRON, tag: 0 };
+    let (px, pz) = path_at(0.52);
+    let (x, z) = (px + 0.120, pz + 0.030);
+    let y = height(x, z);
+    let foot = v3(x, y - 0.01, z);
+    let tall = 0.205;
+    let path = [foot, foot + V3::UP * (tall * 0.5), foot + V3::UP * tall];
+    m.pipe(&smooth_path(&path, 8), 12, CAPPED, iron, |v, _| {
+        let k = v * 20.0;
+        if v < 0.10 {
+            0.0092 - 0.0030 * (v * 10.0)
+        } else if v > 0.90 || (k - 8.0).abs() < 0.7 {
+            0.0058
+        } else {
+            0.0036
+        }
+    });
+    let head = Spot::new(foot + V3::UP * (tall + 0.0185), 0.5);
+    lantern(m, lights, &head, 0.0125, 58.0);
+    let mound = Spot::new(foot, 0.0);
+    pillow(m, &mound, v3(0.0, 0.008, 0.0), v3(0.026, 0.012, 0.024), 5.0);
+
+    // The fence runs round the left of the field.
+    let mut dice = Dice::new(99);
+    let posts = 9usize;
+    let mut tops = Vec::new();
+    for i in 0..posts {
+        let a = lerp(1.02, 0.62, i as f32 / (posts - 1) as f32) * PI;
+        let r = 0.665 + 0.012 * dice.off(1.0);
+        let (x, z) = (r * a.cos(), r * a.sin());
+        let y = height(x, z);
+        let s = Spot::new(v3(x, y, z), PI * 0.5 - a + dice.off(0.1));
+        s.block(m, v3(0.0, 0.026, 0.0), v3(0.0062, 0.040, 0.0052), 0.0016, Stuff { kind: BOARD, tag: 5 });
+        pillow(m, &s, v3(0.0, 0.0675, 0.0), v3(0.0092, 0.0085, 0.0082), i as f32 * 3.1);
+        tops.push(v3(x, y, z));
+    }
+    for i in 1..posts {
+        for (h, k) in [(0.022f32, 0.0f32), (0.047, 1.0)] {
+            let (a, b) = (tops[i - 1] + V3::UP * h, tops[i] + V3::UP * h);
+            let d = (b - a).unit();
+            let f = Frame { s: d, t: d.cross(V3::UP).unit().cross(d).unit(), n: d.cross(V3::UP).unit() };
+            let half = v3((b - a).length() * 0.5 + 0.004, 0.0044, 0.0022);
+            let mid = (a + b) * 0.5 + f.n * 0.0058;
+            m.block(mid, &f, half, 0.0010, Stuff { kind: BOARD, tag: 5 + (i % 2) as u16 }, |p| p);
+            let s = Spot { at: mid, f };
+            pillow(m, &s, v3(0.0, 0.0052, 0.0), v3(half.x * 0.98, 0.0046, 0.0046), i as f32 * 1.7 + k);
+        }
+    }
+}

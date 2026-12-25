@@ -1,0 +1,75 @@
+-- A whole number below 2^24, times 2^-24, is a float from 0 to below 1.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+from Rattle.kernels.specs.Floats use IsUnit, one, zero
+from Rattle.kernels.crate.proofs.Numbers use one_is, zero_is
+from RattleFloats.Ieee use Float, binary32, div, fin, le, lt, mul, of_int, round
+from RattleFloats.Proofs.Bounds use true_of_T
+from RattleFloats.Proofs.FloatOps use InRange, le_iff, lt_iff, mul_val, round_gives
+from RattleFloats.Proofs.Fractions use //_mono, nat-mul-//
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Proofs.Rounding use fl_mono, fl_nonneg
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from RattleFloats.Value use HasVal, IsFinite, fl, largest, val
+from RattleIntegers.Integer use negsuc, pos
+from reals.Rational.Rat use nat, ℚ, 𝟘, ◌*◌, ◌//◌, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use //_nonneg, nat_mono
+from std.Bool use false, true
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- 2^-24, and the largest number that comes out: 1 - 2^-24
+abbrev pub tiny : Float
+tiny = fin false 1 (negsuc 23)
+
+abbrev top : Float
+top = fin false 16777215 (negsuc 23)
+
+tiny_is : val tiny ≡ 1 // 16777216
+unfolding val
+tiny_is = refl
+
+top_is : val top ≡ 16777215 // 16777216
+unfolding val
+top_is = refl
+
+pub divided : div binary32 one (fin false 16777216 (pos 0)) ≡ tiny
+divided = refl
+
+top_rounds : round binary32 false 16777215 16777216 ≡ top
+top_rounds = refl
+
+big : nat 16777216 ≤ largest binary32
+big = nat_mono 16777216 _ omega
+
+pub thrown : (n : ℕ) → N.◌<◌ n 16777216 → IsUnit (mul binary32 (of_int binary32 (pos n)) tiny)
+thrown n small =
+    let whole : HasVal (of_int binary32 (pos n)) (nat n) =
+        let limit : nat n ≤ nat 16777216 = nat_mono n 16777216 omega in
+        let range : InRange binary32 (nat n) =
+            (lin (limit & big & //_nonneg n 1) (reify atom) unfold follows in tt,
+              lin (limit & big) (reify atom) unfold follows in tt) in
+        let (made, is) = round_gives binary32 false n 1 omega (inl range) in
+        (made, is ∙ fl-nat binary32 n omega) in
+    let exact : val (of_int binary32 (pos n)) * val tiny ≡ n // 16777216 =
+        ap (λ z. z * val tiny) whole.1 ∙ ap (λ z. nat n * z) tiny_is ∙ nat-mul-// n 1 16777216
+        ∙ ap (λ (k : ℕ). k // 16777216) omega in
+    let product = val (of_int binary32 (pos n)) * val tiny in
+    let low : 𝟘 ≤ product = lin (exact & //_nonneg n 16777216) (reify atom) unfold follows in tt in
+    let high : product ≤ val top =
+        lin (exact & top_is & //_mono n 16777215 16777216 omega) (reify atom) unfold follows in tt in
+    let below_one : val top ≤ nat 1 = subst (λ z. val top ≤ z) one_is ((le_iff top one tt tt).0 tt) in
+    let range : InRange binary32 product =
+        (lin (low & big & nat_mono 0 16777216 omega) (reify atom) unfold follows in tt,
+          lin (high & below_one & big & nat_mono 1 16777216 omega) (reify atom) unfold follows in tt) in
+    let (made, is) = mul_val binary32 (of_int binary32 (pos n)) tiny whole.0 tt range in
+    let at_top : fl binary32 (val top) ≡ val top =
+        ap (fl binary32) top_is ∙ sym (round_gives binary32 false 16777215 16777216 omega (inr tt)).1 in
+    let up_to : fl binary32 product ≤ val top =
+        subst (λ z. fl binary32 product ≤ z) at_top (fl_mono binary32 _ _ high) in
+    let from : 𝟘 ≤ fl binary32 product = fl_nonneg binary32 _ low in
+    let result = mul binary32 (of_int binary32 (pos n)) tiny in
+    let less : val top < val one = (lt_iff top one tt tt).0 tt in
+    (true_of_T _ ((le_iff zero result tt made).1 (lin (from & is & zero_is) (reify atom) unfold follows in tt)),
+      true_of_T _ ((lt_iff result one made tt).1 (lin (up_to & is & less) (reify atom) unfold follows in tt)))

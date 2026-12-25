@@ -1,0 +1,302 @@
+//! Builds the tree from the top down. A node starts as one group of primitives, and the group that would cost a ray
+//! the most is split where the surface-area heuristic says, until there are eight.
+
+use crate::{Ball, Balls, Node, Tree, Tris, BALLS, DEEPEST, INDEX, LEAF, NOTHING};
+use maths::{v3, V3};
+use std::simd::prelude::*;
+
+const BINS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Box3 {
+    lo: V3,
+    hi: V3,
+}
+
+const VOID: Box3 = Box3 {
+    lo: v3(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+    hi: v3(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+};
+
+impl Box3 {
+    #[inline(always)]
+    fn with(self, o: Box3) -> Box3 {
+        Box3 { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
+    }
+
+    #[inline(always)]
+    fn half_area(self) -> f32 {
+        let d = self.hi - self.lo;
+        if d.x < 0.0 {
+            0.0
+        } else {
+            d.x * d.y + d.y * d.z + d.z * d.x
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    bounds: Box3,
+    mid: V3,
+    id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    from: usize,
+    to: usize,
+    bounds: Box3,
+    /// Holds both triangles and balls.
+    mixed: bool,
+}
+
+/// A tree in the making.
+struct Raw {
+    nodes: Vec<Node>,
+    tris: Vec<Tris>,
+    balls: Vec<Balls>,
+    root: u32,
+    first_ball: u32,
+    depth: usize,
+}
+
+struct Builder<'a> {
+    items: Vec<Item>,
+    tris: &'a [[V3; 3]],
+    balls: &'a [Ball],
+    tree: Raw,
+}
+
+fn group(items: &[Item], from: usize, to: usize, first_ball: u32) -> Group {
+    let mut bounds = VOID;
+    let (mut some_tri, mut some_ball) = (false, false);
+    for it in &items[from..to] {
+        bounds = bounds.with(it.bounds);
+        if it.id < first_ball {
+            some_tri = true;
+        } else {
+            some_ball = true;
+        }
+    }
+    Group { from, to, bounds, mixed: some_tri && some_ball }
+}
+
+impl Group {
+    fn count(&self) -> usize {
+        self.to - self.from
+    }
+
+    fn is_leaf(&self) -> bool {
+        self.count() <= 8 && !self.mixed
+    }
+}
+
+/// Moves the items for which `keep` holds to the front, and says how many there are.
+fn partition(items: &mut [Item], keep: impl Fn(&Item) -> bool) -> usize {
+    let mut n = 0;
+    for i in 0..items.len() {
+        if keep(&items[i]) {
+            items.swap(i, n);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Splits a group in two, where it costs least.
+fn split(items: &mut [Item], g: Group, first_ball: u32) -> (Group, Group) {
+    let part = &mut items[g.from..g.to];
+    let n = part.len();
+    let mut k = 0;
+    if n <= 8 && g.mixed {
+        k = partition(part, |it| it.id < first_ball);
+    } else {
+        let mut mids = VOID;
+        for it in part.iter() {
+            mids = mids.with(Box3 { lo: it.mid, hi: it.mid });
+        }
+        let mut best = (f32::INFINITY, 0usize, 0usize);
+        for axis in 0..3 {
+            let lo = mids.lo.part(axis);
+            let wide = mids.hi.part(axis) - lo;
+            if !(wide > 1e-12) {
+                continue;
+            }
+            let scale = BINS as f32 / wide;
+            let mut boxes = [VOID; BINS];
+            let mut counts = [0usize; BINS];
+            for it in part.iter() {
+                let b = (((it.mid.part(axis) - lo) * scale) as usize).min(BINS - 1);
+                boxes[b] = boxes[b].with(it.bounds);
+                counts[b] += 1;
+            }
+            let mut right = [0.0f32; BINS];
+            let (mut b, mut c) = (VOID, 0usize);
+            for i in (1..BINS).rev() {
+                b = b.with(boxes[i]);
+                c += counts[i];
+                right[i] = b.half_area() * ((c + 7) / 8) as f32;
+            }
+            let (mut b, mut c) = (VOID, 0usize);
+            for i in 1..BINS {
+                b = b.with(boxes[i - 1]);
+                c += counts[i - 1];
+                if c == 0 || c == n {
+                    continue;
+                }
+                let cost = b.half_area() * ((c + 7) / 8) as f32 + right[i];
+                if cost < best.0 {
+                    best = (cost, axis, i);
+                }
+            }
+        }
+        if best.0 < f32::INFINITY {
+            let (_, axis, at) = best;
+            let lo = mids.lo.part(axis);
+            let scale = BINS as f32 / (mids.hi.part(axis) - lo);
+            k = partition(part, |it| (((it.mid.part(axis) - lo) * scale) as usize).min(BINS - 1) < at);
+        }
+    }
+    if k == 0 || k == n {
+        k = n / 2;
+    }
+    let mid = g.from + k;
+    (group(items, g.from, mid, first_ball), group(items, mid, g.to, first_ball))
+}
+
+/// Splits down the middle of the widest axis, which bounds the depth.
+fn halve(items: &mut [Item], g: Group, first_ball: u32) -> (Group, Group) {
+    let mid = g.from + g.count() / 2;
+    (group(items, g.from, mid, first_ball), group(items, mid, g.to, first_ball))
+}
+
+impl Builder<'_> {
+    fn leaf(&mut self, g: Group) -> u32 {
+        let first_ball = self.tree.first_ball;
+        let mut id = [NOTHING; 8];
+        for (k, i) in (g.from..g.to).enumerate() {
+            id[k] = self.items[i].id;
+        }
+        if id[0] < first_ball {
+            let mut c = [[f32::NAN; 8]; 9];
+            for k in 0..g.count() {
+                let [a, b, d] = self.tris[id[k] as usize];
+                let (e, f) = (b - a, d - a);
+                for (row, x) in [a.x, a.y, a.z, e.x, e.y, e.z, f.x, f.y, f.z].into_iter().enumerate() {
+                    c[row][k] = x;
+                }
+            }
+            let v = |i: usize| f32x8::from_array(c[i]);
+            self.tree.tris.push(Tris {
+                at: [v(0), v(1), v(2)],
+                e1: [v(3), v(4), v(5)],
+                e2: [v(6), v(7), v(8)],
+                id,
+            });
+            LEAF | (self.tree.tris.len() - 1) as u32 & INDEX
+        } else {
+            let mut c = [[f32::NAN; 8]; 4];
+            for k in 0..g.count() {
+                let b = self.balls[(id[k] - first_ball) as usize];
+                for (row, x) in [b.at.x, b.at.y, b.at.z, b.r].into_iter().enumerate() {
+                    c[row][k] = x;
+                }
+            }
+            let v = |i: usize| f32x8::from_array(c[i]);
+            self.tree.balls.push(Balls { at: [v(0), v(1), v(2)], r: v(3), id });
+            LEAF | BALLS | (self.tree.balls.len() - 1) as u32 & INDEX
+        }
+    }
+
+    fn node(&mut self, g: Group, depth: usize) -> u32 {
+        if g.is_leaf() {
+            return self.leaf(g);
+        }
+        self.tree.depth = self.tree.depth.max(depth + 1);
+        let first_ball = self.tree.first_ball;
+        let mut groups = vec![g];
+        while groups.len() < 8 {
+            let mut pick = NOTHING as usize;
+            let mut most = -1.0f32;
+            for (i, h) in groups.iter().enumerate() {
+                if !h.is_leaf() {
+                    let cost = h.bounds.half_area() * h.count() as f32;
+                    if cost > most {
+                        most = cost;
+                        pick = i;
+                    }
+                }
+            }
+            if pick >= groups.len() {
+                break;
+            }
+            let h = groups[pick];
+            // Deep down, an even split makes sure of the end.
+            let even = depth + 7 > DEEPEST && !(h.count() <= 8);
+            let (a, b) = if even { halve(&mut self.items, h, first_ball) } else { split(&mut self.items, h, first_ball) };
+            groups[pick] = a;
+            groups.push(b);
+        }
+        let at = self.tree.nodes.len();
+        // A lane with no child is a point that no ray gets to, and leads to the empty pack.
+        let far = 1e30f32;
+        let mut lo = [[far; 8]; 3];
+        let mut hi = [[far; 8]; 3];
+        let mut child = [LEAF; 8];
+        self.tree.nodes.push(Node {
+            lo: [f32x8::splat(far); 3],
+            hi: [f32x8::splat(far); 3],
+            child,
+        });
+        for (k, h) in groups.iter().enumerate() {
+            child[k] = self.node(*h, depth + 1);
+            for axis in 0..3 {
+                // A little room, for what rounding does to the ends of a box.
+                let (l, u) = (h.bounds.lo.part(axis), h.bounds.hi.part(axis));
+                let room = 2e-7 * (1.0 + l.abs().max(u.abs()));
+                lo[axis][k] = l - room;
+                hi[axis][k] = u + room;
+            }
+        }
+        self.tree.nodes[at] = Node {
+            lo: [f32x8::from_array(lo[0]), f32x8::from_array(lo[1]), f32x8::from_array(lo[2])],
+            hi: [f32x8::from_array(hi[0]), f32x8::from_array(hi[1]), f32x8::from_array(hi[2])],
+            child,
+        };
+        at as u32
+    }
+}
+
+pub fn build(tris: &[[V3; 3]], balls: &[Ball]) -> Tree {
+    let mut items = Vec::with_capacity(tris.len() + balls.len());
+    for (i, t) in tris.iter().enumerate() {
+        let bounds = Box3 { lo: t[0].min(t[1]).min(t[2]), hi: t[0].max(t[1]).max(t[2]) };
+        items.push(Item { bounds, mid: (bounds.lo + bounds.hi) * 0.5, id: i as u32 });
+    }
+    for (i, b) in balls.iter().enumerate() {
+        let r = V3::all(b.r);
+        items.push(Item { bounds: Box3 { lo: b.at - r, hi: b.at + r }, mid: b.at, id: (tris.len() + i) as u32 });
+    }
+    let n = items.len();
+    let first_ball = tris.len() as u32;
+    let all = group(&items, 0, n, first_ball);
+    let none = f32x8::splat(f32::NAN);
+    let empty = Tris { at: [none; 3], e1: [none; 3], e2: [none; 3], id: [NOTHING; 8] };
+    let tree = Raw {
+        nodes: Vec::new(),
+        tris: vec![empty],
+        balls: Vec::new(),
+        root: NOTHING,
+        first_ball,
+        depth: 0,
+    };
+    let mut b = Builder { items, tris, balls, tree };
+    if n > 0 {
+        b.tree.root = b.node(all, 0);
+    }
+    let Raw { nodes, tris, balls, root, first_ball, depth } = b.tree;
+    // Every reference is looked at once more before any ray follows it.
+    let sealed = kernels::tree::Tree::seal(nodes, tris, balls, root, n as u32).expect("the tree holds together");
+    Tree { sealed, first_ball, depth }
+}

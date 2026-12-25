@@ -1,0 +1,292 @@
+//! A bag of triangles, and the few shapes that everything in the picture is made from.
+
+use accel::Ball;
+use maths::{v3, Frame, PI, TAU, V3};
+
+/// What a triangle or a ball is made of, and a number that sets it apart from others of its kind.
+#[derive(Clone, Copy, Debug)]
+pub struct Stuff {
+    pub kind: u16,
+    pub tag: u16,
+}
+
+pub struct Mesh {
+    pub at: Vec<V3>,
+    pub n: Vec<V3>,
+    pub uv: Vec<(f32, f32)>,
+    pub tri: Vec<[u32; 3]>,
+    pub stuff: Vec<Stuff>,
+    pub balls: Vec<Ball>,
+    pub ball_stuff: Vec<Stuff>,
+}
+
+/// How the edges of a grid meet: around, and at a point at either end.
+#[derive(Clone, Copy)]
+pub struct Seams {
+    pub around: bool,
+    pub start: bool,
+    pub end: bool,
+}
+
+pub const SHEET: Seams = Seams { around: false, start: false, end: false };
+pub const PIPE: Seams = Seams { around: true, start: false, end: false };
+pub const CAPPED: Seams = Seams { around: true, start: true, end: true };
+
+impl Mesh {
+    pub fn new() -> Mesh {
+        Mesh {
+            at: Vec::new(),
+            n: Vec::new(),
+            uv: Vec::new(),
+            tri: Vec::new(),
+            stuff: Vec::new(),
+            balls: Vec::new(),
+            ball_stuff: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn vertex(&mut self, p: V3, n: V3, u: f32, v: f32) -> u32 {
+        self.at.push(p);
+        self.n.push(n);
+        self.uv.push((u, v));
+        (self.at.len() - 1) as u32
+    }
+
+    #[inline(always)]
+    pub fn face(&mut self, a: u32, b: u32, c: u32, stuff: Stuff) {
+        self.tri.push([a, b, c]);
+        self.stuff.push(stuff);
+    }
+
+    pub fn ball(&mut self, at: V3, r: f32, stuff: Stuff) {
+        self.balls.push(Ball { at, r });
+        self.ball_stuff.push(stuff);
+    }
+
+    /// A surface over the unit square, `nu` by `nv` cells, with normals from its own shape. They point to where
+    /// the way along `u` crossed with the way along `v` does: outward for a pipe with `u` around it.
+    pub fn sheet(&mut self, nu: usize, nv: usize, seams: Seams, stuff: Stuff, f: impl Fn(f32, f32) -> V3) {
+        let first = self.at.len();
+        let row = nu + 1;
+        for j in 0..=nv {
+            for i in 0..=nu {
+                let (u, v) = (i as f32 / nu as f32, j as f32 / nv as f32);
+                let p = if seams.around && i == nu { self.at[first + j * row] } else { f(u, v) };
+                self.vertex(p, V3::ZERO, u, v);
+            }
+        }
+        for j in 0..nv {
+            for i in 0..nu {
+                let a = first + j * row + i;
+                let (b, c, d) = (a + 1, a + row, a + row + 1);
+                let (pa, pb, pc, pd) = (self.at[a], self.at[b], self.at[c], self.at[d]);
+                for (t, p) in [([a, b, c], [pa, pb, pc]), ([b, d, c], [pb, pd, pc])] {
+                    let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                    if n.length2() < 1e-22 {
+                        continue;
+                    }
+                    for k in t {
+                        self.n[k] += n;
+                    }
+                    self.face(t[0] as u32, t[1] as u32, t[2] as u32, stuff);
+                }
+            }
+        }
+        if seams.around {
+            for j in 0..=nv {
+                let (a, b) = (first + j * row, first + j * row + nu);
+                let n = self.n[a] + self.n[b];
+                self.n[a] = n;
+                self.n[b] = n;
+            }
+        }
+        for (end, j) in [(seams.start, 0), (seams.end, nv)] {
+            if end {
+                let mut n = V3::ZERO;
+                for i in 0..=nu {
+                    n += self.n[first + j * row + i];
+                }
+                for i in 0..=nu {
+                    self.n[first + j * row + i] = n;
+                }
+            }
+        }
+        for k in first..self.at.len() {
+            self.n[k] = self.n[k].unit();
+        }
+    }
+
+    /// A pipe along a path. `r(along, around)` is its radius.
+    pub fn pipe(&mut self, path: &[V3], sides: usize, seams: Seams, stuff: Stuff, r: impl Fn(f32, f32) -> f32) {
+        let frames = frames(path);
+        let n = path.len() - 1;
+        self.sheet(sides, n, seams, stuff, |u, v| {
+            let j = ((v * n as f32 + 0.5) as usize).min(n);
+            let a = u * TAU;
+            let f = frames[j];
+            path[j] + (f.s * a.cos() + f.t * a.sin()) * r(v, u)
+        });
+    }
+
+    /// A lump about a point: `r(direction)` is how far it reaches.
+    pub fn lump(&mut self, at: V3, sides: usize, rows: usize, stuff: Stuff, r: impl Fn(V3) -> V3) {
+        self.sheet(sides, rows, CAPPED, stuff, |u, v| {
+            let (a, b) = (u * TAU, v * PI);
+            let d = v3(b.sin() * a.cos(), -b.cos(), -b.sin() * a.sin());
+            at + r(d)
+        });
+    }
+
+    /// A box with rounded edges, about `at`, whose half sides lie along the frame. `f` may move its points.
+    pub fn block(&mut self, at: V3, frame: &Frame, half: V3, round: f32, stuff: Stuff, f: impl Fn(V3) -> V3) {
+        let round = round.min(half.least() * 0.98);
+        let inner = half - V3::all(round);
+        for side in 0..6 {
+            let axis = side / 2;
+            let sign = if side % 2 == 0 { 1.0 } else { -1.0 };
+            let (a1, a2) = ((axis + 1) % 3, (axis + 2) % 3);
+            let cut = |h: f32, i: usize| -> f32 {
+                let r = round;
+                let steps = [-h, -h + 0.25 * r, -h + 0.6 * r, -h + r, -h * 0.33, h * 0.33, h - r, h - 0.6 * r, h - 0.25 * r, h];
+                steps[i.min(9)]
+            };
+            let first = self.at.len() as u32;
+            for j in 0..10 {
+                for i in 0..10 {
+                    let mut q = [0.0f32; 3];
+                    q[axis] = sign * half.part(axis);
+                    q[a1] = cut(half.part(a1), i) * sign;
+                    q[a2] = cut(half.part(a2), j);
+                    let q = v3(q[0], q[1], q[2]);
+                    let c = q.max(-inner).min(inner);
+                    let n = (q - c).unit();
+                    let p = c + n * round;
+                    let (u, v) = (p.part(a1), p.part(a2));
+                    self.vertex(at + frame.out(f(p)), frame.out(n), u, v);
+                }
+            }
+            for j in 0..9u32 {
+                for i in 0..9u32 {
+                    let a = first + j * 10 + i;
+                    self.face(a, a + 1, a + 11, stuff);
+                    self.face(a, a + 11, a + 10, stuff);
+                }
+            }
+        }
+    }
+
+    /// Four corners in order, seen from the side that `n` points to.
+    pub fn quad(&mut self, c: [V3; 4], stuff: Stuff) {
+        let n = (c[1] - c[0]).cross(c[2] - c[0]).unit();
+        let a = self.vertex(c[0], n, 0.0, 0.0);
+        let b = self.vertex(c[1], n, 1.0, 0.0);
+        let d = self.vertex(c[2], n, 1.0, 1.0);
+        let e = self.vertex(c[3], n, 0.0, 1.0);
+        self.face(a, b, d, stuff);
+        self.face(a, d, e, stuff);
+    }
+
+    /// A profile of (radius, height) points, from the bottom up, turned about the upright at `at`, the seam behind.
+    /// `carve(turn, along, radius, height)` moves it outward.
+    pub fn turned(
+        &mut self,
+        at: V3,
+        profile: &[(f32, f32)],
+        sides: usize,
+        rows: usize,
+        stuff: Stuff,
+        carve: impl Fn(f32, f32, f32, f32) -> f32,
+    ) {
+        let curve = Curve::through(profile);
+        self.sheet(sides, rows, PIPE, stuff, |u, v| {
+            let (r, y) = curve.at(v);
+            let (r1, y1) = curve.at(v + 1e-3);
+            let (r0, y0) = curve.at(v - 1e-3);
+            // Outward, at a right angle to the profile.
+            let (dr, dy) = (r1 - r0, y1 - y0);
+            let l = (dr * dr + dy * dy).sqrt().max(1e-9);
+            let d = carve(u, v, r, y);
+            let (nr, ny) = (dy / l, -dr / l);
+            let (r, y) = (r + nr * d, y + ny * d);
+            let a = u * TAU;
+            at + v3(-r * a.sin(), y, -r * a.cos())
+        });
+    }
+
+    pub fn triangles(&self) -> Vec<[V3; 3]> {
+        let mut out = Vec::with_capacity(self.tri.len());
+        for t in &self.tri {
+            out.push([self.at[t[0] as usize], self.at[t[1] as usize], self.at[t[2] as usize]]);
+        }
+        out
+    }
+}
+
+/// Frames along a path that turn as little as they can. `n` is the way along.
+pub fn frames(path: &[V3]) -> Vec<Frame> {
+    let n = path.len();
+    let mut out: Vec<Frame> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = path[if i == 0 { 0 } else { i - 1 }];
+        let b = path[if i + 1 == n { i } else { i + 1 }];
+        let d = (b - a).unit();
+        let f = if i == 0 { Frame::about(d) } else { Frame::along(d, out[i - 1].s) };
+        out.push(f);
+    }
+    out
+}
+
+/// A curve through points, by the length along the lines between them.
+pub struct Curve {
+    points: Vec<(f32, f32)>,
+    ends: Vec<f32>,
+}
+
+impl Curve {
+    pub fn through(points: &[(f32, f32)]) -> Curve {
+        let mut ends = vec![0.0f32];
+        let mut sum = 0.0f32;
+        for i in 1..points.len() {
+            let (a, b) = (points[i - 1], points[i]);
+            sum += ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt();
+            ends.push(sum);
+        }
+        for e in ends.iter_mut() {
+            *e /= sum;
+        }
+        Curve { points: points.to_vec(), ends }
+    }
+
+    pub fn at(&self, t: f32) -> (f32, f32) {
+        let n = self.points.len();
+        let t = maths::sat(t);
+        let mut i = 0;
+        while i + 2 < n && self.ends[i + 1] < t {
+            i += 1;
+        }
+        let wide = (self.ends[i + 1] - self.ends[i]).max(1e-9);
+        let x = maths::sat((t - self.ends[i]) / wide);
+        let (a, b) = (self.points[i], self.points[i + 1]);
+        (a.0 + (b.0 - a.0) * x, a.1 + (b.1 - a.1) * x)
+    }
+}
+
+/// A smooth path through points, `per` steps to a stretch, by Catmull and Rom.
+pub fn smooth_path(points: &[V3], per: usize) -> Vec<V3> {
+    let n = points.len();
+    let at = |i: isize| -> V3 { points[i.max(0).min(n as isize - 1) as usize] };
+    let mut out = Vec::new();
+    for i in 0..n as isize - 1 {
+        let (a, b, c, d) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+        for k in 0..per {
+            let t = k as f32 / per as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            out.push(
+                (b * 2.0 + (c - a) * t + (a * 2.0 - b * 5.0 + c * 4.0 - d) * t2 + (b * 3.0 - a - c * 3.0 + d) * t3) * 0.5,
+            );
+        }
+    }
+    out.push(points[n - 1]);
+    out
+}

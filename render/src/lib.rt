@@ -1,0 +1,11 @@
+//! Follows light backwards from the lens: through the glass and the water of the globe, off snow, needles, brass and
+//! varnish, to whatever shines.
+#![dialect(Rust)]
+
+pub mod bsdf;
+pub mod camera;
+pub mod film;
+pub mod walk;
+
+pub use camera::Camera;
+pub use film::{expose, Film, Plan};

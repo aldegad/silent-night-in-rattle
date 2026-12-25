@@ -1,0 +1,10 @@
+bazel-*
+build/
+light/
+out/
+planted/
+planted.log
+*.wav
+*.mp4
+*.png
+.DS_Store

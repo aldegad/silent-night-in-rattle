@@ -1,0 +1,246 @@
+//! Times the proved kernels against the unproved ones they replace, and checks that they give the same answers.
+#![dialect(Rust)]
+
+mod before;
+
+use before::{Ball, Tree, NOTHING};
+use kernels::{dice, film, optics, tone, tree};
+use maths::{turn, v3, Dice, Sampler, V3};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+fn thicket(n: usize) -> Vec<[V3; 3]> {
+    let mut dice = Dice::new(1);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let c = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0));
+        let d = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)).unit() * 0.03;
+        let w = v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)).unit() * 0.001;
+        out.push([c, c + d, c + w]);
+        out.push([c + d, c + d + w, c + w]);
+    }
+    out
+}
+
+fn direction(a: f32, b: f32) -> V3 {
+    let z = 1.0 - 2.0 * a;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let (s, c) = turn(b);
+    v3(r * c, r * s, z)
+}
+
+fn three(v: V3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn sealed(t: &Tree, count: u32) -> tree::Tree {
+    let nodes = t.nodes.iter().map(|n| tree::Node { lo: n.lo, hi: n.hi, child: n.child }).collect();
+    let tris = t.tris.iter().map(|p| tree::Tris { at: p.at, e1: p.e1, e2: p.e2, id: p.id }).collect();
+    let balls = t.balls.iter().map(|p| tree::Balls { at: p.at, r: p.r, id: p.id }).collect();
+    match tree::Tree::seal(nodes, tris, balls, t.root, count) {
+        Some(it) => it,
+        None => panic!("the tree wasn't sealed"),
+    }
+}
+
+/// A ray from somewhere in the thicket, in any direction.
+fn ray(j: u32, i: u32) -> (V3, V3) {
+    let mut s = Sampler::new(j, 0, 0, i);
+    let (a, b) = s.pair();
+    let (e, f) = s.pair();
+    let g = s.one();
+    (v3(e * 2.0 - 1.0, f * 2.0 - 1.0, g * 2.0 - 1.0), direction(a, b))
+}
+
+fn same(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+fn check(name: &str, old: &Tree, new: &tree::Tree, rays: &[(V3, V3)], far: f32) {
+    let (mut wrong, mut hits) = (0, 0);
+    for (o, d) in rays {
+        let a = old.closest(*o, *d, 1e-5, far);
+        let b = new.closest(three(*o), three(*d), 1e-5, far);
+        if a.id != b.id || !same(a.t, b.t) || !same(a.u, b.u) || !same(a.v, b.v) {
+            wrong += 1;
+        }
+        if old.blocked(*o, *d, 1e-5, far) != new.blocked(three(*o), three(*d), 1e-5, far) {
+            wrong += 1;
+        }
+        if a.id != NOTHING {
+            hits += 1;
+        }
+    }
+    println!("{name}: {wrong} of {} rays differ, {hits} hit", rays.len());
+}
+
+fn time(name: &str, threads: usize, f: &(dyn Fn(V3, V3) -> bool + Sync)) {
+    let mut best = 0.0f64;
+    let mut share = 0.0;
+    for _ in 0..3 {
+        let next = AtomicUsize::new(0);
+        let hits = AtomicU64::new(0);
+        let jobs = 200 * threads;
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut n = 0u64;
+                    loop {
+                        let j = next.fetch_add(1, Ordering::Relaxed);
+                        if j >= jobs {
+                            break;
+                        }
+                        for i in 0..2000u32 {
+                            let (o, d) = ray(j as u32, i);
+                            if f(o, d) {
+                                n += 1;
+                            }
+                        }
+                    }
+                    hits.fetch_add(n, Ordering::Relaxed);
+                });
+            }
+        });
+        let s = start.elapsed().as_secs_f64();
+        let rays = jobs as f64 * 2000.0;
+        best = best.max(rays / s * 1e-6);
+        share = hits.load(Ordering::Relaxed) as f64 / rays * 100.0;
+    }
+    println!("{name}, {threads} threads: {best:.3} million rays/s, {share:.1}% hit");
+}
+
+/// Fresnel's equations as the renderer had them.
+fn old_fresnel(c: f32, a: f32, b: f32) -> (f32, f32) {
+    let sat = |x: f32| if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x };
+    let c = sat(c);
+    let e = a / b;
+    let s2 = e * e * (1.0 - c * c);
+    if s2 >= 1.0 {
+        return (1.0, 0.0);
+    }
+    let k = (1.0 - s2).sqrt();
+    let p = (b * c - a * k) / (b * c + a * k);
+    let s = (a * c - b * k) / (a * c + b * k);
+    (sat(0.5 * (p * p + s * s)), k)
+}
+
+/// The hash and the dice as the renderer had them.
+fn old_hash(x: u32) -> u32 {
+    let mut x = x.wrapping_mul(0x9e37_79b1);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85eb_ca77);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xc2b2_ae3d);
+    x ^ (x >> 16)
+}
+
+fn old_hash2(x: u32, y: u32) -> u32 {
+    old_hash(x ^ old_hash(y.wrapping_add(0x9e37_79b9)))
+}
+
+fn old_unit_of(x: u32) -> f32 {
+    (x >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+fn small_kernels() {
+    let mut wrong = 0;
+    for i in 0..2_000_000u32 {
+        let mut s = Sampler::new(i, 3, 4, 5);
+        let (c, d) = s.pair();
+        let (a, b) = [(1.0, 1.5), (1.5, 1.0), (1.0, 1.31), (1.33, 1.5)][i as usize % 4];
+        let (back, cos) = old_fresnel(c * 1.02 - 0.01, a, b);
+        let new = optics::fresnel(c * 1.02 - 0.01, a, b);
+        if !same(back, new.back) || !same(cos, new.cos) || !same(1.0 - back, new.through) {
+            wrong += 1;
+        }
+        let old = ((c * 1.2 - 0.1).max(0.0).min(1.0) * 255.0 + d) as u8;
+        if old != tone::byte(c * 1.2 - 0.1, d) {
+            wrong += 1;
+        }
+        if old_hash2(i, old_hash2(i ^ 7, 9)) != dice::hash3(i, i ^ 7, 9) || !same(old_unit_of(i.wrapping_mul(977)), dice::unit_of(i.wrapping_mul(977))) {
+            wrong += 1;
+        }
+    }
+    println!("optics, tone and dice: {wrong} differences in 2000000 rounds");
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e-45, 1e38, 1.0, -1.0, 0.5];
+    let mut bad = 0;
+    for a in odd {
+        for b in odd {
+            for c in odd {
+                let s = optics::fresnel(c, a, b);
+                if !(s.back >= 0.0 && s.back <= 1.0 && s.through == 1.0 - s.back && s.cos >= 0.0 && s.cos <= 1.0) {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    println!("fresnel of strange numbers: {bad} bad; bytes of NaN, inf, -inf: {} {} {}",
+        tone::byte(f32::NAN, 0.0), tone::byte(f32::INFINITY, 0.5), tone::byte(f32::NEG_INFINITY, 0.5));
+    let (w, h) = (1919, 1081);
+    let grid = film::Grid::new(w, h).unwrap();
+    let mut count = vec![0u8; w * h];
+    let mut n = 0;
+    while let Some(r) = grid.tile(n) {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                count[grid.index(x, y)] += 1;
+                if grid.tile_of(x, y) != n || grid.index(x, y) != y * w + x {
+                    bad += 1;
+                }
+            }
+        }
+        n += 1;
+    }
+    println!(
+        "{n} tiles of {}: {} pixels not in exactly one, {bad} in the wrong one",
+        grid.tiles(), count.iter().filter(|n| **n != 1).count()
+    );
+}
+
+fn main() {
+    small_kernels();
+    let tris = thicket(400_000);
+    let mut dice = Dice::new(5);
+    let mut balls = Vec::new();
+    for _ in 0..300 {
+        balls.push(Ball { at: v3(dice.off(1.0), dice.off(1.0), dice.off(1.0)), r: 0.012 });
+    }
+    let count = (tris.len() + balls.len()) as u32;
+    let old = Tree::new(&tris, &balls);
+    let start = Instant::now();
+    let new = sealed(&old, count);
+    println!("{} triangles, {} nodes, sealed in {:.3} s", tris.len(), old.nodes.len(), start.elapsed().as_secs_f64());
+
+    let mut rays = Vec::new();
+    for i in 0..60_000 {
+        rays.push(ray(i, 7));
+    }
+    check("thicket", &old, &new, &rays, 1e9);
+    check("thicket, short rays", &old, &new, &rays, 0.05);
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e-30, 1e30, 1.0];
+    let mut strange = Vec::new();
+    for a in odd {
+        for b in odd {
+            for c in odd {
+                strange.push((v3(0.1, 0.2, 0.3), v3(a, b, c)));
+                strange.push((v3(a, b, c), v3(0.6, 0.0, 0.8)));
+                strange.push((v3(a, b, 0.0), v3(c, a, 1.0)));
+            }
+        }
+    }
+    check("strange rays", &old, &new, &strange, 1e9);
+    check("strange rays, endless", &old, &new, &strange, f32::INFINITY);
+    check("strange rays, no end", &old, &new, &strange, f32::NAN);
+    let small = Tree::new(&tris[..5], &[]);
+    check("one pack", &small, &sealed(&small, 5), &rays, 1e9);
+    let empty = Tree::empty();
+    check("empty", &empty, &sealed(&empty, 0), &rays[..100], 1e9);
+
+    for threads in [1usize, 8] {
+        time("before   closest", threads, &|o, d| old.closest(o, d, 1e-5, 1e9).id != NOTHING);
+        time("kernels  closest", threads, &|o, d| new.closest(three(o), three(d), 1e-5, 1e9).id != NOTHING);
+        time("before   blocked", threads, &|o, d| old.blocked(o, d, 1e-5, 0.5));
+        time("kernels  blocked", threads, &|o, d| new.blocked(three(o), three(d), 1e-5, 0.5));
+    }
+}

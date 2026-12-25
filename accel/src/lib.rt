@@ -1,0 +1,56 @@
+//! A tree of boxes, eight to a node, over triangles and balls, and the two questions that a path asks of it:
+//! what does this ray meet first, and does anything stand between two points. The tree is built here. The walk of a
+//! ray through it, with what is proved about that, is in `kernels`.
+#![dialect(Rust)]
+
+mod build;
+
+use maths::V3;
+
+pub use kernels::tree::{Balls, Hit, Node, Tris, BALLS, DEEPEST, INDEX, LEAF, NOTHING};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ball {
+    pub at: V3,
+    pub r: f32,
+}
+
+pub struct Tree {
+    sealed: kernels::tree::Tree,
+    /// How many primitives are triangles. A hit's `id` numbers those first, and then the balls.
+    pub first_ball: u32,
+    pub depth: usize,
+}
+
+#[inline(always)]
+fn three(v: V3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+impl Tree {
+    /// Builds a tree over triangles, given by their corners, and balls.
+    pub fn new(tris: &[[V3; 3]], balls: &[Ball]) -> Tree {
+        build::build(tris, balls)
+    }
+
+    pub fn empty() -> Tree {
+        build::build(&[], &[])
+    }
+
+    /// How many nodes it has.
+    pub fn size(&self) -> usize {
+        self.sealed.nodes().len()
+    }
+
+    /// The first primitive that the ray from `o` along `d`, of length one, meets before `far`.
+    #[inline(always)]
+    pub fn closest(&self, o: V3, d: V3, near: f32, far: f32) -> Hit {
+        self.sealed.closest(three(o), three(d), near, far)
+    }
+
+    /// Does the ray meet anything between `near` and `far`?
+    #[inline(always)]
+    pub fn blocked(&self, o: V3, d: V3, near: f32, far: f32) -> bool {
+        self.sealed.blocked(three(o), three(d), near, far)
+    }
+}

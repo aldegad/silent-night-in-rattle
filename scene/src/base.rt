@@ -1,0 +1,267 @@
+//! The stand: walnut turned on a lathe, carved with snowflakes and leaves, and bound with brass.
+
+use crate::kinds::*;
+use crate::mesh::{Mesh, Stuff};
+use maths::{lerp, sat, step, PI, TAU, V3};
+
+/// Panels about the stand. The one in front holds the plaque.
+pub const PANELS: f32 = 10.0;
+pub const BODY: [(f32, f32); 10] = [
+    (1.108, -1.290),
+    (1.124, -1.268),
+    (1.122, -1.235),
+    (1.100, -1.180),
+    (1.070, -1.110),
+    (1.046, -1.030),
+    (1.026, -0.950),
+    (1.010, -0.880),
+    (0.998, -0.838),
+    (0.985, -0.822),
+];
+pub const PLAQUE_HALF: (f32, f32) = (0.300, 0.092);
+
+/// A place on the carved body: the panel, how far it is to the right of its middle, and how far above.
+pub fn on_body(u: f32, r: f32, y: f32) -> (i32, f32, f32) {
+    let k = u * PANELS + 0.5;
+    let panel = k.floor();
+    (panel as i32, (k - panel - 0.5) * TAU / PANELS * r, (y + 1.055) * 1.06)
+}
+
+fn ridge(d: f32, w: f32) -> f32 {
+    let t = d / w;
+    if t < 1.0 {
+        (1.0 - t * t).sqrt()
+    } else {
+        0.0
+    }
+}
+
+fn to_line(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = sat(((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy));
+    let (ex, ey) = (x - a.0 - dx * t, y - a.1 - dy * t);
+    ((ex * ex + ey * ey).sqrt(), t)
+}
+
+/// A crystal of six arms, one unit across its reach. Gives a height from 0 to 1.
+pub fn crystal(x: f32, y: f32) -> f32 {
+    let rho = (x * x + y * y).sqrt();
+    if rho > 1.05 {
+        return 0.0;
+    }
+    let sixth = PI / 3.0;
+    let mut a = y.atan2(x) + PI * 2.0 + sixth * 0.5;
+    a = a - (a / sixth).floor() * sixth - sixth * 0.5;
+    let (px, py) = (rho * a.cos(), (rho * a.sin()).abs());
+    let (d, _) = to_line(px, py, (0.0, 0.0), (0.93, 0.0));
+    let mut h = ridge(d, 0.062);
+    for (at, long) in [(0.34f32, 0.25f32), (0.56, 0.24), (0.76, 0.14)] {
+        let (d, t) = to_line(px, py, (at, 0.0), (at + long * 0.5, long * 0.866));
+        h = h.max(ridge(d, lerp(0.052, 0.034, t)) * 0.92);
+    }
+    let (d, _) = to_line(px, py, (0.17, 0.0), (0.145, 0.10));
+    h = h.max(ridge(d, 0.040) * 0.8);
+    h.max(ridge((rho - 0.955).abs() + (py * 2.0 - 0.04).max(0.0), 0.05) * 0.8)
+}
+
+/// A leaf that lies along a line, with a vein down its middle.
+fn leaf(x: f32, y: f32, a: (f32, f32), b: (f32, f32), wide: f32) -> f32 {
+    let (d, t) = to_line(x, y, a, b);
+    let w = wide * (t * PI).sin().max(0.0).powf(0.7);
+    if d >= w || w <= 0.0 {
+        return 0.0;
+    }
+    let k = d / w;
+    (1.0 - k * k).sqrt() * (0.55 + 0.45 * step(0.0, 0.22, k))
+}
+
+/// How high the carving stands at a place on the body, from 0 to 1.
+pub fn relief(u: f32, r: f32, y: f32) -> f32 {
+    let (panel, x, h) = on_body(u, r, y);
+    let half = TAU / PANELS * r * 0.5;
+    let mut top = 0.0f32;
+    if panel != PANELS as i32 / 2 {
+        let rho = (x * x + h * h).sqrt();
+        let round = 0.176;
+        top = top.max(ridge((rho - round).abs(), 0.0125));
+        top = top.max(ridge((rho - round - 0.021).abs(), 0.0060) * 0.55);
+        if rho < round - 0.010 {
+            top = top.max(crystal(x / 0.150, h / 0.150) * 0.95);
+        }
+    } else {
+        // A frame for the plaque.
+        let (qx, qy) = ((x.abs() - PLAQUE_HALF.0 - 0.012).max(0.0), (h.abs() - PLAQUE_HALF.1 - 0.012).max(0.0));
+        let d = (qx * qx + qy * qy).sqrt();
+        top = top.max(ridge((d - 0.010).abs(), 0.0085) * 0.8);
+    }
+    // Sprigs of leaves climb where the panels meet.
+    let s = half - x.abs();
+    let front = panel == PANELS as i32 / 2 || (panel - PANELS as i32 / 2).abs() == 1 && (x > 0.0) == (panel < PANELS as i32 / 2);
+    let s = if front { s } else { s };
+    top = top.max(ridge(s, 0.0050) * 0.6 * step(0.215, 0.200, h.abs()));
+    let mut k = -0.185f32;
+    while k < 0.18 {
+        let long = 0.052 * (1.0 - 0.35 * (k / 0.2).abs());
+        top = top.max(leaf(s, h, (0.003, k), (0.003 + long * 0.80, k + long * 0.72), 0.0115));
+        k += 0.0315;
+    }
+    // A row of small beads above and below.
+    for edge in [0.2215f32, -0.2220] {
+        let n = 26.0f32;
+        let q = (x / (2.0 * half) + 0.5) * n;
+        let bx = (q - q.floor() - 0.5) * 2.0 * half / n;
+        let by = h - edge;
+        top = top.max(ridge((bx * bx + by * by).sqrt(), 0.0088) * 0.9);
+    }
+    top
+}
+
+pub const DEEP: f32 = 0.0125;
+
+pub fn stand(m: &mut Mesh) {
+    let wood = Stuff { kind: WALNUT, tag: 0 };
+    let brass = Stuff { kind: BRASS, tag: 0 };
+    let f = FLOOR;
+    let o = V3::ZERO;
+    let smooth = |p: &[(f32, f32)]| -> Vec<(f32, f32)> { round_off(p, 6) };
+    m.turned(
+        o,
+        &smooth(&[
+            (1.120, f + 0.000),
+            (1.158, f + 0.003),
+            (1.180, f + 0.018),
+            (1.188, f + 0.042),
+            (1.186, f + 0.074),
+            (1.172, f + 0.096),
+            (1.150, f + 0.108),
+            (1.140, f + 0.116),
+            (1.128, f + 0.122),
+        ]),
+        720,
+        60,
+        wood,
+        |_, _, _, _| 0.0,
+    );
+    m.turned(
+        o,
+        &smooth(&[
+            (1.112, f + 0.119),
+            (1.132, f + 0.121),
+            (1.143, f + 0.129),
+            (1.147, f + 0.143),
+            (1.143, f + 0.157),
+            (1.132, f + 0.165),
+            (1.108, f + 0.169),
+        ]),
+        720,
+        30,
+        brass,
+        |_, _, _, _| 0.0,
+    );
+    let first = m.at.len();
+    m.turned(o, &BODY, 3400, 230, Stuff { kind: WALNUT, tag: 1 }, |u, _, r, y| DEEP * relief(u, r, y));
+    // The wax is darker where the carving is deep, so `look` is told how deep it is.
+    let curve = crate::mesh::Curve::through(&BODY);
+    for k in first..m.at.len() {
+        let (u, v) = m.uv[k];
+        let (r, y) = curve.at(v);
+        m.uv[k] = (u, relief(u, r, y));
+    }
+    // A twisted rope between the body and the hollow under the collar.
+    let mut rope = Vec::new();
+    for i in 0..=22 {
+        let a = -PI * 0.52 + i as f32 / 22.0 * PI * 1.10;
+        rope.push((0.962 + 0.030 * a.cos(), -0.797 + 0.027 * a.sin()));
+    }
+    m.turned(o, &rope, 2600, 22, Stuff { kind: BRASS, tag: 2 }, |u, v, _, _| {
+        let k = u * 104.0 + (v - 0.5) * 0.95;
+        let w = (k - k.floor() - 0.5) * 2.0;
+        0.0085 * (1.0 - w * w).max(0.0).sqrt() - 0.004
+    });
+    m.turned(
+        o,
+        &smooth(&[
+            (0.958, -0.774),
+            (0.940, -0.768),
+            (0.922, -0.752),
+            (0.912, -0.730),
+            (0.908, -0.706),
+        ]),
+        720,
+        30,
+        wood,
+        |_, _, _, _| 0.0,
+    );
+    m.turned(
+        o,
+        &smooth(&[
+            (0.900, -0.712),
+            (0.921, -0.708),
+            (0.932, -0.694),
+            (0.934, -0.676),
+            (0.926, -0.660),
+            (0.910, -0.652),
+            (0.900, -0.648),
+            (0.893, -0.640),
+            (0.884, -0.628),
+            (0.866, -0.620),
+            (0.842, -0.6165),
+            (0.818, -0.6165),
+            (0.800, -0.622),
+            (0.770, -0.640),
+        ]),
+        720,
+        90,
+        brass,
+        |_, _, _, _| 0.0,
+    );
+    plaque(m);
+}
+
+/// Cuts the corners of a profile, `times` over.
+fn round_off(p: &[(f32, f32)], times: usize) -> Vec<(f32, f32)> {
+    let mut p = p.to_vec();
+    for _ in 0..times.min(3) {
+        let mut q = vec![p[0]];
+        for k in 1..p.len() {
+            let (a, b) = (p[k - 1], p[k]);
+            q.push((lerp(a.0, b.0, 0.25), lerp(a.1, b.1, 0.25)));
+            q.push((lerp(a.0, b.0, 0.75), lerp(a.1, b.1, 0.75)));
+        }
+        q.push(p[p.len() - 1]);
+        p = q;
+    }
+    p
+}
+
+/// A brass plate bent to the front of the stand. `look` cuts the letters into it.
+fn plaque(m: &mut Mesh) {
+    let curve = crate::mesh::Curve::through(&BODY);
+    // Along the body's height, find its radius.
+    let radius = |y: f32| -> f32 {
+        let (mut a, mut b) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let mid = (a + b) * 0.5;
+            if curve.at(mid).1 < y {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        curve.at((a + b) * 0.5).0
+    };
+    let (w, h) = PLAQUE_HALF;
+    m.sheet(220, 80, crate::mesh::SHEET, Stuff { kind: PLAQUE, tag: 0 }, |u, v| {
+        let (x, t) = ((u * 2.0 - 1.0) * w, (v * 2.0 - 1.0) * h);
+        let y = t / 1.06 - 1.055;
+        let r = radius(y);
+        // Round corners, and an edge that falls back into the wood.
+        let c = 0.030;
+        let (qx, qy) = ((x.abs() - w + c).max(0.0), (t.abs() - h + c).max(0.0));
+        let d = c - (qx * qx + qy * qy).sqrt();
+        let edge = d.min(w - x.abs()).min(h - t.abs());
+        let r = r + if edge <= 0.0 { -0.006 } else { 0.0085 * step(-0.001, 0.008, edge) - 0.0005 };
+        let a = x / r;
+        maths::v3(r * a.sin(), y, r * a.cos())
+    });
+}

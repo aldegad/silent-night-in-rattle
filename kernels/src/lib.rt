@@ -1,0 +1,12 @@
+//! The hot and the dangerous parts of the film's renderer, in plain Rattle, with contracts.
+//!
+//! What is proved about each, and what isn't, is in `PROVED.md`. How to call them is in `API.md`.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod dice;
+pub mod film;
+pub mod noise;
+pub mod optics;
+pub mod tone;
+pub mod tree;

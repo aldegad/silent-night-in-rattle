@@ -1,0 +1,40 @@
+//! What things are made of. `look.rt` says how each looks.
+
+pub const SNOW: u16 = 0;
+pub const NEEDLE: u16 = 1;
+pub const TWIG: u16 = 2;
+pub const BARK: u16 = 3;
+pub const LOG: u16 = 4;
+pub const LOG_END: u16 = 5;
+pub const BOARD: u16 = 6;
+pub const PANE: u16 = 7;
+pub const STONE: u16 = 8;
+pub const MORTAR: u16 = 9;
+pub const ICE: u16 = 10;
+pub const GOLD: u16 = 11;
+pub const BRASS: u16 = 12;
+pub const IRON: u16 = 13;
+pub const BAUBLE: u16 = 14;
+pub const BULB: u16 = 15;
+pub const WALNUT: u16 = 16;
+pub const TABLE: u16 = 17;
+pub const GIFT: u16 = 18;
+pub const RIBBON: u16 = 19;
+pub const WAX: u16 = 20;
+pub const FLAME: u16 = 21;
+pub const STAR: u16 = 22;
+pub const BERRY: u16 = 23;
+pub const FLAKE: u16 = 24;
+pub const WIRE: u16 = 25;
+pub const CONE: u16 = 26;
+pub const PLAQUE: u16 = 27;
+pub const LAMP: u16 = 28;
+pub const DUST: u16 = 29;
+pub const CLOTH: u16 = 30;
+pub const COAL: u16 = 31;
+pub const CARROT: u16 = 32;
+
+/// The globe's middle is the origin. The glass is a shell between these two, and the table is flat at `FLOOR`.
+pub const OUTER: f32 = 1.0;
+pub const INNER: f32 = 0.965;
+pub const FLOOR: f32 = -1.46;

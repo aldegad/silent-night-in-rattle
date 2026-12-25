@@ -1,0 +1,47 @@
+-- Why every pixel is in one tile, and in no other.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.kernels.specs.Film use IsInside, IsTile, tiles_across
+from native.Nat use
+    div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul-add-div_right, mul-add-mod_self_right, mul_comm
+from Rattle.kernels.types use film-Rect as Rect
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub tile_is : {w h i x1 y1 : ℕ}
+    → 0 < w
+    → i < tiles_across w * tiles_across h
+    → x1 ≡ min (i % tiles_across w * 24 + 24) w
+    → y1 ≡ min (i / tiles_across w * 24 + 24) h
+    → IsTile w h i (i % tiles_across w * 24) (i / tiles_across w * 24) x1 y1
+tile_is {w} {h} {i} {x1} {y1} wide there x1_is y1_is =
+    let a = tiles_across w in
+    let some_across : 0 < a = omega in
+    let column : i % a < a = mod-lt i some_across in
+    let row : i / a < tiles_across h =
+        (div-lt_iff_lt-mul some_across).1 (omega only (there, mul_comm a (tiles_across h))) in
+    let whole : i / a * a + i % a ≡ i = div-add-mod' i a in
+    (omega, omega, omega, omega,
+      λ x y inside.
+        let across_is : x / 24 ≡ i % a = omega (inside) in
+        let down_is : y / 24 ≡ i / a = omega (inside) in
+        rw (across_is, down_is) (sym whole),
+      λ x y left above own.
+        let small : x / 24 < a = omega in
+        let down_is : i / a ≡ y / 24 =
+            ap (λ n. n / a) own ∙ mul-add-div_right some_across (y / 24) (x / 24)
+            ∙ omega (div-eq_of_lt small) in
+        let across_is : i % a ≡ x / 24 =
+            ap (λ n. n % a) own ∙ mul-add-mod_self_right (y / 24) a (x / 24) ∙ mod-eq_of_lt small in
+        omega)
+
+IsTileIn : (w h i : ℕ) → Option Rect → Type 0
+IsTileIn w h i none = Unit
+IsTileIn w h i (some it) = IsTile w h i it.x0 it.y0 it.x1 it.y1
+
+pub same_tile : {w h i x0 y0 x1 y1 : ℕ} {it : Rect}
+    → IsTile w h i x0 y0 x1 y1
+    → some (record { x0 = x0; y0 = y0; x1 = x1; y1 = y1; }) ≡ some it
+    → IsTile w h i it.x0 it.y0 it.x1 it.y1
+unfolding IsTileIn
+same_tile {w} {h} {i} made is = subst (IsTileIn w h i) is made

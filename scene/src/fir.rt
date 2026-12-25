@@ -1,0 +1,260 @@
+//! Firs, needle by needle: a trunk, tiers of boughs that droop and lift again at the tip, twigs in a herringbone,
+//! and needles about each twig. Snow lies along the tops of the twigs.
+
+use crate::kinds::*;
+use crate::mesh::{smooth_path, Mesh, Stuff, CAPPED};
+use maths::{fbm, lerp, noise3, sat, step, v3, Dice, Frame, PI, TAU, V3};
+
+#[derive(Clone, Copy)]
+pub struct Fir {
+    pub foot: V3,
+    pub height: f32,
+    /// How far the lowest boughs reach.
+    pub reach: f32,
+    pub tiers: usize,
+    /// Boughs to a whorl near the foot.
+    pub boughs: usize,
+    pub needle: f32,
+    pub thick: f32,
+    /// How close the needles stand. One is dense.
+    pub dense: f32,
+    /// How much of it lies under snow.
+    pub snow: f32,
+    pub seed: u64,
+}
+
+/// A bough's tip and how high up the tree it is, for hanging things on.
+#[derive(Clone, Copy)]
+pub struct Tip {
+    pub at: V3,
+    pub out: V3,
+    pub up: f32,
+}
+
+impl Fir {
+    /// How far the boughs reach at a height from 0 to 1, with the steps of the tiers.
+    pub fn reach_at(&self, s: f32) -> f32 {
+        let whole = self.reach * (1.0 - s).max(0.0).powf(0.86) * step(-0.02, 0.10, s + 0.04);
+        let k = s * self.tiers as f32;
+        let saw = 1.0 - (k - k.floor());
+        whole * (0.70 + 0.32 * saw.powf(0.7)) + 0.012 * self.height
+    }
+}
+
+/// A needle is one long triangle. Its normals lean apart at the wide end, so that it catches light as a round one.
+#[inline]
+pub fn needle(m: &mut Mesh, at: V3, along: V3, side: V3, long: f32, wide: f32, stuff: Stuff, tint: f32) {
+    let n = side.cross(along).unit();
+    let s = side * (wide * 0.5);
+    let a = m.vertex(at - s, (n - side * 0.9).unit(), 0.0, tint);
+    let b = m.vertex(at + s, (n + side * 0.9).unit(), 0.0, tint);
+    let c = m.vertex(at + along * long, (n + along * 0.3).unit(), 1.0, tint);
+    m.face(a, b, c, stuff);
+}
+
+/// Needles about a twig, from `from` to `to` of its way.
+pub fn dress(m: &mut Mesh, path: &[V3], long: f32, wide: f32, dense: f32, stuff: Stuff, dice: &mut Dice, frost: f32) {
+    let mut left = 0.0f32;
+    let gap = long * 0.105 / dense;
+    let n = path.len();
+    // The whole part of a needle's second number is its shade, and the rest is how white it is.
+    let tint = (dice.unit() * 31.0).floor();
+    for i in 0..n - 1 {
+        let d = path[i + 1] - path[i];
+        let l = d.length();
+        if l < 1e-7 {
+            continue;
+        }
+        let t = d * (1.0 / l);
+        let f = Frame::along(t, V3::UP);
+        while left < l {
+            let p = path[i] + t * left;
+            let way = (i as f32 + left / l) / (n - 1) as f32;
+            for _ in 0..3 {
+                // Mostly to the sides and up, as on a fir's shaded boughs.
+                let a = dice.between(-0.20, 1.20) * PI;
+                let r = f.t * a.cos() + f.s * a.sin();
+                let lean = lerp(1.12, 0.55, way) + dice.off(0.16);
+                let dir = (t * lean.cos() + r * lean.sin()).unit();
+                let side = dir.cross(v3(dice.off(1.0), dice.off(1.0), dice.off(1.0))).unit();
+                let size = long * (1.0 - 0.35 * way) * dice.between(0.8, 1.12);
+                let white = sat(frost * (0.4 + r.y));
+                needle(m, p, dir, side, size, wide, stuff, tint + white * 0.98);
+            }
+            left += gap * dice.between(0.7, 1.3);
+        }
+        left -= l;
+    }
+}
+
+/// A clump of snow that lies on a bough: a few round heaps that have run together, all but flat below.
+fn clump(m: &mut Mesh, at: V3, along: V3, half: V3, dice: &mut Dice) {
+    let side = along.cross(V3::UP).unit();
+    let up = side.cross(along).unit().lerp(V3::UP, 0.55).unit();
+    // Each heap is a ball that holds the middle of the clump, so that the whole has one height each way.
+    let first = dice.unit() * TAU;
+    let mut heaps = [(V3::ZERO, 0.0f32); 7];
+    for (k, heap) in heaps.iter_mut().enumerate() {
+        let a = first + TAU * (k as f32 + dice.off(0.35)) / 7.0;
+        let far = dice.between(0.28, 0.62);
+        let r = (far + 0.05).max(dice.between(0.36, 0.62));
+        *heap = (v3(a.cos() * far, dice.between(-0.10, 0.20), a.sin() * far), r);
+    }
+    let seed = dice.unit() * 60.0;
+    // As fine as it is large.
+    let sides = ((half.x + half.z) * 1500.0).clamp(14.0, 40.0) as usize;
+    m.lump(at, sides, sides * 5 / 8, Stuff { kind: SNOW, tag: 1 }, |d| {
+        let mut sum = 0.0f32;
+        for (c, r) in heaps {
+            let b = c.dot(d);
+            let e = b + (b * b - c.length2() + r * r).max(0.0).sqrt();
+            let e2 = e * e;
+            let e4 = e2 * e2;
+            sum += e4 * e4;
+        }
+        let q = v3(d.x + seed, d.y, d.z - seed);
+        let k = sum.sqrt().sqrt().sqrt() * (0.96 + 0.07 * noise3(q * 2.6) + 0.035 * noise3(q * 6.5));
+        let rise = if d.y > 0.0 { d.y * 1.12 } else { d.y * 0.34 };
+        side * (d.x * half.x * k) + up * (rise * half.y * k) + along * (d.z * half.z * k)
+    });
+}
+
+/// Snow over a bough: clumps of all sizes along it and out over its twigs, more where the wind has left more.
+fn blanket(m: &mut Mesh, fir: &Fir, path: &[V3], long: f32, dice: &mut Dice) {
+    let n = path.len() - 1;
+    let size = fir.needle;
+    let count = (long / (size * 1.15)) as usize + 2;
+    for k in 0..count {
+        let t = 0.18 + 0.80 * (k as f32 + dice.unit()) / count as f32;
+        let x = t * n as f32;
+        let i = (x as usize).min(n - 1);
+        let along = (path[i + 1] - path[i]).unit();
+        let side = along.cross(V3::UP).unit();
+        let span = long * 0.30 * (1.0 - t).powf(0.72) + size * 0.4;
+        let off = dice.off(1.0);
+        let p = path[i].lerp(path[i + 1], x - i as f32) + side * (span * off) + along * (span * off.abs() * 0.55) - V3::UP * (span * 0.13 * off.abs());
+        let here = 0.5 + 0.9 * fbm(p * (9.0 / fir.height) + V3::all(fir.seed as f32), 2);
+        if here > fir.snow + 0.14 {
+            continue;
+        }
+        let deep = sat((fir.snow + 0.20 - here) * 3.0);
+        let w = size * lerp(0.34, 1.06, deep) * dice.between(0.75, 1.25) * (1.0 - 0.35 * off.abs());
+        let half = v3(w * dice.between(0.85, 1.25), w * dice.between(0.62, 0.88), w * dice.between(1.0, 1.5));
+        clump(m, p + V3::UP * (size * 0.34), along, half, dice);
+        // Crumbs that have broken off it, on the needles about.
+        for _ in 0..3 {
+            let a = dice.unit() * TAU;
+            let r = w * dice.between(0.13, 0.30);
+            let far = dice.between(1.05, 1.65);
+            let q = p + side * (a.cos() * half.x * far) + along * (a.sin() * half.z * far) + V3::UP * (size * dice.between(0.16, 0.42));
+            clump(m, q, along, v3(r, r * 0.8, r * 1.15), dice);
+        }
+    }
+}
+
+/// One bough with its twigs, needles and snow. Gives back its path.
+pub fn bough(m: &mut Mesh, fir: &Fir, from: V3, out: V3, long: f32, lift: f32, s: f32, dice: &mut Dice) -> Vec<V3> {
+    let side = out.cross(V3::UP).unit();
+    let steps = 14usize;
+    let sway = dice.off(0.10);
+    let droop = lerp(0.42, 0.10, s) * dice.between(0.8, 1.2);
+    let mut path = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let up = lift * t - droop * t * t + 0.62 * droop * t * t * t * t;
+        path.push(from + out * (long * t * (1.0 - 0.06 * t)) + V3::UP * (long * up) + side * (long * sway * t * t));
+    }
+    let bark = Stuff { kind: TWIG, tag: 0 };
+    let girth = 0.0022 * fir.height * (0.5 + long / fir.reach) * fir.thick;
+    m.pipe(&path, 5, CAPPED, bark, |v, _| girth * (1.0 - 0.8 * v));
+    let green = Stuff { kind: NEEDLE, tag: (dice.bits() & 1023) as u16 };
+    let wide = fir.needle * 0.085 * fir.thick;
+    dress(m, &path[2..], fir.needle, wide, fir.dense, green, dice, fir.snow * 0.5);
+
+    let frames = crate::mesh::frames(&path);
+    let gap = fir.needle * 0.80;
+    let count = ((long * 0.90) / gap).max(3.0) as usize;
+    for k in 0..count {
+        let t = 0.10 + 0.86 * (k as f32 + dice.off(0.25)) / count as f32;
+        let x = sat(t) * steps as f32;
+        let i = (x as usize).min(steps - 1);
+        let p = path[i].lerp(path[i + 1], x - i as f32);
+        let way = frames[i].n;
+        for hand in [-1.0f32, 1.0] {
+            let l = (long * 0.46 * (1.0 - t).powf(0.72) * step(0.0, 0.25, t + 0.06) + fir.needle * 1.1) * dice.between(0.78, 1.12);
+            let spread = lerp(1.05, 0.70, t) + dice.off(0.10);
+            let s1 = way.cross(V3::UP).unit() * hand;
+            let d = (way * spread.cos() + s1 * spread.sin() + V3::UP * dice.between(-0.10, 0.10)).unit();
+            let bend = dice.between(0.10, 0.30);
+            let pieces = 5usize;
+            let mut twig = Vec::with_capacity(pieces + 1);
+            for q in 0..=pieces {
+                let w = q as f32 / pieces as f32;
+                twig.push(p + d * (l * w) + way * (l * 0.18 * w * w) - V3::UP * (l * bend * w * w * (1.0 - 0.45 * w)));
+            }
+            m.pipe(&twig, 3, CAPPED, bark, |v, _| girth * 0.42 * (1.0 - 0.7 * v));
+            dress(m, &twig, fir.needle, wide, fir.dense, green, dice, fir.snow * 0.5);
+            // Long twigs fork once more.
+            if l > fir.needle * 4.2 {
+                for (w, h2) in [(0.34f32, 1.0f32), (0.52, -1.0), (0.70, 1.0)] {
+                    let i2 = (w * pieces as f32) as usize;
+                    let p2 = twig[i2];
+                    let w2 = (twig[i2 + 1] - twig[i2]).unit();
+                    let s2 = w2.cross(V3::UP).unit() * h2;
+                    let d2 = (w2 * 0.75 + s2 * 0.66 + V3::UP * dice.off(0.08)).unit();
+                    let l2 = l * (1.0 - w) * 0.62;
+                    let small = [p2, p2 + d2 * (l2 * 0.5), p2 + d2 * l2 - V3::UP * (l2 * 0.08)];
+                    dress(m, &small, fir.needle * 0.92, wide, fir.dense, green, dice, fir.snow * 0.5);
+                }
+            }
+        }
+    }
+    blanket(m, fir, &path, long, dice);
+    path
+}
+
+/// The whole tree. Gives back the tips of its boughs.
+pub fn grow(m: &mut Mesh, fir: &Fir) -> Vec<Tip> {
+    let mut dice = Dice::new(fir.seed);
+    let mut tips = Vec::new();
+    let h = fir.height;
+    let lean = v3(dice.off(0.012), 0.0, dice.off(0.012)) * h;
+    let mut trunk = Vec::new();
+    for i in 0..=24 {
+        let s = i as f32 / 24.0;
+        trunk.push(fir.foot + V3::UP * (h * (s * 0.99 - 0.02)) + lean * (s * PI).sin());
+    }
+    let foot = 0.021 * h;
+    m.pipe(&trunk, 20, CAPPED, Stuff { kind: BARK, tag: 0 }, |v, u| {
+        let p = v3((u * TAU).cos() * 2.4, v * 26.0, (u * TAU).sin() * 2.4);
+        foot * ((1.0 - v).powf(0.8) + 0.06) * (1.0 + 0.16 * fbm(p, 3))
+    });
+    // Whorls stand closer towards the top.
+    let whorls = fir.tiers * 3;
+    let mut turn = dice.unit();
+    for w in 0..whorls {
+        let s = 0.085 + 0.90 * ((w as f32 + 0.5) / whorls as f32).powf(0.93);
+        let reach = fir.reach_at(s);
+        let n = ((fir.boughs as f32) * lerp(1.0, 0.42, s)).max(4.0) as usize;
+        turn += 0.381_966;
+        for k in 0..n {
+            let a = (turn + (k as f32 + dice.off(0.22)) / n as f32) * TAU;
+            let out = v3(a.cos(), 0.0, a.sin());
+            let long = reach * dice.between(0.82, 1.06);
+            let lift = lerp(-0.02, 0.95, s * s) + dice.off(0.07);
+            let y = s + dice.off(0.35) / whorls as f32;
+            let from = fir.foot + V3::UP * (h * y) + lean * (y * PI).sin();
+            let path = bough(m, fir, from, out, long, lift, s, &mut dice);
+            tips.push(Tip { at: path[path.len() - 1], out, up: s });
+        }
+    }
+    // The leader.
+    let top = [
+        fir.foot + V3::UP * (h * 0.94),
+        fir.foot + V3::UP * (h * 0.97),
+        fir.foot + V3::UP * (h * 1.0),
+    ];
+    let green = Stuff { kind: NEEDLE, tag: 7 };
+    dress(m, &smooth_path(&top, 3), fir.needle * 0.9, fir.needle * 0.085 * fir.thick, fir.dense, green, &mut dice, 0.1);
+    tips
+}

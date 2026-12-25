@@ -1,0 +1,542 @@
+//! One path of light, from the lens to its end.
+
+use crate::bsdf::{fresnel, Sheen, POLISHED};
+use accel::NOTHING;
+use scene::door::SCALE;
+use maths::{hash3, hash2, sat, unit_of, v3, Sampler, V3};
+use scene::kinds::{INNER, OUTER};
+use scene::lights::Shares;
+use scene::look::{look, Surface};
+use scene::{Part, Stage};
+
+pub const GLASS: f32 = 1.50;
+pub const WATER: f32 = 1.333;
+const NEAR: f32 = 2.0e-5;
+const FAR: f32 = 80.0;
+const BOUNCES: u32 = 9;
+/// What the glass and the water swallow, for each unit of the way.
+const GLASS_DIM: V3 = v3(0.10, 0.045, 0.060);
+const WATER_DIM: V3 = v3(0.050, 0.018, 0.012);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Zone {
+    Air,
+    Glass,
+    Water,
+}
+
+/// Where a point is.
+#[inline(always)]
+pub fn zone_of(p: V3) -> Zone {
+    let r2 = p.length2();
+    if r2 >= OUTER * OUTER {
+        Zone::Air
+    } else if r2 > INNER * INNER {
+        Zone::Glass
+    } else {
+        Zone::Water
+    }
+}
+
+/// What a path brought, and what it saw first, for the denoiser.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    pub light: V3,
+    /// What crystals in the snow flashed back.
+    pub spark: V3,
+    pub albedo: V3,
+    pub normal: V3,
+    pub depth: f32,
+    /// Where that is, in the measure of the room if the lens is in the room or beyond its window.
+    pub place: V3,
+}
+
+/// Where a path begins: at the lens, which is in the room, beyond the room's window, or in the globe, or at a mirror.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Start {
+    Room,
+    Yard,
+    Globe,
+    Mirror,
+}
+
+/// The last surface that scattered the light: where it is, how likely it was to send it this way, and whether what
+/// shines now counts in full, because no lamp was asked for.
+struct Last {
+    from: V3,
+    pdf: f32,
+    full: bool,
+    water: bool,
+    /// Nothing yet: this is the way straight from the lens, which has the far lights as discs already.
+    lens: bool,
+    /// It came in through the window, from where the soft lights of the room are not to be seen, but for the hearth.
+    door: bool,
+}
+
+pub struct Walker<'a> {
+    pub stage: &'a Stage,
+    /// Which of the shutter's moments the falling snow is taken from.
+    pub moment: usize,
+    shares: Shares,
+    /// How many rays were asked of the trees.
+    pub rays: u64,
+}
+
+/// The ways to a sphere about the origin, in and out.
+#[inline(always)]
+fn sphere(o: V3, d: V3, r: f32) -> Option<(f32, f32)> {
+    let b = o.dot(d);
+    // The nearest point of the line, which is exact where the end points are not.
+    let l = o - d * b;
+    let k = r * r - l.length2();
+    if k <= 0.0 {
+        return None;
+    }
+    let h = k.sqrt();
+    Some((-b - h, -b + h))
+}
+
+#[inline(always)]
+fn dim(k: V3, far: f32) -> V3 {
+    (k * -far).exp()
+}
+
+/// What a wall of the globe lets through, for a ray that is taken straight on.
+#[inline(always)]
+fn wall(p: V3, d: V3) -> f32 {
+    let c = (p.dot(d) / p.length()).abs();
+    let f = fresnel(c, 1.0, GLASS).0;
+    1.0 - f
+}
+
+/// A crystal in the snow, if there is one at `p`: the way that its face lies. The snow is cut into cells of a size,
+/// and one in three holds a crystal, a small disc that lies as it fell.
+#[inline]
+fn crystal(p: V3, n: V3, size: f32) -> Option<V3> {
+    let q = p * (1.0 / size);
+    let (x, y, z) = (q.x.floor(), q.y.floor(), q.z.floor());
+    let id = hash3(x as i32 as u32, y as i32 as u32, z as i32 as u32 ^ (size * 1.0e6) as u32);
+    if id % 3 != 0 {
+        return None;
+    }
+    let at = |k: u32| unit_of(hash2(id, k));
+    let c = v3(x + 0.3 + 0.4 * at(4), y + 0.3 + 0.4 * at(5), z + 0.3 + 0.4 * at(6));
+    let off = q - c;
+    let off = off - n * off.dot(n);
+    if off.length2() > 0.30 * 0.30 {
+        return None;
+    }
+    Some((n + v3(at(1) - 0.5, at(2) - 0.5, at(3) - 0.5) * 1.7).unit())
+}
+
+impl<'a> Walker<'a> {
+    pub fn new(stage: &'a Stage) -> Walker<'a> {
+        Walker { stage, moment: 0, shares: Shares::none(), rays: 0 }
+    }
+
+    /// What gets through from `p` along `d` as far as `far`. Where the way crosses the globe's wall it is taken as
+    /// straight, and loses what the glass throws back.
+    #[inline]
+    pub fn passes(&mut self, p: V3, d: V3, far: f32, zone: Zone) -> f32 {
+        let s = self.stage;
+        if zone == Zone::Water {
+            let out = sphere(p, d, INNER).map_or(0.0, |x| x.1);
+            let end = far.min(out);
+            self.rays += 1;
+            if s.inside.tree.blocked(p, d, NEAR, end - NEAR) || s.flakes[self.moment].tree.blocked(p, d, NEAR, end - NEAR) {
+                return 0.0;
+            }
+            if far <= out {
+                return 1.0;
+            }
+            let w = wall(p + d * out, d);
+            let from = sphere(p, d, OUTER).map_or(out, |x| x.1);
+            self.rays += 1;
+            if s.outside.tree.blocked(p, d, from + NEAR, far - NEAR) {
+                return 0.0;
+            }
+            return w * w;
+        }
+        self.rays += 1;
+        let Some((a, b)) = sphere(p, d, OUTER) else {
+            return if s.outside.tree.blocked(p, d, NEAR, far - NEAR) { 0.0 } else { 1.0 };
+        };
+        if b <= NEAR || a >= far {
+            return if s.outside.tree.blocked(p, d, NEAR, far - NEAR) { 0.0 } else { 1.0 };
+        }
+        let a = a.max(NEAR);
+        if s.outside.tree.blocked(p, d, NEAR, a) {
+            return 0.0;
+        }
+        let mut k = wall(p + d * a, d);
+        k *= k;
+        if let Some((_, _)) = sphere(p, d, INNER) {
+            self.rays += 1;
+            if s.inside.tree.blocked(p, d, a, far.min(b) - NEAR) {
+                return 0.0;
+            }
+        }
+        if far > b {
+            let w = wall(p + d * b, d);
+            k *= w * w;
+            self.rays += 1;
+            if s.outside.tree.blocked(p, d, b + NEAR, far - NEAR) {
+                return 0.0;
+            }
+        }
+        k
+    }
+
+    /// Light straight from one of the lamps, picked by what each would give.
+    #[inline]
+    fn ask(&mut self, s: &Surface, sheen: &Sheen, zone: Zone, u: f32, v: (f32, f32)) -> V3 {
+        let stage = self.stage;
+        let lights = if zone == Zone::Water { &stage.near_in } else { &stage.near_out };
+        let both = s.through.most() > 0.0;
+        lights.shares(s.p, s.n, both, &mut self.shares);
+        let Some((i, chance)) = lights.pick(&self.shares, u) else {
+            return V3::ZERO;
+        };
+        let Some(ask) = lights.all[i].sample(s.p, v) else {
+            return V3::ZERO;
+        };
+        let (f, pdf) = sheen.eval(ask.d);
+        if !(f.most() > 0.0) {
+            return V3::ZERO;
+        }
+        let p = ask.pdf * chance;
+        let side = if ask.d.dot(s.ng) > 0.0 { s.ng } else { -s.ng };
+        let k = self.passes(s.p + side * NEAR, ask.d, ask.far, zone);
+        if k <= 0.0 {
+            return V3::ZERO;
+        }
+        let w = p * p / (p * p + pdf * pdf);
+        f * ask.glow * (k * w / p)
+    }
+
+    /// The chance that a lamp was asked for by the last surface, by the way straight from there. The lamp is numbered
+    /// as in the list of the zone that it is in. None if that surface never asks it.
+    fn asked(&self, lamp: usize, at: V3, last: &Last) -> f32 {
+        let Some(i) = self.stage.number(lamp, last.water) else {
+            return 0.0;
+        };
+        let lights = if last.water { &self.stage.near_in } else { &self.stage.near_out };
+        let to = at - last.from;
+        let far = to.length();
+        lights.chance(&self.shares, i) * lights.all[i].chance(last.from, to * (1.0 / far), far)
+    }
+
+    /// How much a lamp counts that a bounce came upon, by the balance of the two ways to find it.
+    fn weight(&self, lamp: usize, at: V3, last: &Last) -> f32 {
+        if last.full {
+            return 1.0;
+        }
+        let q = self.asked(lamp, at, last);
+        last.pdf * last.pdf / (last.pdf * last.pdf + q * q)
+    }
+
+    /// The room beyond the table: the night, the panes, and the far lights, which are swollen for all but the lens.
+    fn beyond(&mut self, o: V3, d: V3, last: &Last) -> V3 {
+        let s = self.stage;
+        let mut sum = scene::props::night(o, d);
+        let mut near = FAR;
+        let mut pane = NOTHING as usize;
+        let mut seen = V3::ZERO;
+        for i in s.panes.0..s.panes.1 {
+            if last.door && i > s.panes.0 + scene::props::HEARTH {
+                break;
+            }
+            if let Some((t, x, y)) = s.near_out.all[i].met(o, d) {
+                if t < near {
+                    near = t;
+                    pane = i;
+                    if last.full {
+                        seen = scene::props::pane_seen(i - s.panes.0, &s.near_out.all[i], x, y, s.time);
+                    }
+                }
+            }
+        }
+        let hit = s.far_tree.closest(o, d, NEAR, if last.lens { 0.0 } else { near });
+        let lamp = if hit.id != NOTHING { s.first_far + hit.id as usize } else { pane };
+        if lamp != NOTHING as usize {
+            let far = if hit.id != NOTHING { hit.t } else { near };
+            sum += if hit.id == NOTHING && last.full {
+                seen
+            } else {
+                s.near_out.all[lamp].glow * self.weight(Stage::OUT + lamp, o + d * far, last)
+            };
+        }
+        sum
+    }
+
+    /// What the crystals of the snow at `s` flash to the eye. They grow with the way from the lens, so that it can
+    /// always just make them out, and one size fades into the next.
+    fn sparkle(&mut self, s: &Surface, wo: V3, far: f32) -> V3 {
+        let fine = 0.0011f32;
+        let level = (far * 0.00105 / fine).max(1.0).log2();
+        let k = level.floor();
+        let mut sum = V3::ZERO;
+        for (l, w) in [(k, 1.0 - (level - k)), (k + 1.0, level - k)] {
+            if w < 0.02 {
+                continue;
+            }
+            let Some(m) = crystal(s.p, s.n, fine * l.exp2()) else {
+                continue;
+            };
+            let c = m.dot(wo);
+            let d = m * (2.0 * c) - wo;
+            if c < 0.05 || d.dot(s.ng) < 0.03 {
+                continue;
+            }
+            let o = s.p + s.ng * NEAR;
+            let end = sphere(o, d, INNER).map_or(0.0, |x| x.1.max(0.0));
+            self.rays += 1;
+            let hit = self.stage.inside.tree.closest(o, d, NEAR, end);
+            let light = if hit.id == NOTHING {
+                let last = Last { from: o, pdf: 0.0, full: true, water: true, lens: false, door: false };
+                self.beyond(o + d * end, d, &last)
+            } else {
+                match self.stage.inside.lamp(hit.id) {
+                    Some(i) => self.stage.near_in.all[i].glow * 0.75,
+                    None => V3::ZERO,
+                }
+            };
+            sum += light * (w * s.glint * (0.30 + 0.70 * (1.0 - c).powi(5)));
+        }
+        let m = sum.most();
+        if m > 9.0 { sum * (9.0 / m) } else { sum }
+    }
+
+    /// Follows a path. `limit` is the most that one bounce may bring once the light has scattered. A path from the lens
+    /// takes both the mirrored and the bent way at the first glass. All lengths are as the zone measures where the
+    /// path begins.
+    pub fn follow(&mut self, o: V3, d: V3, zone: Zone, dice: &mut Sampler, limit: f32, start: Start) -> Seen {
+        let stage = self.stage;
+        let (mut o, mut d, mut zone) = (o, d, zone);
+        let mut keep = V3::ONE;
+        let mut out = Seen { light: V3::ZERO, spark: V3::ZERO, albedo: V3::ZERO, normal: V3::ZERO, depth: FAR, place: o + d * FAR };
+        let mut found = false;
+        // Set while the way is still straight from the lens in the room, or in front of its window.
+        let mut split = start == Start::Room;
+        let mut yard = start == Start::Yard;
+        let mut gleam = start != Start::Mirror;
+        let mut last = Last { from: o, pdf: 0.0, full: true, water: false, lens: split, door: false };
+        // How many windows it has gone through, less those that lie before the room of the lens.
+        let mut rooms = if yard { -1i32 } else { 0 };
+        let mut bounces = 0u32;
+        let mut gone = 0.0f32;
+        let mut unit = 1.0f32;
+        for _ in 0..64 {
+            let mut hit = accel::Hit { t: FAR, u: 0.0, v: 0.0, id: NOTHING };
+            let mut part: &Part = &stage.outside;
+            match zone {
+                Zone::Air => {
+                    let ball = match sphere(o, d, OUTER) {
+                        Some((a, _)) if a > 0.0 => a,
+                        _ => FAR,
+                    };
+                    self.rays += 1;
+                    hit = stage.outside.tree.closest(o, d, NEAR, ball);
+                    let fire = stage.fires.tree.closest(o, d, NEAR, hit.t);
+                    if fire.id != NOTHING {
+                        hit = fire;
+                        part = &stage.fires;
+                    }
+                    if hit.id == NOTHING && ball < FAR {
+                        let p = (o + d * ball).unit();
+                        let (f, c) = fresnel(-d.dot(p), 1.0, GLASS);
+                        last.lens = false;
+                        if split {
+                            // At the first glass both ways are followed.
+                            split = false;
+                            let back = self.follow(p * OUTER, d - p * (2.0 * d.dot(p)), Zone::Air, dice, limit, Start::Mirror);
+                            out.light += back.light * f;
+                            out.spark += back.spark * f;
+                            keep *= 1.0 - f;
+                            d = refract(d, p, 1.0 / GLASS, c);
+                            zone = Zone::Glass;
+                        } else if dice.one() < f {
+                            d = d - p * (2.0 * d.dot(p));
+                        } else {
+                            d = refract(d, p, 1.0 / GLASS, c);
+                            zone = Zone::Glass;
+                        }
+                        o = p * OUTER;
+                        gone += ball * unit;
+                        continue;
+                    }
+                }
+                Zone::Glass => {
+                    let inward = match sphere(o, d, INNER) {
+                        Some((a, _)) if a > 1e-5 && o.dot(d) < 0.0 => a,
+                        _ => FAR,
+                    };
+                    if inward < FAR {
+                        let p = (o + d * inward).unit();
+                        keep *= dim(GLASS_DIM, inward);
+                        let (f, c) = fresnel(-d.dot(p), GLASS, WATER);
+                        if dice.one() < f {
+                            d = d - p * (2.0 * d.dot(p));
+                        } else {
+                            d = refract(d, p, GLASS / WATER, c);
+                            zone = Zone::Water;
+                        }
+                        o = p * INNER;
+                        gone += inward * unit;
+                    } else {
+                        let t = sphere(o, d, OUTER).map_or(0.0, |x| x.1.max(0.0));
+                        let p = (o + d * t).unit();
+                        keep *= dim(GLASS_DIM, t);
+                        let (f, c) = fresnel(d.dot(p), GLASS, 1.0);
+                        if dice.one() < f {
+                            d = d - p * (2.0 * d.dot(p));
+                        } else {
+                            d = refract(d, -p, GLASS, c);
+                            zone = Zone::Air;
+                        }
+                        o = p * OUTER;
+                        gone += t * unit;
+                    }
+                    continue;
+                }
+                Zone::Water => {
+                    let end = sphere(o, d, INNER).map_or(0.0, |x| x.1.max(0.0));
+                    self.rays += 1;
+                    hit = stage.inside.tree.closest(o, d, NEAR, end);
+                    part = &stage.inside;
+                    let flakes = &stage.flakes[self.moment];
+                    let flake = flakes.tree.closest(o, d, NEAR, hit.t);
+                    if flake.id != NOTHING {
+                        hit = flake;
+                        part = flakes;
+                    }
+                    keep *= dim(WATER_DIM, hit.t);
+                    if hit.id == NOTHING {
+                        let p = (o + d * end).unit();
+                        let (f, c) = fresnel(d.dot(p), WATER, GLASS);
+                        if dice.one() < f {
+                            d = d - p * (2.0 * d.dot(p));
+                        } else {
+                            d = refract(d, -p, WATER / GLASS, c);
+                            zone = Zone::Glass;
+                        }
+                        o = p * INNER;
+                        gone += end * unit;
+                        continue;
+                    }
+                }
+            }
+            let bound = |x: V3| -> V3 {
+                let m = x.most();
+                if bounces > 0 && m > limit { x * (limit / m) } else { x }
+            };
+            if hit.id == NOTHING {
+                let light = self.beyond(o, d, &last);
+                out.light += bound(keep * light);
+                if !found {
+                    out.place = stage.door.from_room(o + d * FAR, rooms);
+                }
+                break;
+            }
+            gone += hit.t * unit;
+            if zone == Zone::Water && last.full && part.lamp(hit.id) == Some(stage.door.lamp) && d.dot(stage.door.face(o)) < 0.0 {
+                // In through the cabin's window, and out into the room.
+                let door = &stage.door;
+                let p = o + d * hit.t;
+                let there = if yard { stage.there } else { 1.0 };
+                let (more, haze) = door.veil(p, gone, there);
+                out.light += keep * haze;
+                if gleam && there > 0.0 {
+                    let n = door.face(p);
+                    let f = fresnel(-d.dot(n), 1.0, GLASS).0;
+                    let f = there * 2.0 * f / (1.0 + f);
+                    let back = self.follow(p + n * NEAR, d - n * (2.0 * d.dot(n)), Zone::Water, dice, limit, Start::Mirror);
+                    out.light += keep * back.light * f;
+                    keep *= 1.0 - f;
+                }
+                keep *= more;
+                (o, d, zone) = (door.enter(p), door.turn_in(d), Zone::Air);
+                unit *= 1.0 / SCALE;
+                last = Last { from: o, pdf: 0.0, full: true, water: false, lens: yard, door: true };
+                rooms += 1;
+                (split, yard, gleam) = (yard, false, false);
+                continue;
+            }
+            split = false;
+            let lights = if zone == Zone::Water { &stage.near_in } else { &stage.near_out };
+            let s = look(&part.mesh, part.tree.first_ball, &hit, o, d, &lights.all, &stage.sign, stage.time);
+            let wo = -d;
+            if s.glow.most() > 0.0 {
+                let light = if last.full || s.light == NOTHING {
+                    s.glow
+                } else {
+                    let i = s.light as usize;
+                    let lamp = if zone == Zone::Water { i } else { Stage::OUT + i };
+                    lights.all[i].glow * self.weight(lamp, s.p, &last)
+                };
+                out.light += bound(keep * light);
+            }
+            let sheen = Sheen::new(&s, wo);
+            if !found {
+                found = true;
+                let body = s.base + s.through;
+                let shine = s.f0 * if s.base.most() > 0.02 { 0.0 } else { 1.0 };
+                out.albedo = if s.light != NOTHING { V3::ONE } else { (body + shine).max(V3::all(0.02)).min(V3::ONE) };
+                out.normal = s.n;
+                out.depth = gone;
+                out.place = stage.door.from_room(s.p, rooms);
+                if s.glint > 0.0 && zone == Zone::Water {
+                    out.spark += keep * self.sparkle(&s, wo, gone);
+                }
+            }
+            if sheen.is_dark() || bounces >= BOUNCES {
+                break;
+            }
+            if sheen.asks() {
+                let (u, v) = (dice.one(), dice.pair());
+                let light = self.ask(&s, &sheen, zone, u, v);
+                out.light += bound(keep * light);
+            }
+            let (u, v) = (dice.one(), dice.pair());
+            let Some(b) = sheen.bounce(u, v) else {
+                break;
+            };
+            keep *= b.weight;
+            if !b.mirror || s.rough > POLISHED && s.coat_rough > POLISHED {
+                bounces += 1;
+            } else {
+                bounces += if bounces > 0 { 1 } else { 0 };
+            }
+            if bounces > 2 {
+                let q = sat(keep.most() * 1.1).min(0.97);
+                if dice.one() >= q {
+                    break;
+                }
+                keep *= 1.0 / q;
+            }
+            last = Last { from: s.p, pdf: b.pdf, full: b.mirror, water: zone == Zone::Water, lens: false, door: false };
+            let side = if b.d.dot(s.ng) > 0.0 { s.ng } else { -s.ng };
+            o = s.p + side * NEAR;
+            d = b.d;
+        }
+        if !found {
+            // Light with nothing in front of it has no colour of its own to be parted from.
+            out.albedo = V3::ONE;
+        }
+        if !out.light.is_finite() {
+            out.light = V3::ZERO;
+        }
+        if !out.spark.is_finite() {
+            out.spark = V3::ZERO;
+        }
+        out
+    }
+}
+
+/// Bends a way at a surface. `n` faces where it comes from, `e` is the first index over the second, and `c` is the
+/// cosine beyond.
+#[inline(always)]
+pub fn refract(d: V3, n: V3, e: f32, c: f32) -> V3 {
+    let i = -d.dot(n);
+    (d * e + n * (e * i - c)).unit()
+}

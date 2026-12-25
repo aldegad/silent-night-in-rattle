@@ -1,0 +1,258 @@
+//! The set: everything that there is to see, made here from nothing but arithmetic.
+#![dialect(Rust)]
+
+pub mod base;
+pub mod cabin;
+pub mod door;
+pub mod fir;
+pub mod flakes;
+pub mod ground;
+pub mod kinds;
+pub mod lights;
+pub mod look;
+pub mod mesh;
+pub mod props;
+pub mod room;
+pub mod show;
+pub mod trim;
+
+use accel::{Ball, Tree};
+use door::Door;
+use fir::Fir;
+use letters::Plate;
+use lights::{Far, Light, Lights};
+use maths::{v3, V3};
+use mesh::Mesh;
+
+/// A mesh with its tree.
+pub struct Part {
+    pub mesh: Mesh,
+    pub tree: Tree,
+}
+
+impl Part {
+    pub fn new(mesh: Mesh) -> Part {
+        let tree = Tree::new(&mesh.triangles(), &mesh.balls);
+        Part { mesh, tree }
+    }
+
+    /// The number of the light that a primitive belongs to, if it shines.
+    pub fn lamp(&self, id: u32) -> Option<usize> {
+        let stuff = if id >= self.tree.first_ball {
+            self.mesh.ball_stuff[(id - self.tree.first_ball) as usize]
+        } else {
+            self.mesh.stuff[id as usize]
+        };
+        match stuff.kind {
+            kinds::BULB | kinds::PANE | kinds::STAR | kinds::LAMP | kinds::FLAME => Some(stuff.tag as usize),
+            _ => None,
+        }
+    }
+}
+
+pub struct Stage {
+    /// What is in the globe and stands still, what floats in it, and what is on the table.
+    pub inside: Part,
+    /// One for each part of a second that the shutter is open.
+    pub flakes: Vec<Part>,
+    pub outside: Part,
+    pub fires: Part,
+    /// The lights that a point in the globe asks, those in it first, and those that a point on the table asks.
+    pub near_in: Lights,
+    pub near_out: Lights,
+    /// Where the panes and the far lights are in `near_out`.
+    pub panes: (usize, usize),
+    pub first_far: usize,
+    /// How many lights are in the globe, on the table and in the room.
+    counts: (usize, usize, usize),
+    pub far: Vec<Far>,
+    /// Snow beyond the window, which only the lens sees.
+    pub falling: Vec<Far>,
+    pub far_tree: Tree,
+    pub sign: Plate,
+    /// From the cabin into the room, and how much of its pane a lens sees that has just come out through it.
+    pub door: Door,
+    pub there: f32,
+    pub time: f32,
+    flames: Vec<props::Flame>,
+}
+
+pub fn big_fir() -> Fir {
+    let (x, z) = (ground::TREE.x, ground::TREE.z);
+    Fir {
+        foot: v3(x, ground::height(x, z) - 0.012, z),
+        height: 0.955,
+        reach: 0.385,
+        tiers: 11,
+        boughs: 12,
+        needle: 0.0165,
+        thick: 1.0,
+        dense: 0.85,
+        snow: 0.33,
+        seed: 12,
+    }
+}
+
+fn inside() -> (Mesh, Vec<Light>, Door) {
+    let mut m = Mesh::new();
+    let mut lights = Vec::new();
+    ground::field(&mut m);
+    let fir = big_fir();
+    let tips = fir::grow(&mut m, &fir);
+    trim::bulbs(&mut m, &mut lights, &fir, &tips);
+    trim::baubles(&mut m, &tips, &lights);
+    trim::garland(&mut m, &fir);
+    let top = fir.foot + V3::UP * (fir.height + 0.046);
+    trim::star(&mut m, &mut lights, top, 0.060, 0.12);
+    for (x, z, height, reach, seed) in [
+        (0.13f32, -0.50f32, 0.44f32, 0.150f32, 41u64),
+        (0.44, -0.46, 0.52, 0.175, 42),
+        (-0.56, -0.36, 0.46, 0.160, 43),
+        (-0.60, 0.10, 0.27, 0.105, 44),
+        (0.70, -0.16, 0.36, 0.130, 45),
+        (-0.36, -0.62, 0.38, 0.140, 46),
+        (0.64, 0.24, 0.20, 0.080, 47),
+    ] {
+        let fir = Fir {
+            foot: v3(x, ground::height(x, z) - 0.010, z),
+            height,
+            reach,
+            tiers: 7,
+            boughs: 9,
+            needle: 0.0130,
+            thick: 0.95,
+            dense: 0.62,
+            snow: 0.52,
+            seed,
+        };
+        fir::grow(&mut m, &fir);
+    }
+    let c = ground::CABIN;
+    let door = cabin::cabin(&mut m, &mut lights, v3(c.x, ground::lie(c.x, c.z) - 0.006, c.z), ground::CABIN_TURN);
+    trim::presents(&mut m);
+    trim::yard(&mut m, &mut lights);
+    (m, lights, door)
+}
+
+fn outside() -> (Mesh, Vec<Light>, Vec<props::Flame>) {
+    let mut m = Mesh::new();
+    let mut lights = Vec::new();
+    base::stand(&mut m);
+    let flames = props::props(&mut m, &mut lights);
+    props::litter(&mut m);
+    (m, lights, flames)
+}
+
+fn sign() -> Plate {
+    let mut strokes = Vec::new();
+    let mut put = |text: &str, size: f32, air: f32, y: f32| {
+        let (s, w) = letters::set(text, size, air);
+        for k in s {
+            strokes.push([k[0] - w * 0.5, k[1] + y, k[2] - w * 0.5, k[3] + y]);
+        }
+    };
+    put("SILENT NIGHT", 0.056, 0.30, -0.004);
+    put("IN RATTLE", 0.028, 0.52, -0.056);
+    strokes.push([-0.225, 0.068, 0.225, 0.068]);
+    Plate::new(&strokes, 0.62, 0.20, 0.0008)
+}
+
+impl Stage {
+    pub fn new(time: f32) -> Stage {
+        let mut made_in = None;
+        let mut made_out = None;
+        let mut made_sign = None;
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let (m, l, d) = inside();
+                (Part::new(m), l, d)
+            });
+            let b = scope.spawn(|| {
+                let (m, l, f) = outside();
+                (Part::new(m), l, f)
+            });
+            let c = scope.spawn(sign);
+            made_in = a.join().ok();
+            made_out = b.join().ok();
+            made_sign = c.join().ok();
+        });
+        let (inside, own, door) = made_in.expect("the globe is built");
+        let (outside, table, flames) = made_out.expect("the table is laid");
+        let sign = made_sign.expect("the plaque is cut");
+        let mut room = Vec::new();
+        props::room(&mut room);
+        let far = props::far_lights();
+
+        let mut near_in = own.clone();
+        near_in.extend(table.iter().copied());
+        near_in.extend(room.iter().copied());
+        let counts = (own.len(), table.len(), room.len());
+
+        let mut near_out = table.clone();
+        let panes = (near_out.len(), near_out.len() + room.len());
+        near_out.extend(room.iter().copied());
+        let first_far = near_out.len();
+        near_out.extend(far.iter().map(|f| f.swollen()));
+        near_out.extend(own.iter().copied());
+
+        let still = |l: Vec<Light>| Lights::new(l);
+        let balls: Vec<Ball> = far.iter().map(|f| Ball { at: f.at, r: f.r * lights::SWELL }).collect();
+        let mut stage = Stage {
+            inside,
+            flakes: Vec::new(),
+            outside,
+            fires: Part::new(Mesh::new()),
+            near_in: still(near_in),
+            near_out: still(near_out),
+            panes,
+            first_far,
+            counts,
+            far,
+            falling: Vec::new(),
+            far_tree: Tree::new(&[], &balls),
+            sign,
+            door,
+            there: 1.0,
+            time,
+            flames,
+        };
+        stage.at_times(&[time]);
+        stage
+    }
+
+    /// Added to the number of a light in `near_out`, to tell it from one in `near_in`.
+    pub const OUT: usize = 1 << 20;
+
+    /// A light's number in the list that a point asks, in the water or out of it, given its number in either list.
+    /// The far lights are left out in the water, where they give next to nothing.
+    pub fn number(&self, lamp: usize, water: bool) -> Option<usize> {
+        let (own, table, room) = self.counts;
+        let out = lamp >= Stage::OUT;
+        let i = lamp % Stage::OUT;
+        match (out, water) {
+            (true, false) | (false, true) => Some(i),
+            (true, true) if i < table + room => Some(own + i),
+            (true, true) => None,
+            (false, false) if i < own => Some(self.first_far + self.far.len() + i),
+            (false, false) => Some(i - own),
+        }
+    }
+
+    /// Sets the scene for the moments at which the shutter is open. The lights stay as they are in the first.
+    pub fn at_times(&mut self, times: &[f32]) {
+        let mut parts: Vec<Option<Part>> = Vec::new();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = times.iter().map(|t| scope.spawn(move || Part::new(flakes::snow(*t)))).collect();
+            for j in jobs {
+                parts.push(j.join().ok());
+            }
+        });
+        self.flakes = parts.into_iter().flatten().collect();
+        self.time = times[0];
+        self.there = maths::step(story::WINDOW + 0.05, story::WINDOW + 1.30, self.time);
+        self.fires = Part::new(props::fire(&self.flames, self.time));
+        self.falling = props::falling(self.time);
+        self.near_in = Lights::new(show::at_time(&self.near_in.all, self.time));
+        self.near_out = Lights::new(show::at_time(&self.near_out.all, self.time));
+    }
+}
